@@ -46,7 +46,7 @@ except ImportError:
         QPolygonF = None
 
 ADDON_NAME = "Elemental"
-VERSION = "2.3"
+VERSION = "2.3.1"
 
 _home_dark_now = False      # while the home page draws with "Always dark" on (_HomeDark)
 
@@ -10512,8 +10512,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
                             if (!showRatio) continue;
 
-                            const stats = fullDeckStats[did];
-                            if (!stats) continue;
+                            // No cards due or done: still gets its (empty) cell, or the gear would sit in the ring's column
+                            const stats = fullDeckStats[did] || {{}};
 
                             const done = stats.done || 0;
                             // Nothing left today by Anki's own counts (its limits included):

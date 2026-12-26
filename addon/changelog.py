@@ -161,7 +161,7 @@ def _key(version: str) -> tuple:
 
 def since(last_seen: str) -> list:
     """Releases newer than last_seen (all you missed), or just the latest on a first install.
-    Empty after a small update that has no entry of its own (2.2.1)."""
+    Empty after a small update that has no entry of its own (2.2.1, 2.3.1)."""
     if not last_seen or not _key(last_seen):
         return RELEASES[:1]
     return [r for r in RELEASES if _key(r["version"]) > _key(last_seen)]

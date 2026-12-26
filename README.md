@@ -86,7 +86,11 @@ If you send feedback from **Settings → Feedback**, it includes your message, y
 
 Found a bug or have an idea? Send it from **Settings → Feedback**, no account needed. I read every message.
 
-## What's new in 2.3
+## What's new in 2.3.1
+
+- Bug fixes.
+
+In 2.3:
 
 - **Phone**: Elemental now fits a phone in Kioku, including Settings and the Elemental Browser.
   - Tap the left side of a card for Again and the right side for Good.
