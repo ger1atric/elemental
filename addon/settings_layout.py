@@ -335,7 +335,7 @@ class Rows:
         if isinstance(w, QCheckBox) and w.text():
             return [self.check_row(owner, w, [], indent)]
         if isinstance(w, QLabel):
-            return [self.note_row(owner, [w], indent)] if (w.text().strip() or w.pixmap() is not None and not w.pixmap().isNull()) and w.objectName() != "hmPreviewImg" else [self.full_row(owner, w, indent)]
+            return [self.note_row(owner, [w], indent)] if (w.text().strip() or w.property("hmOwnRow") or w.pixmap() is not None and not w.pixmap().isNull()) and w.objectName() != "hmPreviewImg" else [self.full_row(owner, w, indent)]
         if isinstance(w, QGroupBox):
             w.setProperty("hmSection", True)
             if isinstance(w.layout(), QVBoxLayout):

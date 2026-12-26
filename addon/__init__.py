@@ -3149,7 +3149,7 @@ def _count_sync_peers(media_dir: str, own_file: str) -> int:
                 ]
 
             pattern = os.path.join(media_dir, "_elemental_*.json")
-            if len(pattern) < 255:
+            if len(pattern) < 248:
                 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 k32.FindFirstFileW.argtypes = [wt.LPCWSTR, ctypes.POINTER(_FindData)]
                 k32.FindFirstFileW.restype = wt.HANDLE
