@@ -12102,6 +12102,8 @@ def _render_overview(overview, content):
     # Aether layout: the deck's name, one card (today's ring, the counts, Study), then the heatmap
     if calm_home.enabled(cfg):
         try:
+            if hasattr(time_left, "_ov_cancel"):
+                time_left._ov_cancel()
             card = _calm_overview_html(cfg, content.table or "")
             content.table = (calm_home.layer(cfg) + card + lowpower.style(cfg) + session_wrap.html_for_screen(cfg)
                              + (_deck_heatmap_html(cfg) if cfg.get('show_overview_heatmap', True) else ""))
@@ -12109,6 +12111,7 @@ def _render_overview(overview, content):
         except Exception:
             _log_exc()      # fall back to the classic screen
 
+    _calm_ov_cancel()
     # Time left goes right under the counts table, above everything appended below.
     try:
         time_left.overview(overview, content)
@@ -12205,7 +12208,8 @@ def _cards_today(ids: str = "") -> tuple:
     return int(done or 0), int(waiting or 0)
 
 
-_DECK_COUNT_CACHE = None  # (col_path, {did: count})
+_DECK_COUNT_CACHE = None  # (col_path, ts, {did: count})
+_DECK_COUNT_TTL = 60.0 if hasattr(gui_hooks, "operation_did_execute") else 0.0
 
 
 def _invalidate_deck_counts(*_args, **_kwargs) -> None:
@@ -12214,9 +12218,15 @@ def _invalidate_deck_counts(*_args, **_kwargs) -> None:
 
 
 def _on_deck_count_op(changes, _handler) -> None:
-    """Clear the cached per-deck card totals when cards, decks, queues, or notetypes change."""
-    if changes is None or any(getattr(changes, k, False) for k in ("card", "deck", "study_queues", "notetype")):
+    """Clear cached deck totals and overview estimates when collection structure or cards change."""
+    if changes is None or any(getattr(changes, k, False) for k in (
+        "card", "deck", "study_queues", "notetype", "note", "importer"
+    )):
         _invalidate_deck_counts()
+    if changes is None or any(getattr(changes, k, False) for k in (
+        "card", "deck", "deck_config", "study_queues", "notetype", "importer"
+    )):
+        _CALM_OV_EST_CACHE.clear()
 
 
 def _deck_total_cards(deck_ids) -> int:
@@ -12226,11 +12236,13 @@ def _deck_total_cards(deck_ids) -> int:
     if col is None or col.db is None:
         return 0
     path = getattr(col, "path", None)
-    if _DECK_COUNT_CACHE is None or _DECK_COUNT_CACHE[0] != path:
+    now = time.monotonic()
+    if (_DECK_COUNT_CACHE is None or _DECK_COUNT_CACHE[0] != path
+            or (now - _DECK_COUNT_CACHE[1]) >= _DECK_COUNT_TTL):
         rows = col.db.all("SELECT did, count() FROM cards GROUP BY did")
-        _DECK_COUNT_CACHE = (path, {int(did): int(cnt) for did, cnt in (rows or ())})
-    counts = _DECK_COUNT_CACHE[1]
-    return sum(counts.get(int(i), 0) for i in deck_ids)
+        _DECK_COUNT_CACHE = (path, now, {int(did): int(cnt) for did, cnt in (rows or ())})
+    counts = _DECK_COUNT_CACHE[2]
+    return sum(counts.get(i, 0) for i in {int(d) for d in deck_ids})
 
 
 for _h, _f in ((getattr(gui_hooks, "operation_did_execute", None), _on_deck_count_op),
@@ -12247,7 +12259,7 @@ for _h, _f in ((getattr(gui_hooks, "operation_did_execute", None), _on_deck_coun
 
 
 _CALM_OV_GEN = 0
-_CALM_OV_EST_CACHE = {}   # (path, did, counts, cutoff, est_on, desk, finish_clock, model_ref) -> (ts, secs)
+_CALM_OV_EST_CACHE = {}   # (path, did, counts, cutoff, est_on, desk, model_tok, cal_key) -> (ts, secs)
 _CALM_OV_EST_TTL = 60.0
 _CALM_OV_EST_MAX = 256
 _CALM_OV_PENDING = None   # (gen, path, did, txt, fade)
@@ -12317,9 +12329,16 @@ def _inject_calm_ov_fin(web, gen: int, txt: str, fade: bool) -> None:
         pass
 
 
+def _calm_ov_cancel() -> None:
+    global _CALM_OV_GEN, _CALM_OV_PENDING
+    _CALM_OV_GEN += 1
+    _CALM_OV_PENDING = None
+
+
 def _calm_ov_inject_on_load(web) -> None:
+    global _CALM_OV_PENDING
     p = _CALM_OV_PENDING
-    if p is None or web is not getattr(mw, "web", None) or mw.state != "overview":
+    if p is None or web is not getattr(mw, "web", None) or mw.state != "overview" or _on_congrats(web):
         return
     gen, path, did, txt, fade = p
     if gen != _CALM_OV_GEN or mw.col is None or getattr(mw.col, "path", None) != path:
@@ -12330,19 +12349,16 @@ def _calm_ov_inject_on_load(web) -> None:
     except Exception:
         return
     _inject_calm_ov_fin(web, gen, txt, fade)
+    _CALM_OV_PENDING = None
 
 
 def _calm_ov_on_state(new_state, old_state) -> None:
-    global _CALM_OV_GEN, _CALM_OV_PENDING
     if old_state == "overview" and new_state != "overview":
-        _CALM_OV_GEN += 1
-        _CALM_OV_PENDING = None
+        _calm_ov_cancel()
 
 
 def _calm_ov_clear_cache(*_args, **_kwargs) -> None:
-    global _CALM_OV_GEN, _CALM_OV_PENDING
-    _CALM_OV_GEN += 1
-    _CALM_OV_PENDING = None
+    _calm_ov_cancel()
     _CALM_OV_EST_CACHE.clear()
 
 
@@ -12363,9 +12379,9 @@ def _start_calm_ov_estimate(gen: int, cache_key, path: str, did: int, left: int,
     col_ref = mw.col
 
     def work():
-        est = time_left.estimate_run(prep)
+        est = time_left.estimate_run(prep, raise_errors=True)
         s = _calm_ov_secs_from_est(est)
-        if not s:
+        if not s and path is not None:
             s = _calm_ov_fallback_secs(left, cutoff, path=path)
         return s
 
@@ -12383,7 +12399,7 @@ def _start_calm_ov_estimate(gen: int, cache_key, path: str, did: int, left: int,
         except Exception:
             _log_exc()
             if had_cached:
-                return
+                return      # transient failure: keep valid stale estimate on screen
             s = None
             ok = False
         if mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
@@ -12417,10 +12433,8 @@ def _start_calm_ov_estimate(gen: int, cache_key, path: str, did: int, left: int,
 
 
 def _calm_overview_html(cfg, table: str) -> str:
-    global _CALM_OV_GEN, _CALM_OV_PENDING
-    _CALM_OV_GEN += 1
+    _calm_ov_cancel()
     gen = _CALM_OV_GEN
-    _CALM_OV_PENDING = None
     deck = mw.col.decks.current()
     did = deck["id"]
     counts = list(mw.col.sched.counts())
@@ -12438,8 +12452,11 @@ def _calm_overview_html(cfg, table: str) -> str:
         tl_cfg = time_left._conf()
         est_on = bool(tl_cfg.get("time_estimate_enabled"))
         desk = bool(tl_cfg.get("time_desk_time", True))
-        model_ref = getattr(time_left, "_model_gen", id(getattr(time_left, "_model", None)))
-        cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, finish_clock, model_ref)
+        model_tok = (time_left._ov_model_token() if hasattr(time_left, "_ov_model_token")
+                     else getattr(time_left, "_model_gen", id(getattr(time_left, "_model", None))))
+        cal_key = (time_left._ov_cal_key() if hasattr(time_left, "_ov_cal_key")
+                   else str(((getattr(time_left, "_calib", None) or getattr(time_left, "_acc", None)) or {}).get("key", "")))
+        cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, model_tok, cal_key)
         cached = _CALM_OV_EST_CACHE.get(cache_key)
         fresh = cached is not None and (time.monotonic() - cached[0]) < _CALM_OV_EST_TTL
         if fresh:

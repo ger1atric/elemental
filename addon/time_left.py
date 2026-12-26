@@ -291,36 +291,49 @@ def _tree_totals(m, tree, costs, ds, visit=None) -> tuple:
     return total_work, total_new
 
 
-_left = None    # (cutoff, when, predicted seconds left in the whole collection)
+_left = None    # (path, cutoff, when, predicted seconds left in the whole collection)
 
 
-def _left_stale(cutoff: int, margin: float = 0.0) -> bool:
-    return _left is None or _left[0] != cutoff or time.time() - _left[1] > 60 - margin
+def _left_stale(cutoff: int, margin: float = 0.0, path: str | None = None) -> bool:
+    snap = _left
+    if snap is None or snap[1] != cutoff or time.time() - snap[2] > 60 - margin:
+        return True
+    return path is not None and snap[0] != path
 
 
-def _progress(m, conn, cutoff: int, today: int, ds, factor: float, totals=None, tree=None) -> tuple:
+def _progress(m, conn, cutoff: int, today: int, ds, factor: float, totals=None, tree=None,
+              path: str | None = None) -> tuple:
     """(share of today's time already done, predicted seconds left in every deck) —
     what the accuracy correction is keyed on. The collection-wide time left is
     refreshed at most once a minute. tree: the deck tree, when it was read ahead (off
     the main thread there's no asking Anki for it; a refresh without it waits)."""
     global _left
+    on_main = threading.current_thread() is threading.main_thread()
+    if path is None and on_main and mw.col is not None:
+        path = getattr(mw.col, "path", None)
     if totals is not None:
-        _left = (cutoff, time.time(), (totals[0].total() + totals[1].total()) * factor)
+        snap = (path, cutoff, time.time(), (totals[0].total() + totals[1].total()) * factor)
+        _left = snap
+    else:
+        snap = _left
     own = conn is None
     if own:
-        conn = _db() if threading.current_thread() is threading.main_thread() else estimator.connect(mw.col.path)
+        conn = _db() if on_main else estimator.connect(path)
     try:
-        if _left_stale(cutoff) and (tree is not None or threading.current_thread() is threading.main_thread()
-                                    or _left is None):
+        if _left_stale(cutoff, path=path) and (tree is not None or on_main):
             costs = estimator.card_costs(m, conn, today, cutoff, time.time(), ds)
             w, n = _tree_totals(m, tree if tree is not None else mw.col.sched.deck_due_tree(), costs, ds)
-            _left = (cutoff, time.time(), (w.total() + n.total()) * factor)
+            snap = (path, cutoff, time.time(), (w.total() + n.total()) * factor)
+            _left = snap
         done = estimator.done_today(conn, cutoff) * factor
     finally:
         if own:
             conn.close()
-    share = done / (done + _left[2]) if done + _left[2] > 0 else 0.0
-    return share, _left[2]
+    if snap is None or snap[1] != cutoff or (path is not None and snap[0] != path):
+        return 0.0, 0.0
+    total_left = snap[3]
+    share = done / (done + total_left) if done + total_left > 0 else 0.0
+    return share, total_left
 
 
 def _calibration() -> list:
@@ -366,17 +379,19 @@ def estimate_prep(did: int, counts):
         table = _calibration()
         # the collection-wide time left behind the correction is refreshed once a
         # minute, and needs the deck tree: read it here when it's (nearly) due
-        tree = mw.col.sched.deck_due_tree() if table and _left_stale(cutoff, margin=5) else None
-        return {"m": m, "path": mw.col.path, "dids": dids, "cutoff": cutoff, "today": today,
+        path = mw.col.path
+        tree = mw.col.sched.deck_due_tree() if table and _left_stale(cutoff, margin=5, path=path) else None
+        return {"m": m, "path": path, "dids": dids, "cutoff": cutoff, "today": today,
                 "factor": m.wall if _desk() else 1.0, "counts": tuple(counts), "top": _top_name(did),
                 "table": table, "tree": tree, "reviews_first": _reviews_first(did)}
     except Exception:
         return None
 
 
-def estimate_run(prep, with_recent: bool = False) -> dict | None:
+def estimate_run(prep, with_recent: bool = False, raise_errors: bool = False) -> dict | None:
     """estimate() from estimate_prep()'s inputs: only the add-on's own read-only
-    connection and the model, so it can run off the main thread."""
+    connection and the model, so it can run off the main thread. When raise_errors
+    is True, transient failures propagate instead of returning None."""
     if prep is None:
         return None
     try:
@@ -392,7 +407,7 @@ def estimate_run(prep, with_recent: bool = False) -> dict | None:
                 est["recent"] = {"reviews": r["reviews"]["mean"], "all": r["all"]["mean"]}
             table = prep["table"]
             if table:
-                p, left = _progress(m, conn, cutoff, today, ds, factor, tree=prep["tree"])
+                p, left = _progress(m, conn, cutoff, today, ds, factor, tree=prep["tree"], path=prep["path"])
                 c = estimator.correction_at(table, p, left)[0]
                 for k in ("reviews", "new", "all"):
                     est[k] = estimator.corrected(est[k], p, left, table)
@@ -405,6 +420,8 @@ def estimate_run(prep, with_recent: bool = False) -> dict | None:
         finally:
             conn.close()
     except Exception:
+        if raise_errors:
+            raise
         return None
 
 
@@ -822,20 +839,109 @@ def deck_browser(browser, content, done: bool = False) -> str:
 # Deck overview: one line under the counts
 # ──────────────────────────────────────────────────────────────
 _ov_gen = 0
-_ov_cache = {}   # (path, did, counts, cutoff, desk, model_ref) -> (ts, est)
+_ov_cache = {}   # (path, did, counts, cutoff, desk, model_tok, cal_key) -> (ts, est)
 _OV_TTL = 60.0
 _OV_CACHE_MAX = 128
+_ov_pending = None   # (gen, col_ref, path, did, pill)
+_ov_model_seen = None
+_ov_model_seq = 0
+_ov_hooks_ready = False
 
 _OV_SLOT_JS = r"""(function (gen, html) {
   var el = document.getElementById('rt-ov-slot');
   if (!el) return;
   var g = el.dataset.gen;
   if (g && Number(g) !== gen) return;
-  el.innerHTML = html;
   var row = document.getElementById('rt-ov-row');
-  if (row) row.style.display = html ? '' : 'none';
-  else el.style.display = html ? '' : 'none';
+  if (html) {
+    el.innerHTML = html;
+    if (row) { row.style.visibility = ''; row.style.display = ''; }
+    else { el.style.visibility = ''; el.style.display = ''; }
+  } else {
+    el.innerHTML = '';
+    if (row) { row.style.visibility = ''; row.style.display = 'none'; }
+    else { el.style.visibility = ''; el.style.display = 'none'; }
+  }
 })(%d, %s);"""
+
+
+def _ov_model_token():
+    global _ov_model_seen, _ov_model_seq
+    mg = globals().get("_model_gen")
+    if mg is not None:
+        return mg
+    m = _model
+    if m is not _ov_model_seen:
+        _ov_model_seen = m
+        _ov_model_seq += 1
+    return _ov_model_seq
+
+
+def _ov_cal_key() -> str:
+    src = globals().get("_calib") or globals().get("_acc")
+    return str(src.get("key", "")) if isinstance(src, dict) else ""
+
+
+def _ov_cancel() -> None:
+    global _ov_gen, _ov_pending
+    _ov_gen += 1
+    _ov_pending = None
+
+
+def _ov_clear(*_args, **_kwargs) -> None:
+    global _ov_model_seen
+    _ov_cancel()
+    _ov_cache.clear()
+    _ov_model_seen = None
+
+
+def _ov_on_state(new_state, old_state) -> None:
+    if old_state == "overview" and new_state != "overview":
+        _ov_cancel()
+
+
+def _ov_on_op(changes, _handler) -> None:
+    if changes is None or any(getattr(changes, k, False) for k in (
+        "card", "deck", "deck_config", "study_queues", "notetype", "importer"
+    )):
+        _ov_cache.clear()
+
+
+def _ov_inject_on_load(web) -> None:
+    global _ov_pending
+    p = _ov_pending
+    if p is None or web is not getattr(mw, "web", None) or mw.state != "overview":
+        return
+    gen, col_ref, path, did, pill = p
+    if gen != _ov_gen or mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
+        return
+    if _current_deck_id() != did:
+        return
+    _ov_inject(gen, pill)
+    _ov_pending = None
+
+
+def _ov_ensure_hooks() -> None:
+    global _ov_hooks_ready
+    if _ov_hooks_ready:
+        return
+    for name, fn in (
+        ("webview_did_inject_style_into_page", _ov_inject_on_load),
+        ("state_will_change", _ov_on_state),
+        ("operation_did_execute", _ov_on_op),
+        ("sync_did_finish", _ov_clear),
+        ("profile_will_close", _ov_clear),
+        ("profile_did_open", _ov_clear),
+    ):
+        hook = getattr(gui_hooks, name, None)
+        if hook is None:
+            continue
+        try:
+            hook.remove(fn)
+        except Exception:
+            pass
+        hook.append(fn)
+    _ov_hooks_ready = True
 
 
 def _ov_pill_html(est) -> str:
@@ -868,13 +974,14 @@ def _ov_inject(gen: int, pill: str) -> None:
 
 
 def overview(overview_, content) -> None:
-    global _ov_gen
+    global _ov_pending
+    _ov_ensure_hooks()
+    _ov_cancel()
     cfg = _conf()
     if not cfg.get("time_estimate_enabled") or not cfg.get("time_overview"):
         return
     if mw.col is None:
         return
-    _ov_gen += 1
     gen = _ov_gen
     col_ref = mw.col
     path = getattr(col_ref, "path", None)
@@ -884,11 +991,13 @@ def overview(overview_, content) -> None:
         cutoff = int(mw.col.sched.day_cutoff)
     except Exception:
         return
-    model_ref = globals().get("_model_gen", id(_model))
-    key = (path, did, counts, cutoff, bool(cfg.get("time_desk_time", True)), model_ref)
+    if not counts[0] and not counts[2]:
+        return      # learning cards alone never render an overview pill
+    key = (path, did, counts, cutoff, bool(cfg.get("time_desk_time", True)), _ov_model_token(), _ov_cal_key())
     cached = _ov_cache.get(key)
     fresh = cached is not None and (time.monotonic() - cached[0]) < _OV_TTL
     pill = _ov_pill_html(cached[1]) if cached is not None else ""
+    waiting = False
     if not fresh:
         try:
             prep = estimate_prep(did, counts)
@@ -900,9 +1009,10 @@ def overview(overview_, content) -> None:
             had_cached = cached is not None
 
             def work():
-                return estimate_run(prep)
+                return estimate_run(prep, raise_errors=True)
 
             def done(fut) -> None:
+                global _ov_pending
                 if gen != _ov_gen:
                     try:
                         fut.exception()
@@ -912,7 +1022,7 @@ def overview(overview_, content) -> None:
                 try:
                     est = fut.result()
                 except Exception:
-                    return
+                    return      # transient failure: keep stale pill and don't poison cache with None
                 if mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
                     return
                 if len(_ov_cache) >= _OV_CACHE_MAX:
@@ -923,26 +1033,37 @@ def overview(overview_, content) -> None:
                 new_pill = _ov_pill_html(est)
                 if had_cached and new_pill == pill:
                     return
+                _ov_pending = (gen, col_ref, path, did, new_pill)
                 _ov_inject(gen, new_pill)
 
             try:
                 _background(work, done)
+                waiting = not had_cached
             except Exception:
                 if not had_cached:
                     return
     # Inside the counts + Study Now box, as a last row under both.
     end = "</td></tr></table>"
     table = content.table or ""
-    slot_style = "" if pill else ' style="display:none"'
+    if pill:
+        slot_html = pill
+        slot_style = ""
+    elif waiting:
+        # Reserve the pill row's height so PR 1's crossfade does not jump on arrival.
+        slot_html = '<div class="rt-ov"><span class="rt-pill">&nbsp;</span></div>'
+        slot_style = ' style="visibility:hidden"'
+    else:
+        slot_html = ""
+        slot_style = ' style="display:none"'
     i = table.find(end)
     if i >= 0:
         i += len("</td></tr>")
-        slot = f'<div id="rt-ov-slot" data-gen="{gen}">{pill}</div>'
+        slot = f'<div id="rt-ov-slot" data-gen="{gen}">{slot_html}</div>'
         content.table = (table[:i]
                          + f'<tr id="rt-ov-row"{slot_style}><td colspan=2 align=center class="rt-ov-cell">{slot}</td></tr>'
                          + table[i:] + _pill_css())
     else:
-        slot = f'<div id="rt-ov-slot" data-gen="{gen}"{slot_style}>{pill}</div>'
+        slot = f'<div id="rt-ov-slot" data-gen="{gen}"{slot_style}>{slot_html}</div>'
         content.table = table + _pill_css() + slot
 
 
