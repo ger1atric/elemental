@@ -821,16 +821,26 @@ def deck_browser(browser, content, done: bool = False) -> str:
 # ──────────────────────────────────────────────────────────────
 # Deck overview: one line under the counts
 # ──────────────────────────────────────────────────────────────
-def overview(overview_, content) -> None:
-    cfg = _conf()
-    if not cfg.get("time_estimate_enabled") or not cfg.get("time_overview"):
-        return
-    try:
-        est = estimate(_current_deck_id(), mw.col.sched.counts())
-    except Exception:
-        est = None
+_ov_gen = 0
+_ov_cache = {}   # (path, did, counts, cutoff, desk, model_ref) -> (ts, est)
+_OV_TTL = 60.0
+_OV_CACHE_MAX = 128
+
+_OV_SLOT_JS = r"""(function (gen, html) {
+  var el = document.getElementById('rt-ov-slot');
+  if (!el) return;
+  var g = el.dataset.gen;
+  if (g && Number(g) !== gen) return;
+  el.innerHTML = html;
+  var row = document.getElementById('rt-ov-row');
+  if (row) row.style.display = html ? '' : 'none';
+  else el.style.display = html ? '' : 'none';
+})(%d, %s);"""
+
+
+def _ov_pill_html(est) -> str:
     if not est:
-        return
+        return ""
     rv, nw = est["reviews"], est["new"]
     if not est["counts"][2]:
         rv = dict(rv, n=0)      # green reviews done: red learning cards alone don't count
@@ -840,21 +850,100 @@ def overview(overview_, content) -> None:
     if nw["n"]:
         segs.append(f'<span class="rt-new">{tx("{n} new ~{time}", n=nw["n"], time=_fmt_dur(nw["mean"]))}</span>')
     if not segs:
-        return
+        return ""
     # Spans only: the overview's numeric <b> tags get restyled into count pills.
     # The likely range is in the tooltip.
-    pill = (f'<div class="rt-ov" title="{_time_title(rv, nw)}">'
+    return (f'<div class="rt-ov" title="{_time_title(rv, nw)}">'
             f'{_time_pill(segs, only_new=not rv["n"])}</div>')
+
+
+def _ov_inject(gen: int, pill: str) -> None:
+    web = getattr(mw, "web", None)
+    if web is None:
+        return
+    try:
+        web.eval(_OV_SLOT_JS % (int(gen), json.dumps(pill)))
+    except Exception:
+        pass
+
+
+def overview(overview_, content) -> None:
+    global _ov_gen
+    cfg = _conf()
+    if not cfg.get("time_estimate_enabled") or not cfg.get("time_overview"):
+        return
+    if mw.col is None:
+        return
+    _ov_gen += 1
+    gen = _ov_gen
+    col_ref = mw.col
+    path = getattr(col_ref, "path", None)
+    did = _current_deck_id()
+    try:
+        counts = tuple(int(x) for x in mw.col.sched.counts())
+        cutoff = int(mw.col.sched.day_cutoff)
+    except Exception:
+        return
+    model_ref = globals().get("_model_gen", id(_model))
+    key = (path, did, counts, cutoff, bool(cfg.get("time_desk_time", True)), model_ref)
+    cached = _ov_cache.get(key)
+    fresh = cached is not None and (time.monotonic() - cached[0]) < _OV_TTL
+    pill = _ov_pill_html(cached[1]) if cached is not None else ""
+    if not fresh:
+        try:
+            prep = estimate_prep(did, counts)
+        except Exception:
+            prep = None
+        if prep is None and cached is None:
+            return
+        if prep is not None:
+            had_cached = cached is not None
+
+            def work():
+                return estimate_run(prep)
+
+            def done(fut) -> None:
+                if gen != _ov_gen:
+                    try:
+                        fut.exception()
+                    except Exception:
+                        pass
+                    return
+                try:
+                    est = fut.result()
+                except Exception:
+                    return
+                if mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
+                    return
+                if len(_ov_cache) >= _OV_CACHE_MAX:
+                    _ov_cache.clear()
+                _ov_cache[key] = (time.monotonic(), est)
+                if mw.state != "overview" or _current_deck_id() != did:
+                    return
+                new_pill = _ov_pill_html(est)
+                if had_cached and new_pill == pill:
+                    return
+                _ov_inject(gen, new_pill)
+
+            try:
+                _background(work, done)
+            except Exception:
+                if not had_cached:
+                    return
     # Inside the counts + Study Now box, as a last row under both.
     end = "</td></tr></table>"
     table = content.table or ""
+    slot_style = "" if pill else ' style="display:none"'
     i = table.find(end)
     if i >= 0:
         i += len("</td></tr>")
-        content.table = (table[:i] + f'<tr><td colspan=2 align=center class="rt-ov-cell">{pill}</td></tr>'
+        slot = f'<div id="rt-ov-slot" data-gen="{gen}">{pill}</div>'
+        content.table = (table[:i]
+                         + f'<tr id="rt-ov-row"{slot_style}><td colspan=2 align=center class="rt-ov-cell">{slot}</td></tr>'
                          + table[i:] + _pill_css())
     else:
-        content.table = table + _pill_css() + pill
+        slot = f'<div id="rt-ov-slot" data-gen="{gen}"{slot_style}>{pill}</div>'
+        content.table = table + _pill_css() + slot
 
 
 # ──────────────────────────────────────────────────────────────
