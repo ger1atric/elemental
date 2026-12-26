@@ -3541,17 +3541,17 @@ class HeatmapSettingsDialog(QDialog):
             (tx("REVIEWING"), tx("Pomodoro"), "pomodoro", tx("Focus blocks with breaks in between, shown in Live stats."),
              [retitle(P["Pomodoro timer"], tx("Timer"))], False),
             (tx("REVIEWING"), tx("AnKing cards"), "anking", tx("Restyle your AnKing cards with a cleaner reading layout."),
-             [self.create_anking_page(night)], True) if self._anking_found() else None,
+             lambda: [self.create_anking_page(night)], True) if self._anking_found() else None,
             (tx("BROWSER"), tx("Elemental Browser"), "ebrowser", tx("A faster card browser. Anki's browser stays the same."),
-             [retitle(B["Elemental Browser (beta)"], tx("Browser")), self._ai_card()], False),
+             [retitle(B["Elemental Browser (beta)"], tx("Browser")), self._ai_card], False),
             (tx("BROWSER"), tx("Anki browser"), "abrowser", tx("How Anki's own browser and note editor look."),
              [retitle(B["Browser"], tx("Look")), retitle(B["Theme"], tx("Color scheme")), retitle(B["Tag Colors"], tx("Tag colors"))],
              False),
             (tx("HELP"), tx("Feedback"), "feedback", tx("Found a bug or have an idea? Send it straight to the developer."),
-             [self.create_feedback_page()], True),
+             lambda: [self.create_feedback_page()], True),
             (tx("HELP"), tx("Support Elemental"), "support", tx("Elemental is free. Here's how you can help."),
-             [more.thumb_card(pal, SL.icon_path, lambda: self._thumb_given()),
-              *([more.realm_card(pal, _Shot)] if more.show_realm() else [])], True),
+             lambda: [more.thumb_card(pal, SL.icon_path, lambda: self._thumb_given()),
+                      *([more.realm_card(pal, _Shot)] if more.show_realm() else [])], True),
             (tx("HELP"), tx("Version history"), "history", tx("What each update added."), lambda: self.create_history_page(night), True),
         ]
 
@@ -3596,10 +3596,13 @@ class HeatmapSettingsDialog(QDialog):
                 lay = SL.to_box(g)
             SL.Rows().run(lay, g)
             lay.setContentsMargins(0, 2, 0, 2)
+        self._rowify = rowify
 
         self.stack = QStackedWidget()
         self._pages = []        # (nav item, scroll area, body, section header item)
         self._lazy_parts = {}   # page index -> (parts_fn, raw) populated on first show or search
+        self._pending_rowify = {}   # page index -> list of QGroupBox deferred until _mount(n)
+        self._defer_help_attach = True  # help marks attach per page inside _mount() / _populate_page()
         header_items = {}
         for section, title, ic, sub, parts, raw in pages:
             if section and section not in header_items:
@@ -3628,12 +3631,22 @@ class HeatmapSettingsDialog(QDialog):
                 v.addStretch()
                 _when_first_shown(body, lambda n=idx: self._populate_page(n))
             else:
+                lazy_items = []
+                to_rowify = []
                 for part in parts:
+                    if callable(part):
+                        lazy_items.append(part)
+                        continue
                     if not raw and isinstance(part, QGroupBox):
                         if not part.property("hmRowsDone"):
-                            rowify(part)
+                            to_rowify.append(part)
                         part.setTitle(part.title().upper())
                     v.addWidget(part)
+                if to_rowify:
+                    self._pending_rowify[idx] = to_rowify
+                if lazy_items:
+                    self._lazy_parts[idx] = (lambda items=lazy_items: [fn() for fn in items], raw)
+                    _when_first_shown(body, lambda n=idx: self._populate_page(n))
                 v.addStretch()
                 if raw:
                     _tidy_page(body)
@@ -3699,19 +3712,6 @@ class HeatmapSettingsDialog(QDialog):
             self._go_compact(sidebar, rv)
 
         self._fc_sync()
-        # A description that opens its card: room above it and a line under it
-        for lead in (self.focus_about, self.notify_lead):
-            try:
-                row = lead.parentWidget()
-                row.layout().setContentsMargins(14, 9, 14, 9)
-                lay = row.parentWidget().layout()
-                nxt = lay.itemAt(lay.indexOf(row) + 1).widget()
-                if nxt is not None:
-                    nxt.setProperty("hmFirst", False)
-                    nxt.style().unpolish(nxt)
-                    nxt.style().polish(nxt)
-            except Exception:
-                traceback.print_exc()
         # Apply the global stylesheet once after building and reparenting widgets (before
         # mounting the initial page so _mount() measures spinboxes with the styled font).
         self.setStyleSheet(_settings_css(night))
@@ -3722,7 +3722,7 @@ class HeatmapSettingsDialog(QDialog):
         self._mounter.start()
 
     def _populate_page(self, n):
-        """Build lazy page content (e.g. Version history) on first show or search."""
+        """Build lazy page content (e.g. Version history, AnKing, AI card) on first show or search."""
         spec = self._lazy_parts.pop(n, None)
         if spec is None:
             return
@@ -3731,10 +3731,16 @@ class HeatmapSettingsDialog(QDialog):
         v = body.layout()
         at = max(0, v.count() - 1)      # before the trailing stretch
         for part in make_parts():
+            if not raw and isinstance(part, QGroupBox):
+                if not part.property("hmRowsDone"):
+                    self._rowify(part)
+                part.setTitle(part.title().upper())
             v.insertWidget(at, part)
             at += 1
         if raw:
             _tidy_page(body)
+        from . import help_text as _ht
+        _ht.attach(self, root=body)
         if self._phone_width:
             try:
                 from . import settings_phone
@@ -3748,6 +3754,24 @@ class HeatmapSettingsDialog(QDialog):
         if ph is None:
             return
         page, body = self._pages[n][1], self._pages[n][2]
+        for part in self._pending_rowify.pop(n, ()):
+            self._rowify(part)
+        # A description that opens its card: room above it and a line under it
+        for lead in (self.focus_about, self.notify_lead):
+            if body.isAncestorOf(lead):
+                try:
+                    row = lead.parentWidget()
+                    row.layout().setContentsMargins(14, 9, 14, 9)
+                    lay = row.parentWidget().layout()
+                    nxt = lay.itemAt(lay.indexOf(row) + 1).widget()
+                    if nxt is not None:
+                        nxt.setProperty("hmFirst", False)
+                        nxt.style().unpolish(nxt)
+                        nxt.style().polish(nxt)
+                except Exception:
+                    traceback.print_exc()
+        from . import help_text as _ht
+        _ht.attach(self, root=body)
         if page.widget() is None:
             page.setWidget(body)
         self.stack.insertWidget(n, page)
