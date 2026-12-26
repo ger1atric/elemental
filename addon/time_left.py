@@ -3,7 +3,7 @@ Time left — how long today's remaining cards will take, learned from your own
 review history (estimator.py), with a daily accuracy check that also corrects it
 (accuracy.py).
 
-Shown, when switched on in Settings → Time Left & Focus:
+Shown, when switched on in Settings → Time & focus:
   • a Time column in the deck list,
   • today's total as a pill under the decks (above the heatmap without the modern deck theme),
   • a line on the deck overview,
@@ -34,6 +34,9 @@ from urllib.parse import quote
 from aqt import gui_hooks, mw
 from aqt.qt import QAction, QDialog, QTimer, QUrl, QVBoxLayout, qconnect
 
+from . import lang
+from .lang import num, tx, txn
+
 try:
     # Anki's own web view: the page is served by Anki's local media server, so it
     # has no size limit and isn't blocked like a bare QWebEngineView.setHtml page.
@@ -42,7 +45,7 @@ except ImportError:     # very old Anki
     AnkiWebView = None
     from aqt.qt import QWebEngineView
 
-from . import accuracy, estimator, focus_log, startup_cache
+from . import accuracy, config_file, estimator, focus_log, lowpower, startup_cache
 
 TIME_LEFT_API = 1
 
@@ -59,6 +62,7 @@ DEFAULTS = {
     "time_show_as": "finish",      # finish (clock time) | left (hours and minutes)
     "focus_away_is_lookup": False,  # focus score: leaving Anki during a card = a lookup
     "focus_reading_counts": False,  # focus score: judge a card by its question side if you stayed
+    "focus_scroll_left_out": True,  # focus score: a card you scrolled (read closely) is left out
 }
 
 
@@ -66,7 +70,7 @@ def setup(get_config, write_config, addon_name: str) -> None:
     """Called once by the heatmap with its config helpers."""
     global _get_config, _write_config, _addon_name
     _get_config, _write_config, _addon_name = get_config, write_config, addon_name
-    focus_log.setup(enabled, lookup_key)    # first, so its file is open before the model fit reads it
+    focus_log.setup(enabled, lookup_key, _scroll_left_out)    # first, so its file is open before the model fit reads it
     estimator.use_anki_when_locked(lambda: mw.col.db if mw.col is not None else None)
     gui_hooks.profile_did_open.append(_on_profile_open)
     gui_hooks.profile_will_close.append(_on_profile_close)
@@ -101,7 +105,7 @@ def _migrate() -> None:
     """First run: if the Retention Tracker was already showing time left, carry its
     choices over so nothing disappears; everyone else starts with it off."""
     try:
-        stored = mw.addonManager.getConfig(_addon_name) or {}
+        stored = config_file.read(_addon_name) or {}
     except Exception:
         return
     # Done before, or already on. (A stored False proves nothing: the heatmap writes all
@@ -184,6 +188,7 @@ def _get_model():
     global _fitting, _model
     if mw.col is None or not enabled():
         return None
+    estimator.scroll_left_out = _scroll_left_out()     # for the fit and for today's reads
     try:
         cutoff = int(mw.col.sched.day_cutoff)
     except Exception:
@@ -192,7 +197,7 @@ def _get_model():
         path = mw.col.path
         log_path, away, reading = focus_log.path(), _away_is_lookup(), _reading_counts()
         # Fitted earlier today (Anki was restarted): the saved model, not ~2 s of fitting
-        key = (path, cutoff, log_path, bool(away), bool(reading))
+        key = (path, cutoff, log_path, bool(away), bool(reading), estimator.scroll_left_out)
         saved = startup_cache.model_get(key)
         if saved is not None and getattr(saved, "cutoff", None) == cutoff:
             _model = saved
@@ -303,7 +308,7 @@ def _progress(m, conn, cutoff: int, today: int, ds, factor: float, totals=None, 
         _left = (cutoff, time.time(), (totals[0].total() + totals[1].total()) * factor)
     own = conn is None
     if own:
-        conn = estimator.connect(mw.col.path)
+        conn = _db() if threading.current_thread() is threading.main_thread() else estimator.connect(mw.col.path)
     try:
         if _left_stale(cutoff) and (tree is not None or threading.current_thread() is threading.main_thread()
                                     or _left is None):
@@ -403,6 +408,12 @@ def estimate_run(prep, with_recent: bool = False) -> dict | None:
         return None
 
 
+def _db():
+    """For the short queries on the main thread: Anki's own connection, already open (opening
+    ours costs 4 ms each time). Read-only, and its SELECTs leave Undo alone."""
+    return estimator.AnkiReader(mw.col.db)
+
+
 def focus() -> tuple | None:
     """(stalled cards, answers) in the current session's recent window; see
     estimator.focus. None when switched off or not ready yet."""
@@ -410,7 +421,7 @@ def focus() -> tuple | None:
     if m is None or not m.mu or mw.col is None:
         return None
     try:
-        conn = estimator.connect(mw.col.path)
+        conn = _db()
         try:
             return estimator.focus(m, conn, int(mw.col.sched.day_cutoff))
         finally:
@@ -431,6 +442,10 @@ def _reading_counts() -> bool:
     return bool(_conf().get("focus_reading_counts", False))
 
 
+def _scroll_left_out() -> bool:
+    return bool(_conf().get("focus_scroll_left_out", True))
+
+
 def refit() -> None:
     """Drop the day's model so the next use fits it again (a setting it uses changed)."""
     global _model
@@ -446,7 +461,7 @@ def lock_in() -> dict | None:
     if m is None or not m.mu or m.lock_typical is None or mw.col is None:
         return None
     try:
-        conn = estimator.connect(mw.col.path)
+        conn = _db()
         try:
             today = estimator.lock_in(m, conn, int(mw.col.sched.day_cutoff), focus_log.today_index(),
                                       _away_is_lookup(), _reading_counts())
@@ -466,7 +481,7 @@ def block_focus(since_ms: int, until_ms: int) -> float | None:
     if m is None or not m.mu or mw.col is None:
         return None
     try:
-        conn = estimator.connect(mw.col.path)
+        conn = _db()
         try:
             rows = estimator.today_focus(m, conn, int(mw.col.sched.day_cutoff), focus_log.today_index(),
                                          _away_is_lookup(), _reading_counts())
@@ -486,7 +501,7 @@ def last_answer():
     if m is None or not m.mu or mw.col is None:
         return None
     try:
-        conn = estimator.connect(mw.col.path)
+        conn = _db()
         try:
             return estimator.last_answer(m, conn, int(mw.col.sched.day_cutoff), focus_log.today_index(),
                                          _away_is_lookup(), _reading_counts())
@@ -511,17 +526,12 @@ def lock_days() -> tuple | None:
 
 
 def _fmt_dur(sec: float) -> str:
-    m = int(round(sec / 60))
-    if m < 1:
-        return "&lt;1m"
-    if m < 60:
-        return f"{m}m"
-    return f"{m // 60}h {m % 60:02d}m"
+    return lang.dur(sec, "&lt;", pad=True)
 
 
 def _fmt_clock(sec_from_now: float) -> str:
     t = datetime.datetime.now() + datetime.timedelta(seconds=sec_from_now)
-    return f"{t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
+    return lang.clock(t, True)
 
 
 def show_left() -> bool:
@@ -564,13 +574,25 @@ _PILL_CSS = """<style>
 .rt-pill .rt-label { font-size: 9.5px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase;
   opacity: .5; margin: 0 5px 0 0; }
 .rt-dim { opacity: .15; font-weight: 400; }
-.rt-total { display: flex; justify-content: center; margin: 0 auto 14px; }
+.calm-t em { color: NEW; }
+.rt-total { display: flex; justify-content: center; margin: 0 auto 14px; max-width: 100%; }
+.rt-total > .rt-pill { max-width: 100%; }
+.rt-total > .rt-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .glass-deck-container .rt-total { margin: 12px auto 2px; }
 .rt-total .rt-pill, .rt-ov .rt-pill { height: 26px; line-height: 24px; border-radius: 13px; font-size: 12.5px; }
 .rt-total .rt-pill > span, .rt-ov .rt-pill > span { padding: 0 11px; }
 .rt-ov { display: flex; justify-content: center; margin: .5em 0 .9em; }
 .rt-ov-cell .rt-ov { margin: 2px 0 0; }
 .rt-ov-cell { padding-top: 0 !important; }
+/* A phone or slim window: no room for the Time column, so each deck's time sits under its name */
+.rt-inline { display: none; }
+@media (max-width: 600px) {
+  .rt-time, .rt-th { display: none !important; }
+  .rt-inline { display: block; margin: 1px 0 0 1.1em; font-size: 11px; font-weight: 600; line-height: 1.3;
+    white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .rt-inline > span { opacity: .55; }
+  .rt-inline .rt-new { color: NEW; opacity: .9; margin-left: 4px; }
+}
 </style>"""
 
 
@@ -581,15 +603,34 @@ def _pill_css() -> str:
 def _time_title(work: dict, new: dict) -> str:
     parts = []
     if work["n"]:
-        parts.append(f"Reviews {_fmt_range(work)}")
+        parts.append(tx("Reviews {time}", time=_fmt_range(work)))
     if new["n"]:
-        parts.append(f"{new['n']} new cards {_fmt_range(new)}")
+        parts.append(txn(new["n"], "{n} new cards {time}", "{n} new cards {time}", time=_fmt_range(new)))
     return " · ".join(parts).replace("&ndash;", "–").replace("&lt;", "<")
 
 
 def _time_pill(segments: list, only_new: bool = False) -> str:
     cls = "rt-pill rt-only-new" if only_new else "rt-pill"
     return f'<span class="{cls}">' + "".join(segments) + "</span>"
+
+
+def _time_inline(work: dict, new: dict) -> str:
+    """The same time as a little line under the deck's name, shown instead of the column on
+    narrow screens."""
+    if not work["n"] and not new["n"]:
+        return ""
+    bits = ([f"<span>{_fmt_dur(work['mean'])}</span>"] if work["n"] else []) + \
+        ([f'<span class="rt-new">+{_fmt_dur(new["mean"])}</span>'] if new["n"] else [])
+    return f'<span class="rt-inline" title="{_time_title(work, new)}">{"".join(bits)}</span>'
+
+
+def _time_beside(work: dict, new: dict) -> str:
+    """Aether layout: the time as quiet text at the right of the deck's name."""
+    if not work["n"] and not new["n"]:
+        return ""
+    text = (_fmt_dur(work["mean"]) if work["n"] else "") + \
+        (f'<em>+{_fmt_dur(new["mean"])}</em>' if new["n"] else "")
+    return f'<span class="calm-t" title="{_time_title(work, new)}">{text}</span>'
 
 
 def _time_cell(work: dict, new: dict) -> str:
@@ -611,6 +652,7 @@ def _time_cell(work: dict, new: dict) -> str:
 ROLL_MIN = 5
 _last_when = None       # (mode, minutes, text) at the last final deck list
 _seen_when = None       # the same for the deck list being drawn
+last_today = None       # seconds today's cards would take, from the last deck list (Aether layout's top line)
 _FINISH_ROLL = """<script>(function(){
   var FROM = %s, TO = %s;
   function wrap() {
@@ -663,8 +705,9 @@ def deck_browser(browser, content, done: bool = False) -> str:
     """Adds the Time column to the deck list (if on) and returns today's total pill
     (with its CSS) for the heatmap to place above itself; "" when off or not ready.
     done: nothing left to study today, after studying some; the pill says so."""
-    global _seen_when
+    global _seen_when, last_today
     _seen_when = None
+    last_today = None
     _sync_menu()
     cfg = _conf()
     if not cfg.get("time_estimate_enabled") or not (cfg.get("time_deck_column") or cfg.get("time_today_pill")):
@@ -676,7 +719,7 @@ def deck_browser(browser, content, done: bool = False) -> str:
     try:
         cutoff, today = int(mw.col.sched.day_cutoff), int(mw.col.sched.today)
         factor = m.wall if _desk() else 1.0
-        conn = estimator.connect(mw.col.path)
+        conn = _db()
         try:
             ds = estimator.pace(m, conn, cutoff)
             costs = estimator.card_costs(m, conn, today, cutoff, time.time(), ds)
@@ -698,18 +741,39 @@ def deck_browser(browser, content, done: bool = False) -> str:
         table = _calibration()
         p, left = _progress(m, None, cutoff, today, ds, factor, (total_work, total_new))
         fix = lambda c: estimator.corrected(estimator.summarize(c, factor), p, left, table)
-        cells = {did: _time_cell(fix(w), fix(n)) for did, (w, n) in raw.items()}
+        fixed = {did: (fix(w), fix(n)) for did, (w, n) in raw.items()}
+        cells = {did: _time_cell(w, n) for did, (w, n) in fixed.items()}
+        inline = {did: _time_inline(w, n) for did, (w, n) in fixed.items()}
+        beside = {did: _time_beside(w, n) for did, (w, n) in fixed.items()}
         w, n = fix(shown[0]), fix(shown[1])
+        last_today = ((w["mean"] if w["n"] else 0) + (n["mean"] if n["n"] else 0)) or None
     except Exception:
         return ""
 
-    if cfg.get("time_deck_column"):
+    calm = cfg.get("home_layout") in ("aether", "calm") and cfg.get("modern_deck_theme", True)
+    if cfg.get("time_deck_column") and calm:
+        # Aether layout: no column; the time sits at the right of the deck's name (shown on hover
+        # and for the current deck), with the narrow-screen line under it
+        def add_beside(mo):
+            did = int(mo.group(2))
+            row = mo.group(1)
+            if beside.get(did):
+                row = row.replace("</td>", beside[did] + inline.get(did, "") + "</td>", 1)
+            return row + mo.group(3)
+
+        content.tree = re.sub(r"(<tr class='deck[^']*' id='(\d+)'.*?)(<td align=center class=opts>)",
+                              add_beside, content.tree, flags=re.S)
+    elif cfg.get("time_deck_column"):
         html = content.tree.replace(
-            "<th class=optscol></th>", "<th class=count>Time</th><th class=optscol></th>", 1)
+            "<th class=optscol></th>", "<th class='count rt-th'>" + tx("Time") + "</th><th class=optscol></th>", 1)
 
         def add_cell(mo):
-            cell = cells.get(int(mo.group(2)))
-            return mo.group(1) + (cell or "<td></td>") + mo.group(3)
+            did = int(mo.group(2))
+            cell = cells.get(did)
+            row = mo.group(1)
+            if inline.get(did):     # the narrow-screen label, at the end of the name cell
+                row = row.replace("</td>", inline[did] + "</td>", 1)
+            return row + (cell or "<td></td>") + mo.group(3)
 
         # Each deck row ends with its options cell; the Time cell goes just before it.
         content.tree = re.sub(r"(<tr class='deck[^']*' id='(\d+)'.*?)(<td align=center class=opts>)",
@@ -724,10 +788,16 @@ def deck_browser(browser, content, done: bool = False) -> str:
             "var p=document.getElementById('rt-today'),b=document.querySelector('.glass-deck-container');"
             "if(!p)return;if(b){if(p.parentNode!==b)b.appendChild(p);return;}if(++n<60)setTimeout(move,50);}"
             "(window.hmAfterGlass=window.hmAfterGlass||[]).push(move);setTimeout(move,0);})();</script>")
-    if cfg.get("time_today_pill") and done:
-        out += ('<div class="rt-total" id="rt-today" title="Nothing left to study today">'
-                f'{_time_pill(["<span><span class=rt-label>Today</span>Done</span>"])}</div>' + move)
-    elif cfg.get("time_today_pill") and (w["n"] or n["n"]):
+    if not cfg.get("modern_deck_theme", True):     # a reminder, so only with the modern deck theme
+        pill = False
+    elif cfg.get("home_layout") in ("aether", "calm"):       # Aether's top line already gives the time
+        pill = False
+    else:
+        pill = cfg.get("time_today_pill")
+    if pill and done:
+        out += (f'<div class="rt-total" id="rt-today" title="{tx("Nothing left to study today")}">'
+                + _time_pill([f'<span><span class=rt-label>{tx("Today")}</span>{tx("Done")}</span>']) + "</div>" + move)
+    elif pill and (w["n"] or n["n"]):
         segs = []
         left = show_left()
         if w["n"]:
@@ -736,12 +806,12 @@ def deck_browser(browser, content, done: bool = False) -> str:
             _seen_when = ("left" if left else "finish",
                           w['mean'] / 60 if left else (time.time() + w['mean']) / 60, text)
             text = f'<span class="rt-when">{text}</span>'
-            when = f"~{text} left" if left else f"Finish ~{text}"
-            segs.append(f'<span><span class="rt-label">Today</span>{when}</span>')
+            when = tx("~{time} left", time=text) if left else tx("Finish ~{time}", time=text)
+            segs.append(f'<span><span class="rt-label">{tx("Today")}</span>{when}</span>')
         if n["n"]:
-            label = "" if w["n"] else '<span class="rt-label">Today</span>'
-            segs.append(f'<span class="rt-new">{label}+{_fmt_dur(n["mean"])} new</span>')
-        other = f"finish ~{_fmt_clock(w['mean'])}" if left else f"~{_fmt_dur(w['mean'])} of reviews"
+            label = "" if w["n"] else f'<span class="rt-label">{tx("Today")}</span>'
+            segs.append(f'<span class="rt-new">{label}{tx("+{time} new", time=_fmt_dur(n["mean"]))}</span>')
+        other = tx("finish ~{time}", time=_fmt_clock(w["mean"])) if left else tx("~{time} of reviews", time=_fmt_dur(w["mean"]))
         title = _time_title(w, n) + (f" · {other}" if w["n"] else "")
         out += (f'<div class="rt-total" id="rt-today" title="{title}">'
                 f'{_time_pill(segs, only_new=not w["n"])}</div>' + move)
@@ -766,9 +836,9 @@ def overview(overview_, content) -> None:
         rv = dict(rv, n=0)      # green reviews done: red learning cards alone don't count
     segs = []
     if rv["n"]:
-        segs.append(f'<span>Reviews ~{_fmt_dur(rv["mean"])}</span>')
+        segs.append(f'<span>{tx("Reviews ~{time}", time=_fmt_dur(rv["mean"]))}</span>')
     if nw["n"]:
-        segs.append(f'<span class="rt-new">{nw["n"]} new ~{_fmt_dur(nw["mean"])}</span>')
+        segs.append(f'<span class="rt-new">{tx("{n} new ~{time}", n=nw["n"], time=_fmt_dur(nw["mean"]))}</span>')
     if not segs:
         return
     # Spans only: the overview's numeric <b> tags get restyled into count pills.
@@ -873,9 +943,9 @@ def _render_accuracy() -> None:
     mine = str(acc.get("key", "")).startswith(f"{mw.col.path}|")
     res = acc.get("result") if mine else None
     if _acc_running:
-        status = "updating…" if res else "Working it out — about a minute."
+        status = tx("updating…") if res else tx("Working it out — about a minute.")
     elif mine and acc.get("error"):
-        status = "Couldn't run the check."
+        status = tx("Couldn't run the check.")
     else:
         status = ""
     try:
@@ -885,7 +955,6 @@ def _render_accuracy() -> None:
         html = (f"<body style='font:13px -apple-system,sans-serif;padding:20px;color:#999;background:"
                 f"{'#1f1f1f' if _is_night() else '#fff'}'>The accuracy page couldn't be drawn: "
                 f"{_h.escape(str(e))}<pre style='font-size:11px'>{_h.escape(traceback.format_exc())}</pre></body>")
-    from . import lowpower
     html = lowpower.into(html)
     if AnkiWebView is not None:
         d.web.setHtml(html)
@@ -946,7 +1015,7 @@ def show_accuracy(parent=None) -> None:
 
 def _new_accuracy_dialog(parent) -> QDialog:
     d = QDialog(parent)
-    d.setWindowTitle("Time Estimate Accuracy")
+    d.setWindowTitle(tx("Time Estimate Accuracy"))
     # Match the page's base color so there's no white flash while it loads.
     d.setStyleSheet(f"QDialog {{ background: {'#1f1f1f' if _is_night() else '#ffffff'}; }}")
     d.resize(780, 520)
@@ -960,7 +1029,7 @@ def _new_accuracy_dialog(parent) -> QDialog:
 def _add_menu() -> None:
     global _menu_action
     try:
-        _menu_action = QAction("Time Estimate Accuracy", mw)
+        _menu_action = QAction(tx("Time Estimate Accuracy"), mw)
         qconnect(_menu_action.triggered, lambda: show_accuracy())
         mw.form.menuTools.addAction(_menu_action)
         _menu_action.setVisible(False)
@@ -990,49 +1059,138 @@ def _on_profile_close() -> None:
 # ──────────────────────────────────────────────────────────────
 # Settings preview
 # ──────────────────────────────────────────────────────────────
+_RING_D = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"'
+
+
+def _preview_ring(parts) -> str:
+    """The deck list's ratio ring: (count, color) segments, done first."""
+    total = sum(n for n, _c in parts)
+    segs, off = [], 0.0
+    for n, c in parts:
+        if n and total:
+            pct = 100 * n / total
+            segs.append(f'<path class="rseg" stroke="{c}" stroke-dasharray="{pct:.1f}, 100" '
+                        f'stroke-dashoffset="-{off:.1f}" {_RING_D}/>')
+            off += pct
+    return f'<svg class="ring" viewBox="0 0 36 36"><path class="rbg" {_RING_D}/>{"".join(segs)}</svg>'
+
+
 def preview_page(column: bool, today_pill: bool, overview_line: bool, show_left_: bool, night: bool,
-                 counts_colors: tuple) -> str:
-    """Where Time Left shows up, drawn with sample numbers: the deck list's Time column,
-    today's pill under the decks, and the line on a deck's overview."""
+                 counts_colors: tuple, photo: tuple | None = None, glass: tuple = (True, 0.4),
+                 focus: str = "") -> str:
+    """Where Time Left shows up, drawn with sample numbers the way the home screen draws it:
+    the deck list (Time column, today's pill), a deck's overview, and focus (focus: the Live
+    stats focus section's HTML). counts_colors: the theme's (new, learn, due); photo: (path
+    relative to the add-on folder, strength) of the home screen's photo; glass: (on, opacity)."""
     w = {"n": 120, "mean": 2900, "lo": 2400, "hi": 3500}
     n = {"n": 20, "mean": 820, "lo": 600, "hi": 1100}
-    bg, fg = ("#252527", "#e2e2e2") if night else ("#f6f6f8", "#222222")
     new_c, learn_c, due_c = counts_colors
-    parts = []
+    done_c = "#2ecc71"
 
-    def label(text):
-        return f'<div class="lbl">{text}</div>'
+    def badge(v, kind):
+        return f'<span class="b {kind if v else "dim"}">{v}</span>'
 
-    if column:
-        rows = [("AnKing Step Deck", 20, 4, 120, w, n), ("Cardio", 6, 1, 38, dict(w, mean=950), dict(n, mean=240)),
-                ("Renal", 0, 0, 0, dict(w, n=0), dict(n, n=0))]
-        trs = "".join(
-            f'<tr><td class="dk">{name}</td><td class="c" style="color:{new_c if a else "inherit"}">'
-            f'{a if a else "<span class=rt-dim>0</span>"}</td>'
-            f'<td class="c" style="color:{learn_c if b else "inherit"}">{b if b else "<span class=rt-dim>0</span>"}</td>'
-            f'<td class="c" style="color:{due_c if c else "inherit"}">{c if c else "<span class=rt-dim>0</span>"}</td>'
-            f'{_time_cell(ww, nn)}</tr>'
-            for name, a, b, c, ww, nn in rows)
-        parts.append(label("Deck list") + '<table class="decks"><tr><th></th><th>New</th><th>Learn</th>'
-                     f'<th>Due</th><th>Time</th></tr>{trs}</table>')
+    rows = [("AnKing Step Deck", 20, 4, 120, w, n, 60),
+            ("Cardio", 6, 1, 38, dict(w, mean=950), dict(n, mean=240), 10),
+            ("Renal", 0, 0, 0, dict(w, n=0), dict(n, n=0), 0)]
+    trs = "".join(
+        f'<tr><td class="dk"><span class="ex">+</span>{name}</td><td>{badge(a, "new")}</td>'
+        f'<td>{badge(b, "lrn")}</td><td>{badge(c, "due")}</td>{_time_cell(ww, nn) if column else ""}'
+        f'<td>{_preview_ring(((done, done_c), (a, new_c), (b, learn_c), (c, due_c)))}</td></tr>'
+        for name, a, b, c, ww, nn, done in rows)
+    head = (f'<tr><th class="l">{tx("Deck")}</th><th>{tx("New")}</th><th>{tx("Learn")}</th><th>{tx("Due")}</th>'
+            + (f'<th>{tx("Time")}</th>' if column else "") + f'<th>{tx("Ratio")}</th></tr>')
+    today = ""
     if today_pill:
-        when = f"~{_fmt_dur(w['mean'])} left" if show_left_ else f"Finish ~{_fmt_clock(w['mean'])}"
-        segs = [f'<span><span class="rt-label">Today</span>{when}</span>',
-                f'<span class="rt-new">+{_fmt_dur(n["mean"])} new</span>']
-        parts.append(label("Under your decks") + f'<div class="rt-total">{_time_pill(segs)}</div>')
+        when = tx("~{time} left", time=_fmt_dur(w["mean"])) if show_left_ else tx("Finish ~{time}", time=_fmt_clock(w["mean"]))
+        today = '<div class="rt-total">' + _time_pill([
+            f'<span><span class="rt-label">{tx("Today")}</span>{when}</span>',
+            f'<span class="rt-new">{tx("+{time} new", time=_fmt_dur(n["mean"]))}</span>']) + "</div>"
+    decks = f'<div class="lbl">{tx("Deck list")}</div><div class="glass"><table class="dl">{head}{trs}</table>{today}</div>'
+
+    ov_pill = ""
     if overview_line:
-        segs = [f'<span>Reviews ~{_fmt_dur(w["mean"])}</span>',
-                f'<span class="rt-new">{n["n"]} new ~{_fmt_dur(n["mean"])}</span>']
-        parts.append(label("Deck overview") + f'<div class="rt-ov">{_time_pill(segs)}</div>')
-    if not parts:
-        parts.append('<div class="empty">Pick at least one place to show it.</div>')
-    css = (f"html,body{{margin:0;background:{bg};color:{fg};font:13px -apple-system,'Segoe UI',Roboto,sans-serif;"
-           "overflow:hidden}"
-           ".wrap{padding:12px 18px}.lbl{font-size:10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;"
-           "opacity:.45;margin:10px 0 6px}.wrap>.lbl:first-child{margin-top:0}"
-           ".rt-total,.rt-ov{justify-content:flex-start;margin:0}"
-           ".decks{border-collapse:collapse}.decks th{font-size:11px;font-weight:600;opacity:.55;padding:0 10px 4px}"
-           ".decks td{padding:4px 10px}.decks td.dk{padding-left:0;min-width:150px}.decks td.c{text-align:center;"
-           "font-weight:600}.empty{padding:24px;text-align:center;opacity:.6}")
-    return (f"<!doctype html><html><head><meta charset='utf-8'>{_pill_css()}<style>{css}</style></head>"
-            f"<body class='{'nightMode' if night else ''}'><div class='wrap'>{''.join(parts)}</div></body></html>")
+        ov_pill = ('<tr><td colspan=2 class="ovp"><div class="rt-ov">' + _time_pill([
+            f'<span>{tx("Reviews ~{time}", time=_fmt_dur(w["mean"]))}</span>',
+            f'<span class="rt-new">{tx("{n} new ~{time}", n=n["n"], time=_fmt_dur(n["mean"]))}</span>']) + "</div></td></tr>")
+    overview = (f'<div class="lbl">{tx("Deck overview")}</div><div class="ovname">AnKing Step Deck</div>'
+                '<div class="glass ovg"><table class="ovt"><tr><td><table class="cnt">'
+                f'<tr><td>{tx("New:")}</td><td><span class="op new">20</span></td></tr>'
+                f'<tr><td>{tx("Learning:")}</td><td><span class="op lrn">4</span></td></tr>'
+                f'<tr><td>{tx("To Review:")}</td><td><span class="op due">120</span></td></tr></table></td>'
+                f'<td class="st"><span class="study">{tx("Study Now")}</span></td></tr>{ov_pill}</table></div>')
+    lower = f"<div>{overview}</div>"
+    if focus:
+        lower += (f'<div><div class="lbl">{tx("Focus score")}</div><div class="lspanel{"" if night else " light"}">'
+                  f'<div class="sec">{focus}</div></div></div>')
+
+    on, op = glass[:2]          # then the blur in px (left out: the saved setting)
+    if photo and photo[0]:
+        if on:
+            panel = (f"background:linear-gradient(135deg,rgba(30,30,30,{op}) 0%,rgba(10,10,10,{max(0, op - .2)}) 100%);"
+                     "border:1px solid rgba(255,255,255,.08);box-shadow:0 8px 32px rgba(0,0,0,.4);" if night else
+                     f"background:linear-gradient(135deg,rgba(255,255,255,{op}) 0%,rgba(255,255,255,{max(0, op - .2)}) 100%);"
+                     "border:1px solid rgba(255,255,255,.18);box-shadow:0 8px 32px rgba(0,0,0,.1);")
+            panel += lowpower.blur_css(glass[2] if len(glass) > 2 else None)
+        else:
+            panel = (f"background:rgba(30,30,30,{op});border:1px solid rgba(255,255,255,.1);" if night else
+                     f"background:rgba(255,255,255,{op});border:1px solid rgba(0,0,0,.08);")
+        back = (f'body::before{{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;'
+                f'background:url("{photo[0]}") center/cover no-repeat;opacity:{float(photo[1]):.3f}}}'
+                ".lbl,.ovname{color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.55)}")
+    else:
+        panel = ("background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);"
+                 "box-shadow:0 2px 6px rgba(0,0,0,.2);" if night else
+                 "background:#fff;border:1px solid rgba(0,0,0,.08);box-shadow:0 2px 6px rgba(0,0,0,.05);")
+        back = ""
+    bg, fg, sub = ("#2c2c2c", "#ececee", "#9a9ea6") if night else ("#f5f5f5", "#222222", "#7b808a")
+    btn = ("border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.07)" if night
+           else "border:1px solid #c8c8cc;background:#fff")
+    css = (
+        f"html{{background:{bg}}}html,body{{margin:0;color:{fg};font:13px -apple-system,BlinkMacSystemFont,"
+        "'Segoe UI',Roboto,sans-serif;overflow-x:hidden}"
+        ".wrap{padding:8px 14px 8px;display:flex;flex-direction:column;gap:4px}"
+        f".lbl{{font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:{sub};margin:2px 2px 3px}}"
+        f".glass{{{panel}border-radius:16px;padding:10px 12px}}"
+        "table.dl{border-collapse:separate;border-spacing:0 1px;width:100%}"
+        ".dl th{font-size:9.5px;font-weight:700;letter-spacing:1px;text-transform:uppercase;opacity:.5;"
+        "padding:0 5px 7px;border-bottom:1px solid rgba(140,140,140,.15);text-align:center}"
+        ".dl th.l{text-align:left;padding-left:8px}.dl td{padding:4px 5px;text-align:center}"
+        ".dl td.dk{text-align:left;padding-left:8px;font-weight:600;font-size:13.5px;white-space:nowrap}"
+        ".ex{opacity:.55;margin-right:6px;font-weight:500}"
+        ".b{display:inline-block;width:38px;padding:2px 0;border-radius:11px;font-size:11.5px;font-weight:600}"
+        ".b.dim{opacity:.18;font-weight:400}"
+        f".new{{color:{new_c};background:{new_c}38;border:1px solid {new_c}80}}"
+        f".lrn{{color:{learn_c};background:{learn_c}38;border:1px solid {learn_c}80}}"
+        f".due{{color:{due_c};background:{due_c}38;border:1px solid {due_c}80}}"
+        ".ring{width:20px;height:20px;display:block;margin:auto;transform:rotate(-90deg)}"
+        ".rbg{fill:none;stroke:currentColor;opacity:.12}.rseg{fill:none;stroke-linecap:round}"
+        ".glass .rt-total{margin:10px auto 2px}"
+        ".lower{display:flex;gap:12px;align-items:flex-start}.lower>div{flex:1;min-width:0}"
+        ".ovname{text-align:center;font-size:15px;font-weight:700;margin:0 0 5px}"
+        ".ovg{width:fit-content;max-width:100%;box-sizing:border-box;margin:0 auto;padding:10px 16px}"
+        ".ovt{border-collapse:collapse}.cnt td{padding:3px 6px;font-size:13px}"
+        ".cnt td:first-child{opacity:.8;font-weight:500;white-space:nowrap}"
+        ".op{display:inline-block;padding:2px 9px;border-radius:12px;font-size:12px;font-weight:700;"
+        "min-width:30px;text-align:center}"
+        f".st{{padding-left:14px;vertical-align:middle}}.study{{display:inline-block;padding:5px 14px;"
+        f"border-radius:7px;{btn};font-weight:600;white-space:nowrap}}"
+        ".ovp{text-align:center;padding-top:6px}.ovp .rt-ov{margin:0}"
+        # the Live stats panel (marker.js), as the focus section sits in it
+        ".lspanel{font:13px/1.3 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:rgba(255,255,255,.93);"
+        "width:224px;margin:0 auto;padding:14px;box-sizing:border-box;border-radius:14px;"
+        "background:rgba(24,24,30,.84);border:1px solid rgba(255,255,255,.08);box-shadow:0 10px 30px rgba(0,0,0,.3)}"
+        ".lspanel.light{color:#1a1e26;background:rgba(255,255,255,.9);border-color:rgba(20,26,40,.09);"
+        "box-shadow:0 10px 30px rgba(20,26,40,.14)}"
+        ".lspanel .row{display:flex;justify-content:space-between;align-items:baseline;gap:12px}"
+        ".lspanel .label{font-size:12.5px;color:rgba(255,255,255,.68)}.lspanel.light .label{color:#555d6b}"
+        ".lspanel .sub,.lspanel .desc{font-size:11.5px;color:rgba(255,255,255,.5)}"
+        ".lspanel.light .sub,.lspanel.light .desc{color:#717986}"
+        ".lspanel .big{font-size:17px;font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums}"
+        ".lspanel .desc{line-height:1.35;margin:8px 0 0}"
+        "@media (max-width:560px){.lower{flex-direction:column}.lower>div{width:100%}}"
+        f"{back}")
+    pills = _PILL_CSS.replace("NEW", new_c)       # the time pills in the theme's "new" color
+    return (f"<!doctype html><html><head><meta charset='utf-8'>{pills}<style>{css}</style></head>"
+            f"<body class='{'nightMode' if night else ''}'><div class='wrap'>{decks}"
+            f"<div class='lower'>{lower}</div></div></body></html>")

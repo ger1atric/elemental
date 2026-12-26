@@ -24,12 +24,17 @@ from __future__ import annotations
 
 import math
 import statistics
+import datetime
 import time
 
+from . import lang
+from .lang import num, tx, txn
+
 try:
-    from . import estimator as E
+    from . import estimator as E, lowpower
 except ImportError:         # run as a script
     import estimator as E
+    import lowpower
 
 BACKTEST_DAYS = 60
 MIN_ANSWERS = 20            # days lighter than this (or a fifth of your usual day) aren't scored
@@ -327,21 +332,21 @@ def score(points: list, held_out: bool = False) -> list:
 # ──────────────────────────────────────────────────────────────
 W, H = 300, 176                  # chart size (viewBox)
 PL, PR, PT, PB = 50, 10, 10, 26  # plot padding
-_WHEN = {0.0: "Start", 0.5: "Halfway", 0.9: "Near the end"}
+_WHEN = {0.0: tx("Start|of the day"), 0.5: tx("Halfway"), 0.9: tx("Near the end")}
 
 
 def _mins(v: float) -> str:
     v = round(v)
     if v < 60:
-        return f"{v} min"
-    return f"{v // 60}h" if v % 60 == 0 else f"{v // 60}h {v % 60:02d}m"
+        return tx("{n} min", n=v)
+    return tx("{n}h", n=v // 60) if v % 60 == 0 else tx("{h}h {m}m", h=v // 60, m=f"{v % 60:02d}")
 
 
 def _early_late(v: float) -> str:
     """'12 min late' / '5 min early' / 'on time'."""
     if round(abs(v)) == 0:
-        return "on time"
-    return f"{_mins(abs(v))} {'late' if v > 0 else 'early'}"
+        return tx("on time")
+    return tx("{time} late" if v > 0 else "{time} early", time=_mins(abs(v)))
 
 
 def _frame(lo, hi, ticks, fmt, ink) -> tuple:
@@ -368,17 +373,17 @@ def _minutes_chart(rows, raw, ink, accent) -> str:
     top = max(step, math.ceil(worst / step) * step)
     ticks = list(range(-top, top + 1, step))
     g, x, y, bw = _frame(-top, top, ticks,
-                         lambda t: "on time" if t == 0 else f"{abs(t)} {'late' if t > 0 else 'early'}", ink)
+                         lambda t: tx("on time") if t == 0 else tx("{time} late" if t > 0 else "{time} early", time=abs(t)), ink)
     g.append(f'<line x1="{PL}" x2="{W - PR}" y1="{y(0):.1f}" y2="{y(0):.1f}" class="ref"/>')
     before = {r["f"]: r for r in raw}
     for r in rows:
         cx, (a, b) = x(r["f"]), r["spread_min"]
-        when = _WHEN.get(r["f"], f"{r['f']:.0%} of the way through")
+        when = _WHEN.get(r["f"], tx("{pct} of the way through", pct=f"{r['f']:.0%}"))
         b4 = before.get(r["f"])
-        tip = (f"<b>{when}</b> · about {_mins(r['left'])} left<br>"
-               f"Most days finished between {_early_late(a)} and {_early_late(b)}<br>"
-               f"On average: {_early_late(r['avg_min'])}"
-               + (f"<br>Before the correction: {_early_late(b4['avg_min'])} on average" if b4 else ""))
+        tip = (f"<b>{when}</b> · " + tx("about {time} left", time=_mins(r["left"])) + "<br>"
+               + tx("Most days finished between {a} and {b}", a=_early_late(a), b=_early_late(b)) + "<br>"
+               + tx("On average: {x}", x=_early_late(r["avg_min"]))
+               + ("<br>" + tx("Before the correction: {x} on average", x=_early_late(b4["avg_min"])) if b4 else ""))
         g.append(f'<rect x="{cx - bw / 2:.1f}" y="{y(b):.1f}" width="{bw:.1f}" height="{max(y(a) - y(b), 2):.1f}" '
                  f'rx="4" fill="{accent}" fill-opacity=".32" stroke="{accent}" stroke-opacity=".55"/>'
                  f'<circle cx="{cx:.1f}" cy="{y(r["avg_min"]):.1f}" r="3.6" fill="{accent}" '
@@ -405,18 +410,16 @@ def _scatter_svg(pts: list, when: str, ink: dict, accent: str) -> str:
         g.append(f'<line x1="{SL}" x2="{SW - SR}" y1="{y(t):.1f}" y2="{y(t):.1f}" class="grid"/>'
                  f'<text x="{SL - 6}" y="{y(t) + 3.5:.1f}" text-anchor="end" class="tk">{_mins(t) if t else "0"}</text>'
                  f'<text x="{x(t):.1f}" y="{SH - SB + 14}" text-anchor="middle" class="tk">{_mins(t) if t else "0"}</text>')
-    g.append(f'<text x="{SL + pw / 2:.1f}" y="{SH - 2}" text-anchor="middle" class="tk">Estimate</text>'
+    g.append(f'<text x="{SL + pw / 2:.1f}" y="{SH - 2}" text-anchor="middle" class="tk">{tx("Estimate")}</text>'
              f'<text x="8" y="{ST + ph / 2:.1f}" text-anchor="middle" class="tk" '
-             f'transform="rotate(-90 8 {ST + ph / 2:.1f})">What it took</text>'
+             f'transform="rotate(-90 8 {ST + ph / 2:.1f})">{tx("What it took")}</text>'
              f'<line x1="{x(0):.1f}" y1="{y(0):.1f}" x2="{x(top):.1f}" y2="{y(top):.1f}" class="ref"/>'
-             f'<text x="{SL + 8}" y="{ST + 14}" class="tk">took longer ↑</text>'
-             f'<text x="{SW - SR - 8}" y="{SH - SB - 8}" text-anchor="end" class="tk">↓ finished early</text>')
+             f'<text x="{SL + 8}" y="{ST + 14}" class="tk">{tx("took longer ↑")}</text>'
+             f'<text x="{SW - SR - 8}" y="{SH - SB - 8}" text-anchor="end" class="tk">{tx("↓ finished early")}</text>')
     for date, est, act, inside in sorted(pts, key=lambda p: p[0]):
-        lt = time.localtime(date)
-        day = f'{time.strftime("%a, %b", lt)} {lt.tm_mday}' if date else "A day"
-        tip = (f"<b>{day}</b> · {when}<br>Estimate {_mins(est)}, took {_mins(act)}<br>"
-               f"{_early_late(act - est).capitalize()}, "
-               f"{'inside' if inside else 'outside'} the range shown")
+        day = lang.short_day(datetime.datetime.fromtimestamp(date), weekday=True) if date else tx("A day")
+        tip = (f"<b>{day}</b> · {when}<br>" + tx("Estimate {a}, took {b}", a=_mins(est), b=_mins(act)) + "<br>"
+               + tx("{x}, inside the range shown" if inside else "{x}, outside the range shown", x=_early_late(act - est).capitalize()))
         fill = f'fill="{accent}"' if inside else f'fill="{ink["ring"]}" fill-opacity=".35"'
         g.append(f'<circle cx="{x(est):.1f}" cy="{y(act):.1f}" r="4" {fill} stroke="{accent}" stroke-width="1.5"/>'
                  f'<circle cx="{x(est):.1f}" cy="{y(act):.1f}" r="9" fill="transparent" data-tip="{tip}"/>')
@@ -446,18 +449,17 @@ def _scatter_panel(days: dict, ink: dict, accent: str) -> str:
     shown = [(f, name) for f, name in _WHEN.items() if days.get(str(f))]
     if not shown:
         return ""
-    short = {"Near the end": "End"}
+    short = {tx("Near the end"): tx("End|of the day")}
     seg = "".join(f'<button data-f="sc{i}" class="{"on" if i == 0 else ""}">{short.get(name, name)}</button>'
                   for i, (_, name) in enumerate(shown))
     charts = "".join(f'<div class="sc" id="sc{i}" style="{"" if i == 0 else "display:none"}">'
                      f'{_scatter_svg(days[str(f)], name.lower(), ink, accent)}</div>'
                      for i, (f, name) in enumerate(shown))
     key = (f'<span><svg width="10" height="10"><circle cx="5" cy="5" r="3.6" fill="{accent}" stroke="{accent}"/>'
-           f'</svg>Finished inside the range</span><span><svg width="10" height="10"><circle cx="5" cy="5" r="3.6" '
-           f'fill="none" stroke="{accent}" stroke-width="1.5"/></svg>Outside it</span>')
-    return (f'<div class="glass"><div class="head"><div class="title">Estimate vs. what it took</div>'
-            f'<div class="seg">{seg}</div></div><div class="how">One dot per day, estimated at the point you '
-            f'pick. On the dashed line = spot on.</div>{charts}<div class="key">{key}</div></div>')
+           f'</svg>{tx("Finished inside the range")}</span><span><svg width="10" height="10"><circle cx="5" cy="5" r="3.6" '
+           f'fill="none" stroke="{accent}" stroke-width="1.5"/></svg>{tx("Outside it")}</span>')
+    return (f'<div class="glass"><div class="head"><div class="title">{tx("Estimate vs. what it took")}</div>'
+            f'<div class="seg">{seg}</div></div><div class="how">{tx("One dot per day, estimated at the point you pick. On the dashed line = spot on.")}</div>{charts}<div class="key">{key}</div></div>')
 
 
 def page(res: dict | None, night: bool, accent: str, status: str = "",
@@ -486,7 +488,7 @@ def page(res: dict | None, night: bool, accent: str, status: str = "",
            "font:13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
            "-webkit-font-smoothing:antialiased;box-sizing:border-box}" + photo +
            f".glass{{{panel}border-radius:16px;padding:12px 14px;"
-           "backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}"
+           + lowpower.blur_css() + "}"
            ".stats{display:grid;grid-template-columns:repeat(3,1fr);margin-bottom:12px;padding:12px 4px}"
            f".stat{{padding:0 14px}}.stat+.stat{{border-left:1px solid rgba({ink['line']},.12)}}"
            f".cap{{font-size:9px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:{ink['sub']}}}"
@@ -515,7 +517,7 @@ def page(res: dict | None, night: bool, accent: str, status: str = "",
     head = (f"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=width=device-width>"
             f"<style>{css}</style></head><body>")
     if not res or not res.get("fixed") or "miss_min" not in res["fixed"][0]:
-        msg = status or "Not enough review history yet."
+        msg = status or tx("Not enough review history yet.")
         return head + f'<div class="glass empty">{msg}</div></body></html>'
 
     rows, raw = res["fixed"], res.get("raw") or []
@@ -524,23 +526,21 @@ def page(res: dict | None, night: bool, accent: str, status: str = "",
     stats = "".join(
         f'<div class="stat"><div class="cap">{cap}</div><div class="big">{val}</div>'
         f'<div class="was">{sub}</div></div>' for cap, val, sub in (
-            ("Usually off by", _mins(mid["miss_min"]),
-             f"at the halfway point (~{_mins(mid['left'])} left)"),
-            ("Finish inside the range", f"{mid['caught'] * 10:.0f} in 10 days", "the goal is 8 in 10"),
-            ("Early or late?", "On time" if abs(lean) < 2 else _early_late(lean).capitalize(),
-             "on average, at the halfway point"),
+            (tx("Usually off by"), _mins(mid["miss_min"]),
+             tx("at the halfway point (~{time} left)", time=_mins(mid["left"]))),
+            (tx("Finish inside the range"), tx("{n} in 10 days", n=f"{mid['caught'] * 10:.0f}"), tx("the goal is 8 in 10")),
+            (tx("Early or late?"), tx("On time") if abs(lean) < 2 else _early_late(lean).capitalize(),
+             tx("on average, at the halfway point")),
         ))
     key1 = (f'<span><svg width="12" height="12"><rect width="12" height="12" rx="3" fill="{accent}" '
-            f'fill-opacity=".32" stroke="{accent}" stroke-opacity=".55"/></svg>Where most days finished</span>'
-            f'<span><svg width="10" height="10"><circle cx="5" cy="5" r="3.6" fill="{accent}"/></svg>Average</span>')
-    lt = time.localtime(res["computed"])
-    when = (f'{time.strftime("%b", lt)} {lt.tm_mday}, {lt.tm_hour % 12 or 12}:{lt.tm_min:02d} '
-            f'{"AM" if lt.tm_hour < 12 else "PM"}')
-    foot = f'Based on your last {res["days"]} days · updated {when}' + (f" · {status}" if status else "")
+            f'fill-opacity=".32" stroke="{accent}" stroke-opacity=".55"/></svg>{tx("Where most days finished")}</span>'
+            f'<span><svg width="10" height="10"><circle cx="5" cy="5" r="3.6" fill="{accent}"/></svg>{tx("Average")}</span>')
+    at = datetime.datetime.fromtimestamp(res["computed"])
+    when = f"{lang.short_day(at)}, {lang.clock(at, True)}"
+    foot = tx("Based on your last {n} days · updated {when}", n=res["days"], when=when) + (f" · {status}" if status else "")
     body = (f'<div class="glass stats">{stats}</div><div class="charts">'
-            f'<div class="glass"><div class="title">How early or late you finished</div>'
-            f'<div class="how">Compared with the estimate at each point in the day. '
-            f'Bars closer to “on time” are better.</div>{_minutes_chart(rows, raw, ink, accent)}'
+            f'<div class="glass"><div class="title">{tx("How early or late you finished")}</div>'
+            f'<div class="how">{tx("Compared with the estimate at each point in the day. Bars closer to “on time” are better.")}</div>{_minutes_chart(rows, raw, ink, accent)}'
             f'<div class="key">{key1}</div></div>'
             f'{_scatter_panel(res.get("days_list") or {}, ink, accent)}</div>'
             f'<div class="glass foot">{foot}</div><div id="tip"></div><script>{_TIP_JS}</script>')

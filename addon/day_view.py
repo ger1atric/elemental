@@ -24,12 +24,15 @@ import statistics
 from aqt import mw
 from aqt.qt import QDialog, QVBoxLayout
 
+from . import lang
+from .lang import num, tx, txn
+
 try:
     from aqt.webview import AnkiWebView
 except ImportError:         # very old Anki: no bridge for clicks, so no day view
     AnkiWebView = None
 
-from . import estimator as E
+from . import estimator as E, lowpower, touch
 from .icons import icon
 
 TOPIC_MIN_REVIEWS = 10      # topics with this many reviews rank first; smaller ones fill the rest
@@ -42,13 +45,20 @@ FOCUS_SESSION_MIN = 5       # answers before a session gets its own focus color
 
 _get_config = lambda: {}
 _edit_note = lambda date_str: False
+_write_config = None
+_journal_changed = lambda: None
 _win = None
+DONE_CHIPS = 5          # quick-add chips: the things you've logged most
 
 
-def setup(get_config, edit_note) -> None:
-    """edit_note(date_str) opens the note dialog and returns True when it saved."""
-    global _get_config, _edit_note
+def setup(get_config, edit_note, write_config=None, journal_changed=None) -> None:
+    """edit_note(date_str) opens the note dialog and returns True when it saved. write_config
+    saves the Done list; journal_changed redraws the heatmap after it changes."""
+    global _get_config, _edit_note, _write_config, _journal_changed
     _get_config, _edit_note = get_config, edit_note
+    _write_config = write_config
+    if journal_changed is not None:
+        _journal_changed = journal_changed
     from aqt import gui_hooks
     gui_hooks.profile_will_close.append(close)
 
@@ -96,8 +106,8 @@ def _firsts(conn, cids) -> dict:
 
 def _totals(rows, firsts, ro, exclude_new) -> dict:
     """{date: [answers, ms, retention rows, passed, new]} with the heatmap's retention:
-    every answer but a card's first view (with exclude_new, none of a new card's
-    answers on the day you met it)."""
+    every answer but a card's first view (with exclude_new, only cards that have
+    graduated: no learning-step answers)."""
     days = {}
     # A day changes only at (local) midnight, which is always on a 15-minute mark, so
     # look each 15-minute stretch's date up once rather than once per answer.
@@ -119,7 +129,7 @@ def _totals(rows, firsts, ro, exclude_new) -> dict:
         first_view = rid == fid and rtype == 0
         if first_view:
             t[4] += 1
-        if first_view or (exclude_new and day_of(fid) == d):
+        if first_view or (exclude_new and rtype == 0):
             continue
         t[2] += 1
         t[3] += ease > 1
@@ -129,12 +139,12 @@ def _totals(rows, firsts, ro, exclude_new) -> dict:
 _usual_cache = {}       # (collection, day start, decks, rollover, exclude_new, cards) -> _usual()
 
 
-def _usual(conn, start: int, deck_ids, ro, exclude_new) -> dict | None:
+def _usual(conn, start: int, deck_ids, ro, exclude_new, path=None) -> dict | None:
     """Medians of your study days in the USUAL_DAYS before the day. They only look at
     days before it, which don't change, so each is worked out once a session (stepping
     between days, or opening one again, is quick)."""
     try:
-        key = (mw.col.path, start, tuple(sorted(int(d) for d in deck_ids)) if deck_ids else None, ro,
+        key = (path or mw.col.path, start, tuple(sorted(int(d) for d in deck_ids)) if deck_ids else None, ro,
                bool(exclude_new), conn.execute("SELECT count() FROM cards").fetchone()[0])
     except Exception:
         key = None
@@ -193,7 +203,7 @@ def _card_text(sfld, flds) -> str:
     s = "".join(out).strip()
     if used >= TEXT_MAX:
         s += "…"
-    return s or "<i>(no text)</i>"
+    return s or f'<i>{tx("(no text)")}</i>'
 
 
 def _tidy(part: str) -> str:
@@ -350,21 +360,16 @@ def collect(d: datetime.date, deck_ids=None) -> dict:
 # Page
 # ──────────────────────────────────────────────────────────────
 def _dur(sec: float) -> str:
-    mins = int(round(sec / 60))
-    if mins < 1:
-        return "<1m"
-    return f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins}m"
+    return lang.dur(sec, "<")
 
 
 def _clock(ts: float) -> str:
-    t = datetime.datetime.fromtimestamp(ts)
-    return f"{t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
+    return lang.clock(datetime.datetime.fromtimestamp(ts), True)
 
 
 def _secs(a: dict) -> str:
     ms = a["ms"]
-    s = f"{ms / 1000:.0f}s+" if ms >= 60000 and ms % 1000 == 0 else f"{ms / 1000:.1f}s"
-    return s
+    return tx("{n}s", n=f"{ms / 1000:.0f}") + "+" if ms >= 60000 and ms % 1000 == 0 else tx("{n}s", n=lang.dec(f"{ms / 1000:.1f}"))
 
 
 def _hex(rgb) -> str:
@@ -376,7 +381,7 @@ def _focus_of(xs: list) -> float | None:
     return sum(1 for x in xs if x <= E.LOCK_SD) / len(xs) if xs else None
 
 
-_EASE = {1: "Again", 2: "Hard", 3: "Good", 4: "Easy"}
+_EASE = {1: tx("Again"), 2: tx("Hard"), 3: tx("Good"), 4: tx("Easy")}
 
 
 def _ease_colors(night: bool) -> dict:
@@ -407,12 +412,12 @@ def _timeline(data: dict, ink: dict, colors) -> str:
         f = _focus_of([a["x"] for a in s])
         fill = colors(f) if f is not None and len(s) >= FOCUS_SESSION_MIN else ink["short"]
         revs = [a for a in s if a["type"] == 1]
-        tip = (f"<b>{_clock(t0)} – {_clock(t1)}</b><br>{len(s)} card{'s' if len(s) != 1 else ''} in "
-               f"{_dur(sum(a['ms'] for a in s) / 1000)}")
+        tip = (f"<b>{_clock(t0)} – {_clock(t1)}</b><br>"
+               + txn(len(s), "{n} card in {time}", "{n} cards in {time}", time=_dur(sum(a["ms"] for a in s) / 1000)))
         if f is not None:
-            tip += f"<br>Focus {round(100 * f)}%"
+            tip += "<br>" + tx("Focus {pct}", pct=f"{round(100 * f)}%")
         if revs:
-            tip += f"<br>Retention {round(100 * sum(a['ease'] > 1 for a in revs) / len(revs))}%"
+            tip += "<br>" + tx("Retention {pct}", pct=f"{round(100 * sum(a['ease'] > 1 for a in revs) / len(revs))}%")
         svg += (f'<rect x="{x0:.1f}" y="{22 - bh / 2:.1f}" width="{x1 - x0:.1f}" height="{bh:.1f}" rx="3" '
                 f'fill="{fill}" fill-opacity=".85" data-tip="{html.escape(tip)}"/>')
     return svg + "</svg>"
@@ -432,15 +437,15 @@ def _tiles(data: dict, focus_html: str) -> str:
     def tile(cap, val, sub):
         return f'<div class="stat"><div class="cap">{cap}</div><div class="big">{val}</div><div class="was">{sub}</div></div>'
 
-    ret = f"{100 * ret_p / ret_n:.1f}%" if ret_n else "–"
+    ret = lang.dec(f"{100 * ret_p / ret_n:.1f}%") if ret_n else "–"
     parts = [
-        tile("Cards", f"{n:,}", f"usual {round(u['n']):,}" if u else ""),
-        tile("Time", _dur(ms / 1000), f"usual {_dur(u['sec'])}" if u else ""),
-        tile("Retention", ret, f"usual {100 * u['ret']:.1f}%" if u.get("ret") is not None else ""),
+        tile(tx("Cards"), num(n), tx("usual {x}", x=num(round(u["n"]))) if u else ""),
+        tile(tx("Time"), _dur(ms / 1000), tx("usual {x}", x=_dur(u["sec"])) if u else ""),
+        tile(tx("Retention"), ret, tx("usual {x}", x=lang.dec(f"{100 * u['ret']:.1f}%")) if u.get("ret") is not None else ""),
     ]
     if focus_html:
         parts.append(focus_html)
-    parts.append(tile("New", f"{new:,}", f"usual {round(u['new'])}" if u else ""))
+    parts.append(tile(tx("New"), num(new), tx("usual {x}", x=round(u["new"])) if u else ""))
     return f'<div class="glass stats" style="grid-template-columns:repeat({len(parts)},1fr)">{"".join(parts)}</div>'
 
 
@@ -461,17 +466,17 @@ def _topics_html(t: dict, review_ret, accent: str) -> str:
                 if line is not None and line > lo else "")
         sub = f'{html.escape(g["sub"])} · ' if g["sub"] else ""
         rows += (f'<div class="topic"><div class="tname">{html.escape(g["label"])}'
-                 f'<div class="was">{sub}{g["rev"]} review{"s" if g["rev"] != 1 else ""}</div></div>'
+                 f'<div class="was">{sub}{txn(g["rev"], "{n} review", "{n} reviews")}</div></div>'
                  f'<div class="track"><div class="fill" style="width:{bar:.1f}%"></div>{mark}</div>'
                  f'<div class="tpct">{r:.0f}%</div></div>')
     out = ""
     if t["weak"]:
-        out += f'<div class="title">Weakest topics</div>{rows}{_TOPIC_FOOT}'
+        out += f'<div class="title">{tx("Weakest topics")}</div>{rows}{_TOPIC_FOOT}'
     if t["new_from"]:
         chips = "".join(f'<span class="chip">{html.escape(g["label"])} · {g["new"]}</span>' for g in t["new_from"])
         if t["mode"] != "deck" and t["untagged_new"]:
-            chips += f'<span class="was" style="padding:3px 2px">+{t["untagged_new"]} untagged</span>'
-        out += f'<div class="title" style="margin-top:12px">New cards from</div><div class="chips">{chips}</div>'
+            chips += f'<span class="was" style="padding:3px 2px">+{tx("{n} untagged", n=t["untagged_new"])}</span>'
+        out += f'<div class="title" style="margin-top:12px">{tx("New cards from")}</div><div class="chips">{chips}</div>'
     return f'<div class="glass">{out}</div>'
 
 
@@ -482,11 +487,11 @@ def _lists(data: dict, has_focus: bool) -> tuple:
     for a in ans:
         ivl = a["last_ivl"]
         rows.append([_clock(a["rid"] / 1000), a["text"], a["ease"], _secs(a),
-                     None if a["usual"] is None else f"{a['usual']:.0f}s", a["cid"], _ivl(ivl),
-                     f"{ivl} day{'s' if ivl != 1 else ''}" if ivl > 0 else ""])
+                     None if a["usual"] is None else tx("{n}s", n=f"{a['usual']:.0f}"), a["cid"], _ivl(ivl),
+                     txn(ivl, "{n} day", "{n} days") if ivl > 0 else ""])
 
     def default(a):
-        return {"new": "new", "learn": "learning", "relearn": "relearning"}.get(a["kind"], "")
+        return {"new": tx("new"), "learn": tx("learning"), "relearn": tx("relearning")}.get(a["kind"], "")
 
     tabs = {"all": [[i, default(a)] for i, a in enumerate(ans)]}
     again = [i for i, a in enumerate(ans) if a["ease"] == 1]
@@ -501,7 +506,7 @@ def _lists(data: dict, has_focus: bool) -> tuple:
     for i, a in enumerate(ans):
         seen.setdefault(a["cid"], []).append(i)
     rep = sorted((v for v in seen.values() if len(v) >= REPEATED), key=lambda v: (-len(v), v[0]))
-    tabs["rep"] = [[v[0], f"{len(v)} times"] for v in rep]
+    tabs["rep"] = [[v[0], tx("{n} times", n=len(v))] for v in rep]
     return rows, tabs
 
 
@@ -510,16 +515,16 @@ def _ivl(ivl: int) -> str:
     learning step): '12d', '7 wk', '5 mo', '1.5 yr', '10m'; '–' for a new card."""
     if ivl < 0:
         sec = -ivl
-        return f"{max(1, round(sec / 60))}m" if sec < 3600 else f"{round(sec / 3600)}h"
+        return tx("{m}m", m=max(1, round(sec / 60))) if sec < 3600 else tx("{n}h", n=round(sec / 3600))
     if ivl == 0:
         return "–"
     if ivl < 14:
-        return f"{ivl}d"
+        return tx("{n}d", n=ivl)
     if ivl < 60:
-        return f"{round(ivl / 7)} wk"
+        return tx("{n} wk", n=round(ivl / 7))
     if ivl < 365:
-        return f"{round(ivl / 30.4)} mo"
-    return f"{round(ivl / 365.25, 1):g} yr"
+        return tx("{n} mo", n=round(ivl / 30.4))
+    return tx("{n} yr", n=f"{round(ivl / 365.25, 1):g}")
 
 
 _JS = """
@@ -546,19 +551,20 @@ function show(k) {
       '</span></div>');
   });
   document.getElementById('cards').innerHTML = out.join('') ||
-    '<div class="was" style="padding:14px 0;text-align:center">None on this day.</div>';
+    '<div class="was" style="padding:14px 0;text-align:center">' + TX("None on this day.") + '</div>';
 }
 document.querySelectorAll('.tabs button').forEach(function (b) { b.onclick = function () { show(b.dataset.k); }; });
 document.getElementById('cards').addEventListener('click', function (e) {
   var r = e.target.closest('.crow');
-  if (r) pycmd('day:browse:' + r.dataset.cid);
+  if (r) browse(r.dataset.cid);
 });
-var ob = document.getElementById('open');
-if (ob) ob.onclick = function () {
+function browse(on) {      // the tab's cards, on the one clicked
   var seen = {}, ids = [];
   D.tabs[cur].forEach(function (p) { var c = D.rows[p[0]][5]; if (!seen[c]) { seen[c] = 1; ids.push(c); } });
-  if (ids.length) pycmd('day:browse:' + ids.join(','));
-};
+  if (ids.length) pycmd('day:browse:' + ids.join(',') + ':' + (on || '') + ':' + cur);
+}
+var ob = document.getElementById('open');
+if (ob) ob.onclick = function () { browse(); };
 document.addEventListener('keydown', function (e) {
   if (e.key === 'ArrowLeft') pycmd('day:go:-1');
   else if (e.key === 'ArrowRight') pycmd('day:go:1');
@@ -594,8 +600,76 @@ def theme(night: bool, accent: str, backdrop: dict | None = None, glass: float =
     return ink, panel, photo
 
 
+def _done_panel(done: list, auto: list, recent: list, ink: dict, color: str, note: str = "") -> str:
+    """The Journal card: the day's note, typed in place at the top (sent on every change, saved a
+    moment later by the window, see DayWindow._note_typed), then what you did that day: a list
+    you add to (Enter or Add), quick-add chips for the things you log most, and the automatic
+    items (journal.auto_items: finished all reviews / new cards; not removable, they come from
+    your reviews). Kept in the page; each change is saved through pycmd."""
+    line = ink["line"]
+    css = (f".drow{{display:flex;align-items:center;gap:9px;padding:6px 2px;border-top:1px solid rgba({line},.09);"
+           f"font-size:13px}}.drow:first-child{{border-top:0}}"
+           f".dchk{{flex:none;width:18px;height:18px;border-radius:5px;background:{color}33;color:{color};"
+           f"display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}}"
+           f".dtxt{{flex:1;min-width:0;overflow-wrap:anywhere}}"
+           f".dx{{all:unset;cursor:pointer;color:{ink['sub']};padding:0 4px;font-size:14px}}.dx:hover{{color:{ink['fg']}}}"
+           f".dauto{{font-size:10px;font-weight:600;padding:1px 7px;border-radius:999px;color:{ink['sub']};"
+           f"background:rgba({line},.08)}}"
+           f".dadd{{display:flex;gap:8px;margin-top:8px}}"
+           f".dadd input{{flex:1;min-width:0;font:inherit;font-size:13px;color:{ink['fg']};background:rgba({line},.07);"
+           f"border:1px solid rgba({line},.1);border-radius:8px;padding:5px 10px;outline:none}}"
+           f".dadd input:focus{{border-color:{color}}}"
+           f".dchips{{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}}"
+           f".dchip{{all:unset;cursor:pointer;font-size:11.5px;padding:2px 10px;border-radius:999px;"
+           f"border:1px solid rgba({line},.18);color:{ink['sub']}}}.dchip:hover{{color:{ink['fg']};border-color:{color}}}"
+           f".dempty{{font-size:12.5px;color:{ink['sub']};padding:2px}}"
+           # the note: reads as text until you hover or click it, and grows with what you write
+           f".jnote{{display:block;box-sizing:border-box;width:calc(100% + 18px);margin:2px -9px 6px;resize:none;"
+           f"overflow:hidden;min-height:40px;font:inherit;font-size:13.5px;line-height:1.5;color:{ink['fg']};"
+           f"background:transparent;border:1px solid transparent;border-radius:10px;padding:7px 9px;outline:none}}"
+           f".jnote::placeholder{{color:{ink['sub']}}}.jnote:hover{{background:rgba({line},.04)}}"
+           f".jnote:focus{{background:rgba({line},.06);border-color:{color}99}}"
+           f".jst{{font-size:11px;color:{ink['sub']};min-width:3.5em;text-align:right}}")
+    blob = json.dumps({"items": list(done), "auto": list(auto), "recent": list(recent)}).replace("</", "<\\/")
+    js = lang.js("""(function(){var D=%s;
+var list=document.getElementById('dlist'),inp=document.getElementById('din'),chips=document.getElementById('dchips'),
+    cnt=document.getElementById('dcount');
+function esc(t){var d=document.createElement('div');d.textContent=t;return d.innerHTML;}
+function save(){pycmd('day:done:'+JSON.stringify(D.items));}
+function draw(){
+  var h='';
+  D.auto.forEach(function(t){h+='<div class="drow"><span class="dchk">✓</span><span class="dtxt">'+esc(t)+'</span><span class="dauto">'+TX("auto")+'</span></div>';});
+  D.items.forEach(function(t,i){h+='<div class="drow"><span class="dchk">✓</span><span class="dtxt">'+esc(t)+'</span><button class="dx" data-i="'+i+'" title="'+TX("Remove")+'">×</button></div>';});
+  list.innerHTML=h;
+  var n=D.items.length+D.auto.length;cnt.textContent=n?TX("{n} done").replace('{n}',n):'';
+  chips.innerHTML=D.recent.filter(function(t){return D.items.indexOf(t)<0;}).slice(0,%d)
+    .map(function(t){return '<button class="dchip" data-t="'+esc(t)+'">+ '+esc(t)+'</button>';}).join('');
+}
+function add(t){t=(t||'').trim();if(!t||D.items.indexOf(t)>=0)return;D.items.push(t.slice(0,80));draw();save();}
+list.addEventListener('click',function(e){var b=e.target.closest('.dx');if(!b)return;D.items.splice(+b.dataset.i,1);draw();save();});
+chips.addEventListener('click',function(e){var b=e.target.closest('.dchip');if(b)add(b.dataset.t);});
+document.getElementById('dadd').onclick=function(){add(inp.value);inp.value='';inp.focus();};
+inp.addEventListener('keydown',function(e){if(e.key==='Enter'){add(inp.value);inp.value='';}});
+draw();
+var j=document.getElementById('jnote'),st=document.getElementById('jst'),hide=null;
+function grow(){j.style.height='auto';j.style.height=(j.scrollHeight+2)+'px';}
+j.addEventListener('input',function(){grow();st.textContent=TX("Saving…");pycmd('day:jnote:'+JSON.stringify(j.value));});
+window.jSaved=function(){if(st.textContent!==TX("Saving…"))return;st.textContent=TX("Saved");clearTimeout(hide);
+  hide=setTimeout(function(){if(st.textContent===TX("Saved"))st.textContent='';},1600);};
+grow();addEventListener('load',grow);addEventListener('resize',grow);requestAnimationFrame(grow);
+})();""") % (blob, DONE_CHIPS)
+    return (f'<style>{css}</style><div class="glass"><div class="chead"><span class="cap">{tx("Journal")}</span>'
+            f'<span class="was" id="dcount" style="margin-left:auto"></span><span class="jst" id="jst"></span></div>'
+            f'<textarea class="jnote" id="jnote" rows="1" maxlength="5000" placeholder="{tx("How did today go?")}">'
+            f'{html.escape(note)}</textarea><div id="dlist"></div>'
+            f'<div class="dadd"><input id="din" placeholder="{tx("Add what you did")}" maxlength="80"><button class="btn" id="dadd">{tx("Add")}</button></div>'
+            f'<div class="dchips" id="dchips"></div></div><script>{js}</script>')
+
+
 def page(data: dict, night: bool, accent: str, backdrop: dict | None = None, glass: float = 0.45,
-         note: str = "", exam: list | None = None, scope: str = "", is_today: bool = False) -> str:
+         note: str = "", exam: list | None = None, scope: str = "", is_today: bool = False,
+         done: list | None = None, auto: list | None = None, recent: list | None = None,
+         journal_color: str = "#1d9e75") -> str:
     from . import review_pill
     ink, panel, photo = theme(night, accent, backdrop, glass)
     ec = _ease_colors(night)
@@ -603,7 +677,7 @@ def page(data: dict, night: bool, accent: str, backdrop: dict | None = None, gla
            f"color:{ink['fg']};font:13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
            "-webkit-font-smoothing:antialiased;box-sizing:border-box}" + photo +
            f".glass{{{panel}border-radius:16px;padding:12px 14px;margin-bottom:12px;"
-           "backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}"
+           + lowpower.blur_css() + "}"
            ".head{display:flex;align-items:center;gap:10px;margin:0 2px 12px}"
            ".head h1{font-size:18px;font-weight:600;margin:0}"
            f".nav{{all:unset;cursor:pointer;width:26px;height:26px;border-radius:8px;text-align:center;"
@@ -641,11 +715,12 @@ def page(data: dict, night: bool, accent: str, backdrop: dict | None = None, gla
            f"letter-spacing:.5px;text-transform:uppercase;padding:4px 9px;border-radius:8px;color:{ink['sub']}}}"
            f".tabs button i{{font-style:normal;font-weight:600;opacity:.75;margin-left:4px}}"
            f".tabs button.on{{background:{accent};color:#fff;box-shadow:0 1px 4px rgba(0,0,0,.2)}}"
-           f".crow{{display:grid;grid-template-columns:62px minmax(0,1fr) 46px 50px 78px;gap:8px;align-items:center;"
+           f".crow{{display:grid;grid-template-columns:62px minmax(0,1fr) {'46px 50px' if lang.code in ('en', 'zh') else '60px 68px'} 78px;gap:8px;align-items:center;"
            f"font-size:12.5px;padding:7px 4px;border-top:1px solid rgba({ink['line']},.09);cursor:pointer;"
            f"border-radius:6px}}.crow:hover{{background:rgba({ink['line']},.06)}}"
            f".ctext{{overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}}"
-           f".ctext b{{color:{accent};font-weight:600}}"
+           # the answers in a darker accent on the light panel, which can sit on a bright photo
+           f".ctext b{{color:{accent if night else f'color-mix(in srgb,{accent} 72%,#000)'};font-weight:600}}"
            ".ease{font-size:10.5px;font-weight:600;padding:1px 0;border-radius:999px;text-align:center}"
            + "".join(f".e{k}{{color:{c};background:{c}24;border:1px solid {c}55}}" for k, c in ec.items()) +
            ".secs{text-align:right;font-variant-numeric:tabular-nums}"
@@ -666,27 +741,27 @@ def page(data: dict, night: bool, accent: str, backdrop: dict | None = None, gla
            "box-shadow:0 4px 10px rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.1);max-width:260px}")
     d = data["date"]
     ans = data["answers"]
-    title = f"{d.strftime('%A')}, {d.strftime('%B')} {d.day}" + (f", {d.year}" if d.year != _today(_rollover()).year else "")
+    title = lang.long_day(d, d.year != _today(_rollover()).year)
     sub = [html.escape(scope)] if scope else []
     if data["sessions"]:
-        sub.append(f"{len(data['sessions'])} session{'s' if len(data['sessions']) != 1 else ''}")
+        sub.append(txn(len(data["sessions"]), "{n} session", "{n} sessions"))
         sub.append(f"{_clock(ans[0]['rid'] / 1000)} – {_clock(ans[-1]['rid'] / 1000)}")
     exam_html = ""
     for e in exam or []:        # a day can have more than one exam
         c = e.get("color", "#e74c3c")
         exam_html += (f'<span class="chip" style="background:{c}2e;border-color:{c}66">'
                       f'{html.escape(str(e.get("label", "Exam")))}</span> ')
-    head = (f'<div class="head"><button class="nav" onclick="pycmd(\'day:go:-1\')" title="Previous day">{icon("left")}</button>'
+    head = (f'<div class="head"><button class="nav" onclick="pycmd(\'day:go:-1\')" title="{tx("Previous day")}">{icon("left")}</button>'
             f'<div style="flex:1"><h1>{title} {exam_html}</h1><div class="was">{" · ".join(sub)}</div></div>'
-            f'<button class="btn" onclick="pycmd(\'day:note\')">{"Edit note" if note or exam else "Add note"}</button>'
-            f'<button class="nav{" off" if is_today else ""}" onclick="pycmd(\'day:go:1\')" title="Next day">{icon("right")}</button></div>')
-    note_html = (f'<div class="glass"><div class="cap" style="margin-bottom:4px">Personal note</div>'
-                 f'<div class="note">{html.escape(note)}</div></div>') if note else ""
+            f'<button class="btn" style="display:inline-flex;align-items:center;gap:5px" onclick="pycmd(\'day:note\')">'
+            f'{icon("flag", "12px")}{tx("Exam") if exam else tx("Add exam")}</button>'
+            f'<button class="nav{" off" if is_today else ""}" onclick="pycmd(\'day:go:1\')" title="{tx("Next day")}">{icon("right")}</button></div>')
+    note_html = _done_panel(done or [], auto or [], recent or [], ink, journal_color, note)
     doc = (f"<!doctype html><html><head><meta charset=utf-8><style>{css}</style></head><body>{head}")
     if not ans:
-        msg = "No reviews yet today." if is_today else "No reviews on this day."
+        msg = tx("No reviews yet today.") if is_today else tx("No reviews on this day.")
         return doc + note_html + (f'<div class="glass empty">{msg}</div><div id="tip"></div>'
-                      f'<script>{_JS.replace("%DATA%", json.dumps({"start": ""}))}</script></body></html>')
+                      f'<script>{lang.js(_JS).replace("%DATA%", json.dumps({"start": ""}))}</script></body></html>')
 
     m = data["model"]
     xs = [a["x"] for a in ans if a["x"] is not None and not math.isnan(a["x"])]
@@ -695,54 +770,55 @@ def page(data: dict, night: bool, accent: str, backdrop: dict | None = None, gla
     colors = lambda f: _hex(review_pill._gradient_rgb(f, lo, hi))
     focus_tile, box = "", ""
     if st is not None:
-        focus_tile = (f'<div class="stat"><div class="cap">Focus</div><div class="big" style="color:{colors(st["score"])}">'
-                      f'{round(100 * st["score"])}%</div><div class="was">usual {round(100 * lo)}–{round(100 * hi)}%</div></div>')
+        focus_tile = (f'<div class="stat"><div class="cap">{tx("Focus")}</div><div class="big" style="color:{colors(st["score"])}">'
+                      f'{round(100 * st["score"])}%</div><div class="was">{tx("usual {x}", x=f"{round(100 * lo)}–{round(100 * hi)}%")}</div></div>')
         typical = m.lock_typical["box"] if m.lock_typical else None
-        box = (f'<div class="glass"><div class="title">Answer speed</div>'
+        box = (f'<div class="glass"><div class="title">{tx("Answer speed")}</div>'
                f'<div class="boxsvg">{_box_svg(review_pill, st, typical, night)}</div>'
                f'<div class="was" style="display:flex;justify-content:space-between;gap:8px">'
-               f'<span>Faint: a typical day</span><span>Past the dashed line: slow</span></div></div>')
+               f'<span>{tx("Faint: a typical day")}</span><span>{tx("Past the dashed line: slow")}</span></div></div>')
     elif m is not None:
-        focus_tile = ('<div class="stat"><div class="cap">Focus</div><div class="big">–</div>'
-                      '<div class="was">not enough data</div></div>')
+        focus_tile = (f'<div class="stat"><div class="cap">{tx("Focus")}</div><div class="big">–</div>'
+                      f'<div class="was">{tx("not enough data")}</div></div>')
     counts = {k: sum(1 for a in ans if a["ease"] == k) for k in (1, 2, 3, 4)}
     n = len(ans)
     bar = "".join(f'<div style="width:{100 * c / n:.2f}%;background:{ec[k]}"></div>' for k, c in counts.items() if c)
-    keys = "".join(f'<span><i style="background:{ec[k]}"></i>{_EASE[k]} {c:,}</span>' for k, c in counts.items())
-    kinds = {"review": "Reviews", "learn": "Learning", "new": "New", "relearn": "Relearning"}
+    keys = "".join(f'<span><i style="background:{ec[k]}"></i>{_EASE[k]} {num(c)}</span>' for k, c in counts.items())
+    kinds = {"review": tx("Reviews"), "learn": tx("Learning"), "new": tx("New"), "relearn": tx("Relearning")}
     kind_rows = "".join(f'<span class="was" style="font-size:12px">{label}</span>'
-                        f'<span>{sum(1 for a in ans if a["kind"] == k):,}</span>' for k, label in kinds.items())
-    answers = (f'<div class="glass"><div class="title">Answers</div><div class="bar">{bar}</div>'
+                        f'<span>{num(sum(1 for a in ans if a["kind"] == k))}</span>' for k, label in kinds.items())
+    answers = (f'<div class="glass"><div class="title">{tx("Answers")}</div><div class="bar">{bar}</div>'
                f'<div class="keys">{keys}</div><div class="kinds">{kind_rows}</div></div>')
     mid = f'<div class="two">{box}{answers}</div>' if box else answers
     if m is not None:
         dot = lambda c: f'<i style="background:{c}"></i>'
         grad = f"linear-gradient(90deg,{colors(lo)},{colors((lo + hi) / 2)},{colors(hi)})"
-        key = (f'<div class="keys was" style="margin-top:2px;align-items:center"><span>Focus:</span>'
-               f'<span>Low<b class="grad" style="background:{grad}"></b>High</span>'
-               f'<span>{dot(ink["short"])}Not enough data</span></div>')
+        key = (f'<div class="keys was" style="margin-top:2px;align-items:center"><span>{tx("Focus:")}</span>'
+               f'<span>{tx("Low")}<b class="grad" style="background:{grad}"></b>{tx("High")}</span>'
+               f'<span>{dot(ink["short"])}{tx("Not enough data")}</span></div>')
     else:
         key = ""
-    timeline = (f'<div class="glass"><div class="title">Your day</div>{_timeline(data, ink, colors)}'
+    timeline = (f'<div class="glass"><div class="title">{tx("Your day")}</div>{_timeline(data, ink, colors)}'
                 f'{key}</div>')
     t = data["topics"]
     topics = _topics_html(t, data["review_ret"], accent)
     if t:
-        foot = (f'<div class="was" style="margin:4px 0 2px">Dashed line: your {100 * data["review_ret"]:.0f}% overall</div>'
+        pct = f'{100 * (data["review_ret"] or 0):.0f}%'
+        foot = (f'<div class="was" style="margin:4px 0 2px">{tx("Dashed line: your {pct} overall", pct=pct)}</div>'
                 if data["review_ret"] is not None and t["weak"] else "")
         topics = topics.replace(_TOPIC_FOOT, foot)
     rows, tabs = _lists(data, st is not None)
-    names = [("all", "All"), ("again", "Again"), ("slow", "Slow"), ("rep", "Repeated")]
-    tab_html = "".join(f'<button data-k="{k}">{label}<i>{len(tabs[k]):,}</i></button>' for k, label in names if k in tabs)
+    names = [("all", tx("All")), ("again", tx("Again")), ("slow", tx("Slow")), ("rep", tx("Repeated"))]
+    tab_html = "".join(f'<button data-k="{k}">{label}<i>{num(len(tabs[k]))}</i></button>' for k, label in names if k in tabs)
     first = "again" if tabs["again"] else "all"
-    cards = (f'<div class="glass"><div class="chead"><span class="title" style="margin:0">Cards</span>'
+    cards = (f'<div class="glass"><div class="chead"><span class="title" style="margin:0">{tx("Cards")}</span>'
              f'<div class="tabs">{tab_html}</div><span style="flex:1"></span>'
-             f'<button class="btn" id="open">Open in Browser</button></div>'
-             f'<div class="crow chdr"><span></span><span></span><span>Interval</span><span>Answer</span>'
-             f'<span>Time</span></div><div id="cards"></div></div>')
+             f'<button class="btn" id="open">{tx("Open in Browser")}</button></div>'
+             f'<div class="crow chdr"><span></span><span></span><span>{tx("Interval")}</span><span>{tx("Answer")}</span>'
+             f'<span>{tx("Time")}</span></div><div id="cards"></div></div>')
     blob = json.dumps({"rows": rows, "tabs": tabs, "start": first, "ease": _EASE}).replace("</", "<\\/")
     return (doc + _tiles(data, focus_tile) + note_html + mid + timeline + topics + cards +
-            f'<div id="tip"></div><script>{_JS.replace("%DATA%", blob)}</script></body></html>')
+            f'<div id="tip"></div><script>{lang.js(_JS).replace("%DATA%", blob)}</script></body></html>')
 
 
 # ──────────────────────────────────────────────────────────────
@@ -752,7 +828,7 @@ class DayWindow(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         from . import time_left
-        self.setWindowTitle("Day Details")
+        self.setWindowTitle(tx("Day Details"))
         self.setStyleSheet(f"QDialog {{ background: {'#1f1f1f' if time_left._is_night() else '#ffffff'}; }}")
         self.resize(800, 880)
         lay = QVBoxLayout(self)
@@ -764,11 +840,12 @@ class DayWindow(QDialog):
 
     def load(self, d: datetime.date, deck_ids, scope: str) -> None:
         from . import time_left
+        self._flush_note()
         self.date, self.deck_ids, self.scope = d, deck_ids, scope
         cfg = _get_config()
         ds = d.isoformat()
         exams = cfg.get("exam_days", {})
-        exam = ([{"label": "Exam", "color": "#e74c3c"}] if ds in exams else None) if isinstance(exams, list) \
+        exam = ([{"label": tx("Exam"), "color": "#e74c3c"}] if ds in exams else None) if isinstance(exams, list) \
             else exams.get(ds)
         if isinstance(exam, dict):      # one exam saved as a dict, several as a list
             exam = [exam]
@@ -777,32 +854,147 @@ class DayWindow(QDialog):
             html_ = page(collect(d, deck_ids), time_left._is_night(), time_left._new_color(),
                          time_left._backdrop(), time_left._glass_opacity(),
                          note=cfg.get("daily_notes", {}).get(ds, ""), exam=exam, scope=scope,
-                         is_today=d >= _today(_rollover()))
+                         is_today=d >= _today(_rollover()),
+                         done=(cfg.get("daily_done") or {}).get(ds) or [],
+                         auto=_auto_items(cfg, ds),
+                         recent=_recent_done(cfg), journal_color=cfg.get("journal_color") or "#1d9e75")
         except Exception as e:      # show what went wrong rather than a blank window
             import traceback
             html_ = (f"<body style='font:13px -apple-system,sans-serif;padding:20px;color:#999'>"
                      f"This day couldn't be shown: {html.escape(str(e))}"
                      f"<pre style='font-size:11px'>{html.escape(traceback.format_exc())}</pre></body>")
         from . import lowpower
+        if touch.phone():
+            html_ = html_.replace("</head>", touch.NO_ZOOM + "</head>", 1)
         self.web.setHtml(lowpower.into(html_))
+
+    def _save_done(self, payload: str) -> None:
+        """The Done list changed in the page: save it, and redraw the heatmap a moment later
+        (once, however many quick changes come in)."""
+        try:
+            items = [str(t).strip()[:80] for t in json.loads(payload) if str(t).strip()]
+        except (ValueError, TypeError):
+            return
+        if _write_config is None or self.date is None:
+            return
+        cfg = _get_config()
+        done = dict(cfg.get("daily_done") or {})
+        ds = self.date.isoformat()
+        if items:
+            done[ds] = items
+        else:
+            done.pop(ds, None)
+        cfg["daily_done"] = done
+        _write_config(cfg, clear_caches=False)
+        self._redraw_soon()
+
+    def _note_typed(self, payload: str) -> None:
+        """The note changed in the page (every keystroke): save it once typing pauses."""
+        try:
+            text = json.loads(payload)
+        except ValueError:
+            return
+        if not isinstance(text, str) or self.date is None:
+            return
+        self._pending_note = (self.date.isoformat(), text.strip()[:5000])
+        from aqt.qt import QTimer
+        if not hasattr(self, "_note_timer"):
+            self._note_timer = QTimer(self)
+            self._note_timer.setSingleShot(True)
+            self._note_timer.timeout.connect(self._flush_note)
+        self._note_timer.start(700)
+
+    def _flush_note(self) -> None:
+        """Save a note still waiting (also before changing day, opening the exam window, or closing)."""
+        pending, self._pending_note = getattr(self, "_pending_note", None), None
+        if hasattr(self, "_note_timer"):
+            self._note_timer.stop()
+        if not pending or _write_config is None:
+            return
+        ds, text = pending
+        cfg = _get_config()
+        notes = dict(cfg.get("daily_notes") or {})
+        if notes.get(ds, "") == text:
+            self._note_saved(ds)
+            return
+        if text:
+            notes[ds] = text
+        else:
+            notes.pop(ds, None)
+        cfg["daily_notes"] = notes
+        _write_config(cfg, clear_caches=False)
+        self._redraw_soon()
+        self._note_saved(ds)
+
+    def _note_saved(self, ds: str) -> None:
+        if self.date is not None and self.date.isoformat() == ds:
+            self.web.eval("window.jSaved && jSaved()")
+
+    def _redraw_soon(self) -> None:
+        """Redraw the heatmap a moment later (once, however many quick changes come in)."""
+        from aqt.qt import QTimer
+        if not hasattr(self, "_redraw"):
+            self._redraw = QTimer(self)
+            self._redraw.setSingleShot(True)
+            self._redraw.timeout.connect(lambda: _journal_changed())
+        self._redraw.start(600)
+
+    def done(self, r) -> None:          # closing the window, by any route
+        self._flush_note()
+        super().done(r)
+
+    def closeEvent(self, e) -> None:
+        self._flush_note()
+        super().closeEvent(e)
 
     def _on_cmd(self, cmd: str):
         if cmd.startswith("day:go:"):
             d = self.date + datetime.timedelta(days=int(cmd.split(":")[2]))
             if d <= _today(_rollover()):
                 self.load(d, self.deck_ids, self.scope)
+        elif cmd.startswith("day:jnote:"):
+            self._note_typed(cmd[len("day:jnote:"):])
         elif cmd == "day:note":
+            self._flush_note()
             if _edit_note(self.date.isoformat()):
                 self.load(self.date, self.deck_ids, self.scope)
+        elif cmd.startswith("day:done:"):
+            self._save_done(cmd[len("day:done:"):])
         elif cmd.startswith("day:browse:"):
-            ids = [c for c in cmd.split(":")[2].split(",") if c.isdigit()]
-            if ids:
-                from aqt import dialogs
-                browser = dialogs.open("Browser", mw)
-                browser.search_for(f"cid:{','.join(ids)}")
+            ids, on, tab = (cmd.split(":")[2:] + ["", ""])[:3]
+            from . import elemental_browser
+            elemental_browser.open_cards([c for c in ids.split(",") if c.isdigit()], _list_label(tab, self.date),
+                                         on if on.isdigit() else None)
         elif cmd == "day:close":
             self.close()
         return None
+
+
+def short_date(d: datetime.date) -> str:
+    return lang.short_day(d, d.year != _today(_rollover()).year)
+
+
+def _list_label(tab: str, d: datetime.date) -> str:
+    """What the browser calls a day's cards: "Again on Nov 30"."""
+    return tx({"again": "Again on {day}", "slow": "Slow on {day}", "rep": "Repeated on {day}"}.get(tab, "Studied on {day}"), day=short_date(d))
+
+
+def _auto_items(cfg: dict, ds: str) -> list:
+    try:
+        from . import journal
+        return journal.auto_items(cfg, ds)
+    except Exception:
+        return []
+
+
+def _recent_done(cfg: dict) -> list:
+    """The things you've logged most (most recent first among ties), for quick-add chips."""
+    counts, last = {}, {}
+    for ds, items in sorted((cfg.get("daily_done") or {}).items()):
+        for t in items or []:
+            counts[t] = counts.get(t, 0) + 1
+            last[t] = ds
+    return sorted(counts, key=lambda t: (counts[t], last[t]), reverse=True)[:12]
 
 
 def _alive(w) -> bool:

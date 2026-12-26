@@ -31,14 +31,24 @@ import os
 
 from .icons import icon
 
+from . import lang
+from .lang import num, tx, txn
+
 _STATE = os.path.join(os.path.dirname(__file__), "user_files", "moments.json")
 _state = None
+_quiet = False
 _back_home = True       # the next deck list is a return from another screen (or the first)
 
 
 def came_home() -> None:
-    global _back_home
-    _back_home = True
+    global _back_home, _quiet
+    _back_home, _quiet = not _quiet, False
+
+
+def quiet_return() -> None:
+    """The next return is a swipe that already shows the decks (touch.py): the graph doesn't draw itself."""
+    global _quiet
+    _quiet = True
 
 
 def _load() -> dict:
@@ -50,6 +60,10 @@ def _load() -> dict:
         except Exception:
             _state = {}
     return _state
+
+
+def get(key: str) -> str:
+    return str(_load().get(key) or "")
 
 
 def played(key: str, day: str) -> bool:
@@ -113,8 +127,8 @@ def milestone_label(n: int) -> str:
     """How a milestone is said in a reminder or the heatmap's tooltip."""
     if n % 365 == 0:
         y = n // 365
-        return f"{y}-year streak" if y > 1 else "1-year streak"
-    return f"{n}-day streak"
+        return tx("{n}-year streak", n=y) if y > 1 else tx("1-year streak")
+    return tx("{n}-day streak", n=n)
 
 
 # Gold that stays for the day on a milestone, readable on light and dark.
@@ -464,13 +478,129 @@ _STREAK_JS = """<script>(function(){
 })();</script>"""
 
 
+# ── A new best day ────────────────────────────────────────────────────────────
+# On a day that beats your best: your old best day's square pulses gold, a gold line runs over
+# the heatmap from it to today, today's square blooms gold, confetti bursts from it and a
+# "New best" chip shows under the heatmap; then everything fades and the heatmap is as it was.
+# If the old best day is scrolled out of view the line is left out. It waits for a sign you're
+# looking, like the streak, and only counts as played once it has. With reduced motion only
+# the chip shows, fading in and out.
+_BEST_JS = """<script>(function(){
+  var S = CONF, NS = 'http://www.w3.org/2000/svg', GOLD = '#f4c85a';
+  var still = function () { return !!(window.hmStill && window.hmStill()); };
+  function tween(ms, f, done) {
+    var t0 = null;
+    function step(t) { if (t0 === null) t0 = t; var p = Math.min(1, (t - t0) / ms); f(p); if (p < 1) requestAnimationFrame(step); else if (done) done(); }
+    requestAnimationFrame(step);
+  }
+  var ease = function (p) { return 1 - Math.pow(1 - p, 3); };
+  function chip(hud) {
+    var r = hud.getBoundingClientRect(), night = document.body.classList.contains('nightMode') || document.body.classList.contains('night_mode');
+    var c = document.createElement('div');
+    c.style.cssText = 'position:absolute;z-index:61;pointer-events:none;left:' + (r.left + scrollX + r.width / 2) + 'px;top:' + (r.bottom + scrollY + 8) + 'px;' +
+      'transform:translateX(-50%);display:flex;align-items:center;gap:6px;height:26px;padding:0 11px;border-radius:999px;white-space:nowrap;' +
+      'background:' + (night ? '#3a2f12' : '#f8ecc8') + ';border:1px solid ' + (night ? '#7a6223' : '#e2c36e') + ';color:' + (night ? '#e5e7eb' : '#1c1f24') + ';' +
+      'font:600 12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums;opacity:0;' +
+      'box-shadow:0 2px 10px rgba(0,0,0,' + (night ? '.35' : '.1') + ')';
+    c.innerHTML = '<span style="display:inline-flex;color:' + (night ? '#f0c35a' : '#b8860b') + '">' + S.icon + '</span><span>New best · ' + S.n + ' cards</span>' +
+      '<span style="font-weight:500;opacity:.65">was ' + S.prev + '</span>';
+    document.body.appendChild(c);
+    tween(2600, function (p) {
+      c.style.opacity = (p < 0.12 ? p / 0.12 : p > 0.85 ? (1 - p) / 0.15 : 1).toFixed(3);
+      if (!still()) c.style.transform = 'translate(-50%,' + (6 * (1 - ease(Math.min(1, p / 0.15)))).toFixed(1) + 'px)';
+    }, function () { c.remove(); });
+  }
+  function center(el) { var r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }
+  function play() {
+    var today = document.getElementById('hm-today'), hud = document.querySelector('#heatmap-root .hud');
+    if (!today || !hud) return;
+    try { pycmd('heatmap:moment:best'); } catch (e) {}
+    if (still()) { chip(hud); return; }
+    var cells = [].slice.call(document.querySelectorAll('#heatmap-root .cell'));
+    var rec = cells.filter(function (c) { return (c.getAttribute('onclick') || '').indexOf("'" + S.from + "'") >= 0; })[0];
+    var sb = document.getElementById('heatmap-scroll'), view = (sb || hud).getBoundingClientRect();
+    if (rec) { var rr = rec.getBoundingClientRect(); if (rr.right < view.left + 1 || rr.left > view.right - 1) rec = null; }
+    // an overlay over the whole heatmap box, in page coordinates
+    var hb = hud.getBoundingClientRect(), d = document.createElement('div');
+    d.style.cssText = 'position:absolute;pointer-events:none;z-index:60;left:' + (hb.left + scrollX) + 'px;top:' + (hb.top + scrollY) + 'px;width:' +
+      hb.width + 'px;height:' + hb.height + 'px';
+    d.innerHTML = '<svg width="100%" height="100%" style="overflow:visible;display:block"></svg>';
+    document.body.appendChild(d);
+    var svg = d.firstChild, T = center(today), tx = T[0] - hb.left, ty = T[1] - hb.top, lead = 0;
+    function cellPulse(el, ms, s) {
+      var tr = el.style.transform, z = el.style.zIndex, pos = el.style.position;
+      el.style.position = pos || 'relative'; el.style.zIndex = 2;
+      tween(ms, function (p) { var k = Math.sin(Math.PI * p); el.style.transform = 'scale(' + (1 + s * k).toFixed(3) + ')'; el.style.boxShadow = '0 0 0 ' + (2 * k).toFixed(2) + 'px ' + GOLD; },
+        function () { el.style.transform = tr; el.style.zIndex = z; el.style.position = pos; el.style.boxShadow = ''; });
+    }
+    if (rec) {
+      var R = center(rec), rx = R[0] - hb.left, ry = R[1] - hb.top;
+      var p = document.createElementNS(NS, 'path'), mx = (rx + tx) / 2, my = Math.min(ry, ty) - Math.max(18, Math.abs(tx - rx) * 0.18);
+      p.setAttribute('d', 'M' + rx + ' ' + ry + ' Q' + mx + ' ' + my + ' ' + tx + ' ' + ty);
+      p.setAttribute('fill', 'none'); p.setAttribute('stroke', GOLD); p.setAttribute('stroke-width', '2'); p.setAttribute('stroke-linecap', 'round');
+      svg.appendChild(p);
+      var L = p.getTotalLength();
+      p.setAttribute('stroke-dasharray', L); p.setAttribute('stroke-dashoffset', L);
+      cellPulse(rec, 500, 0.45);
+      setTimeout(function () {
+        tween(900, function (q) { p.setAttribute('stroke-dashoffset', (L * (1 - ease(q))).toFixed(1)); });
+      }, 350);
+      lead = 1250;
+    }
+    setTimeout(function () {
+      var bg = today.style.background;
+      cellPulse(today, 700, 0.7);
+      tween(1400, function (q) { var a = q < 0.2 ? q / 0.2 : Math.max(0, 1 - (q - 0.5) / 0.5); today.style.background = a > 0.01 ? 'rgba(244,200,90,' + Math.min(1, a).toFixed(3) + ')' : bg; },
+        function () { today.style.background = bg; });
+      chip(hud);
+      // confetti from today's square, then it falls and fades
+      var COLS = ['#f4c85a', '#a6d84a', '#d6ecaa', '#ffffff', '#6aa318', '#f0a85a'], left = 46;
+      for (var i = 0; i < 46; i++) (function () {
+        var r = document.createElementNS(NS, 'rect');
+        r.setAttribute('width', 3 + Math.random() * 3); r.setAttribute('height', 5 + Math.random() * 4); r.setAttribute('rx', 1);
+        r.setAttribute('fill', COLS[Math.floor(Math.random() * COLS.length)]);
+        svg.appendChild(r);
+        var a = -Math.PI / 2 + (Math.random() - 0.5) * 2.4, sp = 110 + Math.random() * 120, vx = Math.cos(a) * sp, vy = Math.sin(a) * sp,
+            spin = (Math.random() - 0.5) * 900, life = 1200 + Math.random() * 500;
+        tween(life, function (q) {
+          var t = q * life / 1000;
+          r.setAttribute('transform', 'translate(' + (tx + vx * t) + ',' + (ty + vy * t + 300 * t * t) + ') rotate(' + (spin * t) + ')');
+          r.setAttribute('opacity', (q < 0.7 ? 1 : 1 - (q - 0.7) / 0.3).toFixed(2));
+        }, function () { r.remove(); if (--left === 0) { tween(500, function (q) { svg.style.opacity = 1 - q; }, function () { d.remove(); }); } });
+      })();
+    }, lead);
+  }
+  function setup() {
+    (window.hmWhenShown || function (f) { f(); })(function () {
+      var gone = false, quiet;
+      var go = function () {
+        if (gone) return; gone = true; clearTimeout(quiet);
+        ['mousemove', 'mousedown', 'keydown', 'wheel'].forEach(function (k) { removeEventListener(k, go, true); });
+        setTimeout(play, 300);
+      };
+      ['mousemove', 'mousedown', 'keydown', 'wheel'].forEach(function (k) { addEventListener(k, go, true); });
+      quiet = setTimeout(function () { gone = true; }, 120000);
+    });
+  }
+  (window.hmAfterGlass = window.hmAfterGlass || []).push(setup);
+})();</script>"""
+
+
+def _best(day: str, best: dict) -> str:
+    """The new-best-day script, or "" once it has played today."""
+    if not best or played("best", day):
+        return ""
+    conf = {"from": best["from"], "n": num(int(best["n"])), "prev": num(int(best["prev"])), "icon": icon("trophy", "13px", 2)}
+    return _BEST_JS.replace("CONF", json.dumps(conf))
+
+
 def _streak(day: str, streak: int, longest: int) -> tuple:
     """(css, script) for the stats bar's streak on a day it counts today."""
     tier = milestone(streak)
     play = not played("streak", day)
-    title = (f"{milestone_label(streak) if tier else f'{streak} days in a row'} · "
-             + ("your longest yet" if streak >= longest else f"your longest is {longest}"))
-    big = (f"{streak // 365} YEAR{'S' if streak >= 730 else ''}" if tier == "year" else f"{streak} DAYS")
+    title = ((milestone_label(streak) if tier else tx("{n} days in a row", n=streak)) + " · "
+             + (tx("your longest yet") if streak >= longest else tx("your longest is {n}", n=longest)))
+    big = (txn(streak // 365, "{n} YEAR", "{n} YEARS") if tier == "year" else tx("{n} DAYS", n=streak))
     conf = {"from": streak - 1, "to": streak, "tier": tier, "play": play, "title": title,
             "gold": tier is not None and tier != "5", "big_label": big}
     js = (_STREAK_JS.replace("CONF", json.dumps(conf))
@@ -511,17 +641,19 @@ _GATE = """<script>(function(){
 
 
 def deck_browser(day: str, done: bool, color: str, mode: str = "system", streak: int = 0,
-                 longest: int = 0) -> str:
+                 longest: int = 0, best: dict = None) -> str:
     """Style and script for this deck list's animations. Call it only for a deck list that
     shows final numbers, not the dimmed one drawn while the background job runs. streak:
     the stats bar's streak, when it counts today (you've reviewed today) and is showing;
-    longest: your longest streak, for its tooltip."""
+    longest: your longest streak, for its tooltip. best: {'from', 'prev', 'n'} on a day that
+    beats your best day (card_milestones.best_today), for the new-best trace."""
     if mode not in ("system", "on", "off"):
         mode = "system"
     gate = _GATE.replace("MODE", json.dumps(mode))
     streak_css, streak_js = _streak(day, streak, max(longest, streak)) if streak >= 2 else ("", "")
     if mode == "off":
         return (f"<style>{streak_css}</style>" if streak_css else "") + gate.replace("PLAYED", "") + streak_js
+    best_js = _best(day, best)
     global _back_home
     css, keys = "", []
     if _back_home:
@@ -538,4 +670,4 @@ def deck_browser(day: str, done: bool, color: str, mode: str = "system", streak:
     else:
         style = f"<style>@media (prefers-reduced-motion: no-preference) {{{css}}}</style>"
     # the streak's gold is still (no motion), so it isn't behind the reduced-motion query
-    return style + (f"<style>{streak_css}</style>" if streak_css else "") + gate.replace("PLAYED", report) + streak_js
+    return style + (f"<style>{streak_css}</style>" if streak_css else "") + gate.replace("PLAYED", report) + streak_js + best_js

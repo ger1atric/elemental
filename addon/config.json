@@ -17,6 +17,7 @@
     "enable_shadows": true,
     "enable_glass": true,
     "glass_opacity": 0.4,
+    "glass_blur": 12,
     "active_graphs_v14": [
         "reviews",
         "time_card",
@@ -25,5 +26,10 @@
     ],
     "refresh_interval": 60,
     "daily_notes": {},
-    "exam_days": {}
+    "exam_days": {},
+    "language": "",
+    "home_layout": "classic",
+    "home_greeting": true,
+    "greeting_name": "",
+    "greeting_line": true
 }

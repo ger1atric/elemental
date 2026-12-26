@@ -6,8 +6,11 @@ attach() puts a small ? after that control that shows the text when you hover it
 
 from __future__ import annotations
 
-from aqt.qt import (QAbstractButton, QBoxLayout, QEvent, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QObject,
+from aqt.qt import (QSlider, QAbstractButton, QBoxLayout, QEvent, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QObject,
                     QPoint, QToolTip, QWidget, Qt)
+
+from . import lang
+from .lang import num, tx, txn
 
 # Only the settings whose name doesn't already say what they do.
 HELP = {
@@ -19,6 +22,11 @@ HELP = {
     "weeks_ahead_spin": "Empty weeks after this one when the heatmap opens. Scroll left for older history.",
     "time_scale_spin": "How many minutes it takes for a day to show up in full color. At Auto, your longest day sets the top.",
     "nc_scale_spin": "How many new cards it takes for a day to show up in full color. At Auto, your biggest day sets the top.",
+    "journal_deck_combo": ("Where the Journal's automatic items count. Finished all reviews shows on a day you left "
+                           "no reviews to study (or reached the deck's daily limit), and Finished all new cards the "
+                           "same for new cards. Past days are worked out from your review history."),
+    "chk_show_journal_mode": ("Adds a Journal view. The more you write in a day's note and list, the darker the day. "
+                              "Click a day to add what you did."),
     "chk_show_focus_mode": ("Adds a Focus view, where each day is colored by how focused you were. A card counts "
                             "as focused if you answered it in about the time it normally takes you. "
                             "This needs Time Left turned on."),
@@ -30,27 +38,33 @@ HELP = {
     "animations_combo": ("Little touches like the graph drawing itself in, or today's square glowing when you "
                          "finish. Follow system turns them off if your computer is set to reduce motion, and "
                          "Always plays them regardless."),
+    "chk_streak_marks": "A gold glow on the heatmap on every 100th day of a streak and each full year. The tooltip still notes them.",
+    "chk_card_milestones": ("While you review, a small notification shows when you pass each number of cards "
+                            "you pick for the day, then every 1,000 after the last. Click + to add a number "
+                            "and × to remove one. Each plays once a day and follows the Animations setting."),
+    "chk_deck_progress": ("While you review, a small notification shows when you're through each share of today's cards "
+                          "in the deck (and its subdecks) that you pick, with how many are left. Each plays once per deck a day."),
+    "chk_best_notify": "A small notification when today passes your best day so far. Plays once a day.",
+    "chk_session_wrap": ("When you leave the review screen, the deck screen shows a summary of that session: "
+                         "cards, time, retention and focus, your weaker topics, and missed cards you've forgotten "
+                         "4 or more times. Close it with ×; it also goes away when you start reviewing again."),
+    "chk_best_mark": "On a new best day, the heatmap draws a gold line from your old best day to today.",
+    "blur_slider": "How blurry the background photo looks through the glass boxes. This includes the AnKing card boxes.",
     "opacity_slider": "How see-through the glass box is. Lower it to let more of the background show.",
-    "intensity_slider": ("Makes light days easier to see. Turn it up if days with only a few reviews blend in "
-                         "with days you didn't study."),
-    "min_opacity_slider": "How faint a studied day is allowed to get, so even a day with a single review doesn't disappear.",
-    "gradient_mode_combo": ("Changes how a day's color builds up as you do more reviews. Glow lines your days up "
-                            "from quietest to busiest and spreads them over the whole range, from dark to bright, so "
-                            "neighboring days are easy to tell apart. With Opacity, busy days get more solid. With "
-                            "Shade they get brighter, and Shade inverted makes them darker."),
-    "glow_slider": ("How far apart your quietest and busiest days look in Glow. Turn it up for bolder "
+    "ak_size": ("The size of your AnKing card text. Only in Anki on your computer; AnkiMobile and "
+                "AnkiWeb keep the size set in the card styling."),
+    "ak_column": "How wide the text can run before it wraps. Widen it if big text leaves only a few words per line.",
+    "chk_glow_invert": "Flips the colors, so your quietest days stand out most.",
+    "glow_slider": ("How far apart your quietest and busiest days look. Turn it up for bolder "
                     "differences, or down for a softer look that stays closer to your theme color. "
                     "It changes the Stats window's grid too."),
-    "shade_slider": "For the Shade modes, how dark your lightest days start out. At 0%, they start from black.",
-    "color_scale_max_spin": ("How many reviews it takes for a day to show up in full color. At 0, your busiest "
-                             "day sets the top. Picking a number keeps the colors steady, so one huge day won't "
-                             "make the rest look washed out. Glow doesn't use this."),
     "chk_monochrome": "Shows the stats bar numbers in your normal text color instead of green, yellow and red.",
-    "bg_main": "How strongly the photo comes through. Keeping it lower makes text easier to read.",
 
     # Deck List
     "chk_modern": "Gives the deck list a fresh look, with rounded rows and colored badges for your New, Learning and Due counts.",
     "chk_deck_glass": "Puts your deck list in the same frosted-glass box as the heatmap.",
+    "greet_name": "Shown in the greeting, like \"Good morning, Alex!\"",
+    "chk_greet_line": "Now and then, something from your own reviews, like your biggest day or how many more cards you know than a year ago.",
     "chk_ratio": "Adds a little ring next to each deck that fills in as you get through today's cards.",
     "chk_count_pills": "Shows New, Learning and Due as colored pills. Turn it off for Anki's plain numbers.",
     "chk_home_dark": "Keeps the deck list dark when Anki is in light mode.",
@@ -62,7 +76,7 @@ HELP = {
     "notice_more.notice_milestone": ("On the day your streak reaches a milestone (every 5, 10, 25, 50 or 100 days, "
                                      "a year, or 500 days), a short note says so. It stays all day, in case you "
                                      "missed the animation."),
-    "chk_exam_countdown": "Counts down to your next exam. To add one, click a day on the heatmap and choose Add note.",
+    "chk_exam_countdown": "Counts down to your next exam. To add one, click a day on the heatmap and choose Add exam.",
     "chk_notice_backlog": "Lets you know how many review cards are overdue, but only once there are 20 or more.",
     "notice_more.notice_learning": ("Reminds you about learning cards that are coming back later today, "
                                     "once there's nothing else left to do."),
@@ -73,8 +87,7 @@ HELP = {
     # Data
     "ret_min_input": ("Sets the color range for the Retention view. Days at or below the first number get the "
                       "lowest color, days at or above the second get the highest, and everything in between blends."),
-    "chk_exclude_new_retention": ("Leaves new cards out of your retention on the day you first learn them, since "
-                                  "missing them then is normal. They count as usual from the next day."),
+    "chk_exclude_new_retention": "Leaves cards out of your retention until they graduate from their learning steps.",
     "speed_min_input": ("Sets the color range for the Speed view, in seconds per card. Anything faster than the "
                         "first number gets the best color, and anything slower than the second gets the worst."),
     "chk_exclude_idle": ("If you walk away in the middle of a card, the time it sat there can throw off your "
@@ -122,6 +135,8 @@ HELP = {
     "chk_reading_counts": ("Judges each card only by how long you spent on the question, so taking your time "
                            "with the answer won't hurt your focus score. It's off by default, because carefully "
                            "reading the back and zoning out look the same from the outside."),
+    "chk_scroll_out": ("When you scroll a card yourself, you're reading it closely, so that card is left out "
+                       "of your focus score. Anki's own jump to the answer doesn't count as scrolling."),
     "focus_lookup_key": ("Press this during a review to leave that card out of your focus score, like when you "
                          "stop to look something up."),
 
@@ -131,6 +146,8 @@ HELP = {
     "rp_target": ("The retention you're aiming for. Live Stats tells you how many more cards you can miss, or "
                   "how many you need to get right, to stay there."),
     "rp_window": "Whether your retention counts just today's reviews, or every review you've done in this deck.",
+    "chk_rp_progress": ("A small ring in Live Stats that fills as you finish today's cards in "
+                        "this deck and its subdecks. Hover Live Stats to see the count."),
     "chk_rp_focus": ("Live Stats turns amber when several recent cards took you a lot longer than usual. That can "
                      "be a sign your mind is wandering."),
     "rp_ring": ("A quick ring around Live Stats after each answer. It's green if the card took about as long as "
@@ -138,14 +155,30 @@ HELP = {
     "chk_rp_pomo": ("A countdown at the end of Live Stats. When a block ends, the break starts by itself, and "
                     "the next block starts when it's over. After the long break, a new set begins. Click Live Stats "
                     "to pause a block or end a break early. Hover it to end the session, or start a new one."),
+    "rp_corner": ("With the Aether layout, the top corners are level with the top bar. If there isn't enough room, "
+                  "Live Stats goes just below it."),
+    "chk_rp_drag": "Live Stats stays below the top bar while this is on.",
     "chk_rp_pomo_pause": "The block only counts time on the review screen, so stepping away doesn't use it up.",
     "chk_rp_pomo_drift": ("When several cards in a row take much longer than usual, Live Stats offers a break "
                           "early. Needs Time Left turned on."),
+    "chk_rp_pomo_chime": "A soft chime when a focus block runs out and when a break runs out. Ending one early from the pill stays quiet.",
     "chk_rp_pomo_notify": "A notification when a break ends, if you've switched away from Anki.",
 
     # Feedback
     "fb_diag": ("Sends along the add-on, Anki and system versions, which features you use, and your list of "
                 "add-ons, so problems are easier to track down. It never includes your cards, decks or reviews."),
+
+    # Card Browser
+    "chk_tag_sidebar": "Tags you color stand out in the browser sidebar. Right-click a tag → Set Tag Color.",
+    "chk_tag_dots": "Cards with a colored tag get a dot in that color at the start of their row.",
+    "chk_beta_browser": ("A separate card browser built for suspending and unsuspending cards: decks or tags on "
+                         "the left, suspended cards in yellow, and the card's Front, Back and Extra on the right. "
+                         "Still being tested."),
+    "chk_eb_tagger": ("For adding your own tags to a deck you already have, like your school's lecture tags. Pick the "
+                      "tag yours sit under, and the Elemental Browser's card panel suggests one for each card. It "
+                      "learns from the tags you've added so far and gets better as you go. Needs AI search."),
+    "chk_tag_inherit": ("Color a tag and every tag under it gets the same color, unless it has its own. "
+                        "Turn off to color only the tags you picked."),
 }
 
 
@@ -235,6 +268,16 @@ def _wrap(w, mark):
 
 def _place(w, mark):
     """Put mark just after w, keeping w where it was. False if it can't."""
+    lbl = getattr(w, "_hm_lbl", None)       # a setting made into a row: the ? goes after the row's name
+    if lbl is not None:
+        try:
+            row = lbl.parentWidget().layout()
+            i = row.indexOf(lbl)
+            if i >= 0:
+                row.insertWidget(i + 1, mark, 0, Qt.AlignmentFlag.AlignVCenter)
+                return True
+        except Exception:
+            pass
     parent = w.parentWidget()
     lay = None
     while parent is not None and lay is None:
@@ -252,6 +295,11 @@ def _place(w, mark):
     if isinstance(lay, QGridLayout):
         idx = lay.indexOf(w)
         r, c, rs, cs = lay.getItemPosition(idx)
+        col = lay.property("hmHelpCol")
+        if col is not None and isinstance(w, QSlider):
+            # a slider row in a lined-up grid: the ? in its own column, after the value
+            lay.addWidget(mark, r, int(col), 1, 1, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            return True
         lay.removeWidget(w)
         box = QWidget()
         box.setLayout(_wrap(w, mark))
@@ -263,7 +311,7 @@ def _place(w, mark):
             # A row: after the setting and the boxes that go with it (a number, a value
             # label), stopping at a gap or the next checkbox or button
             end = idx + 1
-            while end < lay.count():
+            while not isinstance(w, QAbstractButton) and end < lay.count():
                 nxt = lay.itemAt(end).widget()
                 if nxt is None or isinstance(nxt, QAbstractButton):
                     break
@@ -282,6 +330,8 @@ def attach(dlg):
         w = _resolve(dlg, key)
         if w is None:
             continue
+        w = getattr(w, "_hm_seg", None) or w        # a dropdown shown as a segmented control
+        text = tx(text)
         mark = HelpMark(text)
         if not _place(w, mark):
             mark.deleteLater()

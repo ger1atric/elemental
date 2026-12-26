@@ -17,8 +17,18 @@ import aqt
 from datetime import timedelta, date
 from aqt import mw, gui_hooks
 from aqt.qt import *
-from aqt.utils import showInfo, askUser, openFolder, tooltip
+from aqt.utils import showInfo, askUser, openFolder, tooltip, tr as anki_tr
+from . import config_file, device_sync, lang
+from .lang import num, tx, txn
+try:
+    lang.use((config_file.read(__name__) or {}).get("language"))      # before the rest: some of them hold texts
+except Exception:
+    print(traceback.format_exc())
 from . import themes, changelog, brand, startup_cache
+from . import photo_packs, pictures
+photo_packs.load()
+from . import mac_wallpapers
+mac_wallpapers.load()
 
 
 def _log_exc():
@@ -36,7 +46,7 @@ except ImportError:
         QPolygonF = None
 
 ADDON_NAME = "Elemental"
-VERSION = "1.9.5"
+VERSION = "2.3"
 
 _home_dark_now = False      # while the home page draws with "Always dark" on (_HomeDark)
 
@@ -53,9 +63,12 @@ def _is_dark_mode():
 
 
 def _home_always_dark() -> bool:
-    """The "Always dark" setting (read raw: get_config itself asks _is_dark_mode)."""
+    """The "Always dark" setting (read raw: get_config itself asks _is_dark_mode). While a
+    config is held (a Settings preview drawing unsaved choices), that one."""
+    if _cfg_held is not None:
+        return bool(_cfg_held.get("home_always_dark", False))
     try:
-        return bool((mw.addonManager.getConfig(__name__) or {}).get("home_always_dark", False))
+        return bool((config_file.read(__name__) or {}).get("home_always_dark", False))
     except Exception:
         return False
 
@@ -65,12 +78,24 @@ class _HomeDark:
     def __enter__(self):
         global _home_dark_now
         self.prev = _home_dark_now
+        config_file.hold(True)
         _home_dark_now = _home_always_dark()
 
     def __exit__(self, *_exc):
         global _home_dark_now
         _home_dark_now = self.prev
+        config_file.hold(False)
         return False
+
+def _bullet_indent() -> int:
+    """How wide a release-note bullet ("•" and two spaces) is at 12px, so wrapped lines line up."""
+    try:
+        f = QFont(QApplication.font())
+        f.setPixelSize(12)
+        return max(8, QFontMetrics(f).horizontalAdvance("\u2022\u00a0\u00a0"))
+    except Exception:
+        return 12
+
 
 def _release_notes_html(releases, text, subtext, accent, headings=True):
     """Release notes as rich text: each release's version and date, then its notes."""
@@ -81,19 +106,117 @@ def _release_notes_html(releases, text, subtext, accent, headings=True):
             out.append(f'<p style="{font} font-size: 12px; font-weight: 700; color: {accent}; '
                        f'letter-spacing: .5px; margin: 6px 0 12px 0;">VERSION {r["version"]}'
                        f'<span style="color: {subtext}; font-weight: 400;">&nbsp;&nbsp;·&nbsp;&nbsp;{r["date"]}</span></p>')
-        for ni, (title, body) in enumerate(r["notes"]):
+        for ni, note in enumerate(r["notes"]):
+            title, body = note[0], note[1]
             # No gap after the very last note: the card's own padding ends it
             gap = 0 if (ri == len(releases) - 1 and ni == len(r["notes"]) - 1) else 14
             if not body:
                 out.append(f'<p style="{font} font-size: 13px; font-weight: 600; color: {text}; margin: 0 0 {gap}px 0;">{title}</p>')
                 continue
-            out.append(f'<p style="{font} font-size: 13px; font-weight: 600; color: {text}; margin: 0 0 3px 0;">{title}</p>'
-                       f'<p style="{font} font-size: 12px; line-height: 135%; color: {subtext}; margin: 0 0 {gap}px 0;">{body}</p>')
+            lead, body = body if isinstance(body, tuple) else ("", body)
+            lst = isinstance(body, list)
+            out.append(f'<p style="{font} font-size: 13px; font-weight: 600; color: {text}; margin: 0 0 {7 if lst and not lead else 3}px 0;">{title}</p>')
+            if lead:
+                out.append(f'<p style="{font} font-size: 12px; line-height: 135%; color: {subtext}; margin: 0 0 6px 0;">{lead}</p>')
+            if lst:     # bullets: one paragraph each, wrapped lines hang under the text
+                # (not a table: Qt adds an empty line after every table, and spaces lines in a cell oddly)
+                ind = _bullet_indent()
+                for bi, b in enumerate(body):
+                    out.append(f'<p style="{font} font-size: 12px; color: {subtext}; margin: 0 0 {gap if bi == len(body) - 1 else 3}px {ind}px; '
+                               f'text-indent: -{ind}px;">•&nbsp;&nbsp;{b}</p>')
+            else:
+                out.append(f'<p style="{font} font-size: 12px; line-height: 135%; color: {subtext}; margin: 0 0 {gap}px 0;">{body}</p>')
     return "".join(out)
 
 
-def _release_card(r, night, installed=False):
-    """A release as a settings-style card: its version and date, then its notes."""
+class _Shot(QWidget):
+    """A screenshot in a release note: as wide as the card, rounded corners, a hairline border."""
+
+    def __init__(self, path, border):
+        super().__init__()
+        self.pix = QPixmap(path)
+        if self.pix.isNull():
+            self.pix = QPixmap.fromImage(pictures.read(path) or QImage())
+        self.border = QColor(border)
+        sp = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        sp.setHeightForWidth(True)
+        self.setSizePolicy(sp)
+        self.setMinimumWidth(200)
+
+    def ok(self):
+        return not self.pix.isNull()
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return round(w * self.pix.height() / max(1, self.pix.width()))
+
+    def sizeHint(self):
+        return QSize(480, self.heightForWidth(480))
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        h = r.width() * self.pix.height() / max(1, self.pix.width())
+        r.setHeight(min(r.height(), h))
+        path = QPainterPath()
+        path.addRoundedRect(r, 8, 8)
+        p.setClipPath(path)
+        p.drawPixmap(r, self.pix, QRectF(self.pix.rect()))
+        p.setClipping(False)
+        p.setPen(QPen(self.border, 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+        p.end()
+
+
+def _try_feature(what, settings=None):
+    """The "Try it" button in a release note."""
+    if what == "settings":
+        if settings is not None:            # already in Settings (Version history): go to General
+            try:
+                settings.nav.setCurrentItem(settings._pages[0][0])
+            except Exception:
+                pass
+        else:
+            HeatmapSettingsDialog._last_page = 0
+            open_settings()
+        return
+    if what in ("elemental_browser", "browser_tour", "browser_filter"):
+        cfg = get_config()
+        if not cfg.get("beta_elemental_browser"):
+            cfg["beta_elemental_browser"] = True
+            write_config(cfg, clear_caches=False)
+        if settings is not None:            # Settings is open: keep its switch in step, or Save turns it off again
+            try:
+                settings.cfg["beta_elemental_browser"] = True
+                settings.chk_beta_browser.setChecked(True)
+            except Exception:
+                pass
+        try:
+            elemental_browser.update_menu()
+            elemental_browser.show(tour={"browser_tour": True, "browser_filter": "filter"}.get(what, False))
+        except Exception:
+            print(traceback.format_exc())
+
+
+def _in_two(notes, html, width):
+    """The notes split where two columns of this width come out most even, in reading order."""
+    def tall(part):
+        doc = QTextDocument()
+        doc.setHtml(html(part))
+        doc.setTextWidth(width)
+        return doc.size().height()
+    at = min(range(1, len(notes)), key=lambda i: max(tall(notes[:i]), tall(notes[i:])))
+    return notes[:at], notes[at:]
+
+
+def _release_card(r, night, installed=False, settings=None, two=False):
+    """A release as a settings-style card: its version and date, then its notes (a note may bring a
+    screenshot and a Try it button). two: in two columns, for a wide window, if none has a screenshot."""
     c = _settings_palette(night)
     card = QFrame()
     card.setObjectName("hmCard")
@@ -106,11 +229,58 @@ def _release_card(r, night, installed=False):
                      if installed else ""))
     head.setTextFormat(Qt.TextFormat.RichText)
     v.addWidget(head)
-    body = QLabel(_release_notes_html([r], c["text"], c["sub"], c["accent"], headings=False))
-    body.setTextFormat(Qt.TextFormat.RichText)
-    body.setWordWrap(True)
-    body.setOpenExternalLinks(True)
-    v.addWidget(body)
+
+    def html(notes):
+        return _release_notes_html([{"notes": notes}], c["text"], c["sub"], c["accent"], headings=False)
+
+    def text(notes, box=None):
+        body = QLabel(html(notes))
+        body.setTextFormat(Qt.TextFormat.RichText)
+        body.setWordWrap(True)
+        body.setOpenExternalLinks(True)
+        if box is None:
+            v.addWidget(body)
+        else:
+            body.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            box.addWidget(body, 1)
+
+    if two and len(r["notes"]) > 3 and not any(len(n) > 2 and n[2] for n in r["notes"]):
+        row = QHBoxLayout()
+        row.setSpacing(28)
+        for part in _in_two(r["notes"], html, 350):
+            text(part, row)
+        v.addLayout(row)
+        return card
+
+    run = []
+    for note in r["notes"]:
+        run.append(note)
+        media = note[2] if len(note) > 2 else None
+        if not media:
+            continue
+        text(run)
+        run = []
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whatsnew")
+        name = media.get("shot")
+        path = os.path.join(folder, f"{name}_dark.webp" if night else f"{name}.webp") if name else ""
+        if path and not os.path.exists(path):
+            path = os.path.join(folder, f"{name}.webp")
+        if path and os.path.exists(path):
+            shot = _Shot(path, c["border"])
+            if shot.ok():
+                v.addWidget(shot)
+        if media.get("try"):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 2, 0, 6)
+            btn = QPushButton(tx("Try it"))
+            btn.setAutoDefault(False)           # Return still means "Got it"
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, w=media["try"]: _try_feature(w, settings))
+            row.addWidget(btn)
+            row.addStretch()
+            v.addLayout(row)
+    if run:
+        text(run)
     return card
 
 
@@ -118,17 +288,41 @@ class WhatsNewDialog(QDialog):
     """Shown once after an update: every release since the one you last saw, styled
     like the settings window."""
 
-    def __init__(self, parent=None, releases=None):
+    def __init__(self, parent=None, releases=None, fresh=False):
         super().__init__(parent)
         self.releases = releases or changelog.RELEASES[:1]
+        self.fresh = fresh      # a first install: too early to ask for a thumbs up
         self.setObjectName("hmSettings")
-        self.setWindowTitle("What's New")
+        self.setWindowTitle(tx("What's New"))
         night = _is_dark_mode()
         self.setWindowIcon(brand.icon(get_config().get("base_color", "#8e44ad"), night))
         self.setStyleSheet(_settings_css(night))
-        self.resize(540, 640)
-        self.setMinimumSize(440, 420)
+        self.setMinimumSize(700 if self._wide() else 440, 420)
         self.setup_ui(night)
+        self._fit_screen()
+
+    def _wide(self) -> bool:
+        try:
+            return not touch.phone() and self._room().width() >= 860
+        except Exception:
+            return False
+
+    def _room(self):
+        return (self.parentWidget() or mw or self).screen().availableGeometry()
+
+    def _fit_screen(self):
+        """Wide, and as tall as the notes if the screen has room."""
+        w, h = 540, 640
+        try:
+            if self._wide():
+                room, w = self._room(), 820
+                need = self._body.layout().heightForWidth(w) + self._footer.sizeHint().height() + 8
+                h = max(420, min(need, room.height() - 44))     # 44: the title bar and some air
+            elif not touch.phone():
+                h = max(420, min(h, self._room().height() - 44))
+        except Exception:
+            _log_exc()
+        self.resize(w, h)
 
     def setup_ui(self, night):
         body = QWidget()
@@ -144,20 +338,26 @@ class WhatsNewDialog(QDialog):
                        0, Qt.AlignmentFlag.AlignVCenter)
         words = QVBoxLayout()
         words.setSpacing(2)
-        title = QLabel("What's new")
+        title = QLabel(tx("What's new"))
         title.setObjectName("hmPageTitle")
         words.addWidget(title)
         n = len(self.releases)
-        sub = QLabel(f"Here's what changed in Elemental {VERSION}." if n == 1
-                     else f"Here's what changed in the last {n} updates.")
+        sub = QLabel(tx("Here's what changed in Elemental {version}.", version=self.releases[0]["version"]) if n == 1
+                     else tx("Here's what changed in the last {n} updates.", n=n))
         sub.setObjectName("hmPageSub")
         sub.setWordWrap(True)
         words.addWidget(sub)
         head.addLayout(words, 1)
         v.addLayout(head)
         v.addSpacing(4)
+        from . import settings_layout
+        c = _settings_palette(night)
         for r in self.releases:
-            v.addWidget(_release_card(r, night))
+            v.addWidget(_release_card(r, night, two=self._wide()))
+        if more.show_realm():
+            v.addWidget(more.realm_card(c, _Shot, beside=self._wide()))
+        if not self.fresh:
+            v.addWidget(more.thumb_card(c, settings_layout.icon_path, _thumb_done))
         v.addStretch()
 
         scroll = QScrollArea()
@@ -171,11 +371,11 @@ class WhatsNewDialog(QDialog):
         footer.setObjectName("hmFooter")
         fl = QHBoxLayout(footer)
         fl.setContentsMargins(16, 10, 16, 10)
-        hint = QLabel("Past updates are in Settings → Version History.")
+        hint = QLabel(tx("Past updates are in Settings → Version history."))
         hint.setObjectName("hmPageSub")
         fl.addWidget(hint)
         fl.addStretch()
-        ok = QPushButton("Got it")
+        ok = QPushButton(tx("Got it"))
         ok.setDefault(True)
         ok.clicked.connect(self.accept)
         fl.addWidget(ok)
@@ -185,11 +385,35 @@ class WhatsNewDialog(QDialog):
         layout.setSpacing(0)
         layout.addWidget(scroll, 1)
         layout.addWidget(footer)
+        self._body, self._footer = body, footer
 
 # The look a brand-new install starts with: the Rolling Hills photo theme (its dark
-# version follows Anki's dark mode). Only for new installs; nobody's chosen look changes.
+# version follows Anki's dark mode) and the Aether home layout, whose tour shows once on the
+# first deck list. An update keeps the theme, but moves to Aether once (_move_to_aether).
 FRESH_INSTALL_LOOK = {"heatmap_theme": "rolling_hills", "background_enabled": True,
-                      "background_source": "builtin:rolling_hills"}
+                      "background_source": "builtin:rolling_hills",
+                      "home_layout": "aether", "aether_tour_pending": True}     # Aether, with its tour once
+
+
+def _move_to_aether(cfg) -> bool:
+    """Aether became everyone's home layout after 2.2: the first update after that switches to it
+    and shows its tour, which can switch back. Once only, so Classic stays if it's picked again.
+    Left alone: anyone on Aether already, or who turned the deck list's style off."""
+    if cfg.get("aether_moved"):
+        return False
+    cfg["aether_moved"] = True
+    if cfg.get("home_layout") in ("aether", "calm") or not cfg.get("modern_deck_theme", True):
+        return False
+    cfg.update(home_layout="aether", aether_tour_pending=True)
+    return True
+
+
+def _thumb_done():
+    """The thumbs up was given, or the reminder closed: it isn't shown again."""
+    cfg = get_config()
+    if not cfg.get("thumb_done"):
+        cfg["thumb_done"] = True
+        write_config(cfg, clear_caches=False)
 
 
 def check_whats_new():
@@ -198,16 +422,33 @@ def check_whats_new():
     last_version = cfg.get("last_seen_version", "")
 
     if last_version != VERSION:
-        if not last_version and "heatmap_theme" not in (mw.addonManager.getConfig(__name__) or {}):
+        fresh = not last_version and "heatmap_theme" not in (config_file.read(__name__) or {})
+        if fresh:
             cfg.update(FRESH_INSTALL_LOOK)      # first run ever, no theme saved yet
+        moved = _move_to_aether(cfg)
         if last_version and changelog._key(last_version) < (1, 9, 5) and cfg.get("low_power") is False:
             # Before 1.9.5 Settings saved "off" whenever it was saved, so off doesn't mean
             # chosen: make it automatic (on only when Anki draws without the graphics chip)
             cfg["low_power"] = None
         cfg["last_seen_version"] = VERSION
+        if not cfg.get("thumb_from"):
+            cfg["thumb_from"] = int(time.time())        # the home screen asks for a thumbs up from two weeks on (more.py)
         write_config(cfg)
         releases = changelog.since(last_version)
-        mw.progress.timer(500, lambda: WhatsNewDialog(mw, releases).exec(), False)
+
+        def show():
+            if releases:
+                WhatsNewDialog(mw, releases, fresh=not last_version).exec()
+            if fresh or moved:
+                # the first deck list was drawn before this ran: redraw it in the new look, and
+                # the Aether tour starts now that What's New is closed
+                try:
+                    mw.toolbar.draw()
+                    if mw.state == "deckBrowser":
+                        mw.deckBrowser.refresh()
+                except Exception:
+                    _log_exc()
+        mw.progress.timer(500, show, False)
 
 gui_hooks.profile_did_open.append(check_whats_new)
 
@@ -230,18 +471,53 @@ DEFAULT_CONFIG = {
     "weeks_back": 26,                      # (before 1.9.5; now weeks_ahead)
     "weeks_ahead": None,                   # empty weeks after this one; None: from weeks_back
     "separate_months": False,              # each month its own block, with a gap between
+    "week_start": "sun",                   # the heatmap's weeks start on "sun" or "mon"
     "days_future": 21,
     "cell_size": 10,
     "cell_gap": 2,
     "border_radius": 2,
     "heatmap_width": 540,                   # the heatmap box, in px (540 to 900)
     "animations": "system",                 # deck list animations: system (off with reduce motion) | on | off
+    "card_milestones": True,               # a notification at each of milestone_steps cards today
+    "milestone_steps": [100, 250, 500, 1000],   # then every 1,000 after the last
+    "deck_progress": True,                 # a notification at each of deck_progress_steps % of today's cards in the deck
+    "deck_progress_steps": [25, 50, 75],
+    "best_day_notify": None,               # a notification on a new best day (None: same as card_milestones)
+    "best_day_mark": None,                 # the gold line on the heatmap on a new best day (None: same as card_milestones)
+    "session_wrap": True,                  # a summary of the session on the deck screen after reviewing (session_wrap.py)
+    "streak_marks": True,                  # a gold glow on the heatmap on every 100th day of a streak and each full year
+    "touch_taps": True,                    # phones only (touch.py): tap to show the answer, left for Again, right for Good
+    "touch_swipe": True,                   # phones only: swipe right to go back to the decks
+    "touch_color": True,                   # iOS only (phone_review.py): a dot on Undo in the rating's color
+    "touch_sync": True,                    # phones only: pull the home screens down to sync
+    "sync_records": False,                 # exams, journal, tag colors and saved searches on all devices (device_sync.py)
+    "sync_settings": False,                # ... and the settings that aren't about one screen
+    "sync_theme": False,                   # ... and the theme and photo
+    "sync_profile": "",                    # ... in this Anki profile
+    "touch_pics": True,                    # phones only: tap the middle of a picture to enlarge it
+    "touch_full": True,                    # iPhone only: open in Kioku's full screen
     "low_power": None,                      # Low-power mode: no blur, no animations (lowpower.py); None: only without the graphics chip
     "heatmap_theme": "custom",            # custom ("My colors": the colors below) | a key of themes.THEMES
+    "theme_rotation": "off",              # off | days | launch: change to another preset theme (theme_rotation.py)
+    "theme_rotation_days": 1,
+    "theme_rotation_pool": "photo",       # photo | all | chosen
+    "theme_rotation_themes": [],          # the themes for "chosen"
+    "theme_turn": {},                     # where every synced device counts the turns from (theme_rotation.start)
     "display_mode": "volume",
     "show_mode_time": True,              # Show Time Studied toggle button
     "show_mode_newcards": True,          # Show New Cards toggle button
     "show_mode_focus": True,             # Show FOCUS (focus score) toggle button; needs Time Left
+    "show_mode_retention": True,         # Retention view (Volume is always on; at most VIEWS_MAX views)
+    "show_mode_speed": True,             # Speed view
+    "show_mode_journal": False,          # Journal view: your day notes and what you did (daily_done)
+    "journal_color": "#1d9e75",
+    "daily_done": {},                    # {"YYYY-MM-DD": ["Haircut", ...]}: what you did that day
+    "journal_deck": 0,                   # the Journal's auto items count in this deck (0 = all decks)
+    "journal_days": {},                  # {scope: {"YYYY-MM-DD": ["reviews", "new"]}}: recorded as they happened
+    "beta_elemental_browser": False,     # Tools → Elemental Browser (beta), a separate card browser
+    "eb_toolbar": False,                 # and a button for it in the top bar, next to Browse
+    "eb_prefs": {},                      # that browser's last deck, sort, open tags and pins
+    "eb_theme": "elemental",             # its colors: Elemental's own, or a browser theme family
     "custom_time_color": "#e67e22",      # Cell color for time-studied mode
     "custom_newcards_color": "#27ae60",  # Cell color for new-cards mode
     "color_scale_max_time": 0,           # 0 = auto (peak day in minutes)
@@ -255,9 +531,19 @@ DEFAULT_CONFIG = {
     "show_deck_ratio": True,
     "deck_count_pills": True,              # New / Learning / Due as pills (off: Anki's plain numbers)
     "home_always_dark": False,             # the home page stays dark when Anki is light
+    "aether_tour_pending": False,          # the Aether tour shows on the next deck list (new installs, and once on updating)
+    "thumb_from": 0,                       # when the two weeks before the thumbs-up reminder began (more.py)
+    "thumb_done": False,                   # ... given or closed
+    "aether_moved": False,                 # an update has switched this install to Aether, or didn't need to
+    "language": "",                        # Elemental's own texts: "" = Anki's language, or en, es, zh, de, pt
+    "home_layout": "classic",              # "classic" or "aether" ("calm" is read as aether; a quieter style, with a line on top of the decks)
+    "home_greeting": True,                 # Aether layout: "Good afternoon!" and the date above the decks
+    "greeting_name": "",                   # ... your name in it: "Good afternoon, Alex!"
+    "greeting_line": True,                 # ... now and then a short line under it, mostly from your review history (greetings.py)
     "deck_list_width": 540,
     "replace_stats": True,
     "glass_opacity": 0.4,
+    "glass_blur": 12,                      # how much the glass boxes blur the photo behind them (px, 0-30)
     "active_graphs_v14": ["reviews", "time_card", "time_studied", "retention", "forecast"],
     "reviews_rolling_avg": False,
     "reviews_rolling_avg_period": 7,
@@ -278,10 +564,13 @@ DEFAULT_CONFIG = {
     "tag_colors": {},
     "retention_min": 75,
     "retention_max": 95,
-    "exclude_new_cards_from_retention": False,
+    "exclude_new_cards_from_retention": False,    # only cards that have graduated count
     "speed_min": 3.0,
     "speed_max": 15.0,
-    "avg_period": "year",  # Options: "week", "month", "year", "all"
+    "avg_period": "year",  # Options: "week", "month", "year", "all", "custom" (since avg_start)
+    "avg_start": "",                       # AVG's first day with avg_period "custom" (YYYY-MM-DD)
+    "stats_custom_start": "",              # Stats window's Custom range: its first day (YYYY-MM-DD)
+    "stats_custom_end": "",                # ... and its last day ("" = until now)
     "pill_new_color": "#4a90e2",
     "pill_learn_color": "#e74c3c",
     "pill_due_color": "#f1c40f",
@@ -309,6 +598,11 @@ DEFAULT_CONFIG = {
     "browser_row_spacing": "comfortable",  # Options: "comfortable", "compact", "tight"
     "browser_state_icons": True,           # ‖ suspended, ● buried, ★ marked before the first column
     "browser_tag_display": "full",         # Tags column: "full", "leaf" (last part only), "arrows" (:: → ›)
+    "tag_colors_sidebar": True,            # colored tags in the browser sidebar (tag_colors.py)
+    "tag_colors_dots": True,
+    "tag_colors_inherit": True,            # subtags take their parent's color
+    "anking_text_size": 0,                 # AnKing cards' text size in px on desktop (0 = the theme's own)
+    "anking_column": 0,                    # AnKing cards' reading column width in px on desktop (0 = the theme's own)               # a dot per tag color before the card list's first column
     # Deck filtering options
     "heatmap_deck_filter_enabled": False,  # Enable deck filtering on main heatmap
     "heatmap_filtered_decks": [],          # List of deck IDs to show (empty = all)
@@ -319,7 +613,8 @@ DEFAULT_CONFIG = {
     # Intensity settings
     "cell_intensity_curve": 0.7,           # Exponent for opacity scaling (0.3-1.0, lower = more visible low activity)
     "cell_min_opacity": 0.05,              # Minimum opacity for cells with reviews (0.05-0.5)
-    "color_gradient_mode": "glow",         # "glow" (by rank, dark→bright), "opacity", "shade" (dark→bright), or "shade_inverted" (bright→dark)
+    "color_gradient_mode": "glow",         # always "glow" now (the old opacity/shade modes are gone)
+    "glow_inverted": False,                # flip the glow: quiet days strongest
     "glow_contrast": 0.75,                 # Glow mode: how far the quietest and busiest days sit from the base color (0..1)
     "shade_dark_factor": 0.15,             # How dark the low end is in shade mode (0.0=black, 0.5=half brightness)
     # FSRS Simulation Settings (matches Anki's built-in FSRS Simulator)
@@ -341,8 +636,6 @@ DEFAULT_CONFIG = {
     "fsrs_custom_weights": "",             # Custom FSRS weights (comma-separated)
     "fsrs_advanced_expanded": False,       # Whether advanced settings is expanded
     "fsrs_forecast_deck": 0,               # Deck ID for forecast (0 = all decks)
-    "backtest_stability_scale": 1.0,       # Calibration: scale FSRS initial stability (1.0 = off)
-    "backtest_existing_baseline": 0.0,     # Calibration: add N existing-card reviews/day to forecast
     "color_scale_max": 0,                  # Heatmap color ceiling (0 = auto: use daily max)
     # Stats bar settings
     "streak_display": "streak",            # Options: "streak", "pct_week", "pct_month"
@@ -367,6 +660,7 @@ DEFAULT_CONFIG = {
     "time_show_as": "finish",              # finish (clock time) | left (hours and minutes)
     "focus_away_is_lookup": False,         # Focus score: leaving Anki during a card counts as a lookup
     "focus_reading_counts": False,         # Focus score: a card is judged by its question side if you stayed in Anki
+    "focus_scroll_left_out": True,         # Focus score: a card you scrolled yourself (read closely) is left out
     "focus_lookup_key": "x",               # Review-screen key that leaves the current card out of the focus score
     # Day view (day_view.py): clicking a day
     "day_topic_tag": "",                   # Tag folder the day view groups topics by ("" = AnKing systems, else subdecks)
@@ -379,10 +673,11 @@ DEFAULT_CONFIG = {
     "review_pill_window": "today",         # today | all
     "review_pill_show_time": True,         # Finish time in the hover panel
     "review_pill_focus_cue": True,         # Amber cue when you seem to be drifting
+    "review_pill_progress": True,          # Today's cards done, as a ring in Live Stats
     "review_pill_focus_ring": True,        # Brief ring after each answer: focused (green) or not (amber)
     "review_pill_ring_style": "draw",      # draw (outline drawn around the pill) | fade
     "review_pill_position": "top-right",   # Default corner
-    "review_pill_draggable": True,         # Drag handle
+    "review_pill_draggable": False,        # Drag handle (keeps it on the card, below the top bar)
     "review_pill_span": 100,               # Cards the retention graph spans
     "review_pill_smoothing": 2,            # Graph smoothing
     "review_pill_min_reviews": 1,          # Hide until this many reviews
@@ -394,6 +689,10 @@ DEFAULT_CONFIG = {
     "pomo_pause_away": True,               # ... the block only counts time on the review screen
     "pomo_drift_break": False,             # ... offer a break when focus drifts
     "pomo_notify": True,                   # ... a notification when a break ends
+    "pomo_chime": True,                    # ... a chime when a block or a break runs out
+    "pomo_chime_volume": 60,               # ... its volume, percent
+    "pomo_chime_block": "bloom",         # ... the sound when a block runs out (chime.SOUNDS)
+    "pomo_chime_break": "vibes",            # ... and when a break runs out
     # Background photo (background.py) — off by default
     "background_enabled": False,           # A photo behind the main screens
     "background_source": "builtin:dusk",   # mine (your folder) | builtin:<name> (background.BUILTIN)
@@ -408,7 +707,7 @@ DEFAULT_CONFIG = {
 # Browser color themes
 BROWSER_THEMES = {
     "default": {
-        "name": "Default (follows Anki theme)",
+        "name": tx("Default (follows Anki theme)"),
         "bg_primary": "#1e1e1e",
         "bg_secondary": "#252525",
         "bg_suspended": "#3a2f1a",
@@ -1036,7 +1335,7 @@ BROWSER_THEMES = {
 # the browser/editor never end up light-on-light or dark-on-dark — this is what
 # keeps third-party toolbar icons, the sidebar, and the editor readable.
 THEME_FAMILIES = {
-    "default":     {"name": "Default (Anki)",   "dark": "default",              "light": "default_light"},
+    "default":     {"name": tx("Default (Anki)"),   "dark": "default",              "light": "default_light"},
     "catppuccin":  {"name": "Catppuccin",       "dark": "catppuccin_mocha",     "light": "catppuccin_latte"},
     "github":      {"name": "GitHub",           "dark": "github_dark",          "light": "github_light"},
     "nord":        {"name": "Nord",             "dark": "nord",                 "light": "nord_light"},
@@ -1050,7 +1349,7 @@ THEME_FAMILIES = {
     "rose_pine":   {"name": "Rosé Pine",        "dark": "rose_pine",            "light": "rose_pine_dawn"},
     "monokai":     {"name": "Monokai",          "dark": "monokai",              "light": "monokai_light"},
     "material":    {"name": "Material",         "dark": "material_darker",      "light": "material_light"},
-    "darkest":     {"name": "Darkest / Lightest","dark": "darkest",             "light": "lightest"},
+    "darkest":     {"name": tx("Darkest / Lightest"),"dark": "darkest",             "light": "lightest"},
 }
 
 # Map every variant key (and legacy config value) back to its family, so old
@@ -1092,6 +1391,7 @@ refresh_timer = None
 
 # Short-lived cache for the FSRS simulator result (see get_fsrs_forecast)
 _FSRS_FORECAST_CACHE = {}
+_NEW_HINT_CACHE = {}     # (day, decks) → what a usual batch of new cards adds (FastEngine._new_card_hint)
 _STARTUP_HOLD_UNTIL = 0.0      # until then a saved forecast isn't refreshed (Anki just started)
 STARTUP_HOLD_S = 20
 
@@ -1121,7 +1421,7 @@ def get_config():
     if _cfg_held is not None:
         return dict(_cfg_held)
     conf = DEFAULT_CONFIG.copy()
-    mgr_conf = mw.addonManager.getConfig(__name__)
+    mgr_conf = config_file.read(__name__)
     if mgr_conf: conf.update(mgr_conf)
     return themes.apply(conf, _is_dark_mode())
 
@@ -1142,7 +1442,7 @@ get_config.hold = hold_config
 def get_saved_colors():
     """The colors saved in the config ("My colors"), whatever theme is chosen."""
     conf = DEFAULT_CONFIG.copy()
-    conf.update(mw.addonManager.getConfig(__name__) or {})
+    conf.update(config_file.read(__name__) or {})
     return {k: conf[k] for k in themes.THEME_KEYS if k in conf}
 
 def write_config(conf, clear_caches=True):
@@ -1153,8 +1453,38 @@ def write_config(conf, clear_caches=True):
         _FSRS_FORECAST_CACHE.clear()
         _REVLOG_AGG_CACHE.clear()
     # conf came from get_config(), so it holds the theme's colors: store yours instead.
-    themes.keep_saved_colors(conf, mw.addonManager.getConfig(__name__) or {})
+    themes.keep_saved_colors(conf, config_file.read(__name__) or {})
     mw.addonManager.writeConfig(__name__, conf)
+    config_file.forget()
+    device_sync.touched()
+    global _ak_layout
+    _ak_layout = None
+
+
+def _synced_write(conf):
+    """The saved settings with what came from another device, as they are (its saved colors too)."""
+    _FSRS_FORECAST_CACHE.clear()
+    _REVLOG_AGG_CACHE.clear()
+    mw.addonManager.writeConfig(__name__, conf)
+    config_file.forget()
+    global _ak_layout
+    _ak_layout = None
+
+
+def _synced_show(items):
+    """Redraw what another device's changes show on (never during a review: device_sync waits)."""
+    kinds = {device_sync.kind(k) for k in items}
+    if any(k.startswith("tag/") for k in items) or device_sync.SETTINGS in kinds:
+        tag_colors.settings_changed()
+    if device_sync.THEME in kinds:
+        transitions.cover()
+        theme_rotation.follow()
+    if mw.state in ("deckBrowser", "overview"):
+        _refresh_heatmap_screen()
+    if kinds - {device_sync.RECORDS}:
+        elemental_browser.update_menu()
+        background._redraw_toolbar()
+        review_pill.refresh()
 
 
 def _refresh_heatmap_screen():
@@ -1168,18 +1498,40 @@ def _refresh_heatmap_screen():
         mw.reset()
 
 from . import time_left
+from . import calm_home
+from . import greetings
 time_left.setup(get_config, write_config, __name__)
+from . import journal
 from . import lowpower
 lowpower.setup(get_config)
+from . import transitions
+transitions.setup(get_config)
 from . import review_pill
 from . import pomodoro
+from . import chime
 review_pill.setup(get_config, write_config, __name__)
 from . import background
+from . import notch
+from . import touch
+from . import more
 background.setup(get_config, __name__)
+from . import companions
+companions.setup(lambda: _is_dark_mode() or _home_always_dark())
+from . import theme_rotation
+
+
+def _rotation_redraw():
+    # a new theme at the day rollover: redraw the home screens; in review it shows next time
+    if mw.state in ("deckBrowser", "overview"):
+        background.redraw()
+
+
+theme_rotation.setup(get_config, write_config, _rotation_redraw)
 from . import feedback
 from . import anking_style
 from . import forecast_band
 from . import day_view
+from . import exam_plan, exam_window, graph_marks
 from . import stats_view
 from . import moments
 from . import help_text
@@ -1440,53 +1792,6 @@ def _simulate_new_card_reviews(per_day_schedule, simulation_days, params, today_
 
     return reviews_by_day
 
-def _simulate_new_card_reviews_dated(per_date_counts, end_date, params, start_date):
-    """
-    Like _simulate_new_card_reviews but the new-card schedule is keyed by exact date
-    (datetime.date objects) rather than weekday.  Used for backtesting.
-
-    per_date_counts : {datetime.date: int}  new cards introduced on each date
-    start_date      : datetime.date  first day of the simulation window
-    end_date        : datetime.date  last day (exclusive) — typically today
-    params          : FSRS params dict from _get_fsrs_params()
-
-    Returns {datetime.date: int} predicted reviews per day.
-    """
-    import heapq
-
-    weights = params.get('weights', FSRS_DEFAULT_WEIGHTS)
-    s0 = (weights[2] if len(weights) > 2 else 3.126) * params.get('stability_scale', 1.0)
-    d0 = 5.0
-    target_retention = params['desired_retention']
-    total_days = (end_date - start_date).days
-
-    card_heap = []
-    reviews_by_date = {}
-
-    for day_offset in range(total_days):
-        current_date = start_date + timedelta(days=day_offset)
-
-        new_count = per_date_counts.get(current_date, 0)
-        for _ in range(new_count):
-            first_ivl = max(1, int(round(s0)))
-            heapq.heappush(card_heap, (day_offset + first_ivl, s0, d0))
-
-        due_today = 0
-        while card_heap and card_heap[0][0] <= day_offset:
-            _, stability, difficulty = heapq.heappop(card_heap)
-            due_today += 1
-            new_stability = _fsrs_stability_after_success(
-                stability, difficulty, target_retention, params)
-            next_ivl = _predict_next_review(new_stability, target_retention, params)
-            next_due = day_offset + next_ivl
-            if next_due < total_days:
-                heapq.heappush(card_heap, (next_due, new_stability, difficulty))
-
-        if due_today > 0:
-            reviews_by_date[current_date] = due_today
-
-    return reviews_by_date
-
 def _get_initial_stability(deck_id=None, rating="good"):
     """
     Get initial stability for new cards from FSRS weights.
@@ -1503,62 +1808,379 @@ def _get_initial_stability(deck_id=None, rating="good"):
         return 3.0
 
 def _settings_palette(night):
+    """The Elemental Browser's colors, for Settings and the dialogs that share its look."""
     if night:
-        return dict(win="#1e1e20", side="#252528", card="#2b2b2e", border="#3a3a3e", inner="#333337",
-                    text="#e8e8ea", sub="#9c9ca3", hover="rgba(255,255,255,0.06)", accent="#0a84ff",
-                    match="rgba(10,132,255,0.28)")
-    return dict(win="#f5f5f7", side="#ebebef", card="#ffffff", border="#dcdce1", inner="#e6e6ea",
-                text="#1d1d1f", sub="#6e6e73", hover="rgba(0,0,0,0.05)", accent="#007aff",
-                match="rgba(0,122,255,0.18)")
+        return dict(win="#060708", side="#0e1013", card="#0e1013", border="#1d2026", border2="#272b33", inner="#1d2026",
+                    text="#e4e6eb", sub="#9aa0ab", sub2="#9aa0ab", faint="#626873", hover="#121418", sunk="#121418",
+                    accent="#8199f7", accent_soft="#18203a", seg_on="#272b33", scroll="#272b33",
+                    match="rgba(129,153,247,0.28)")
+    return dict(win="#eef0f4", side="#ffffff", card="#ffffff", border="#e2e5eb", border2="#cfd4dc", inner="#e2e5eb",
+                text="#1a1e26", sub="#555d6b", sub2="#555d6b", faint="#8a919d", hover="#f6f7f9", sunk="#f6f7f9",
+                accent="#3657d6", accent_soft="#e9eefc", seg_on="#ffffff", scroll="#c9ced6",
+                match="rgba(54,87,214,0.16)")
+
+
+def _group(title: str) -> QGroupBox:
+    """A titled group. The English title stays on it, for looking it up (_ByTitle)."""
+    g = QGroupBox(tx(title))
+    g.setProperty("hmEn", title)
+    return g
+
+
+class _ByTitle(dict):
+    """Groups by title, whatever the case (titles are sentence case, lookups may not be)."""
+
+    def __getitem__(self, k):
+        return super().__getitem__(k.lower())
+
+
+def _row_parts(lay):
+    """(label, setting, value label) when lay is a "Label: [setting] value" row, else None."""
+    if not isinstance(lay, QHBoxLayout):
+        return None
+    ws = []
+    for i in range(lay.count()):
+        it = lay.itemAt(i)
+        if it.spacerItem() is not None:
+            continue
+        if it.widget() is None:
+            return None
+        ws.append(it.widget())
+    if not 2 <= len(ws) <= 3:
+        return None
+    if not (isinstance(ws[0], QLabel) and ws[0].text().rstrip().endswith(":")):
+        return None
+    if not isinstance(ws[1], (QSlider, QComboBox, QAbstractSpinBox)):
+        return None
+    if len(ws) == 3 and not isinstance(ws[2], QLabel):
+        return None
+    return ws[0], ws[1], ws[2] if len(ws) == 3 else None
+
+
+def _line_up(vbox):
+    """Rows of "Label: [setting] value" in vbox go into one grid, so every label, slider
+    and value lines up; checkboxes and anything else span the row in between."""
+    if not isinstance(vbox, QVBoxLayout):
+        return
+    if sum(1 for i in range(vbox.count()) if _row_parts(vbox.itemAt(i).layout())) < 2:
+        return
+    items = [vbox.takeAt(0) for _ in range(vbox.count())]
+    grid = QGridLayout()
+    grid.setContentsMargins(0, 0, 0, 0)
+    grid.setHorizontalSpacing(10)
+    grid.setVerticalSpacing(max(6, vbox.spacing()))
+    grid.setColumnStretch(1, 1)
+    grid.setProperty("hmHelpCol", 3)
+    row, tail = 0, []
+    for it in items:
+        sub = it.layout()
+        parts = _row_parts(sub)
+        if parts:
+            label, setting, value = parts
+            for w in parts:
+                if w is not None:
+                    sub.removeWidget(w)
+            grid.addWidget(label, row, 0)
+            if isinstance(setting, QSlider):
+                grid.addWidget(setting, row, 1)
+            else:
+                grid.addWidget(setting, row, 1, Qt.AlignmentFlag.AlignLeft)
+            if value is not None:
+                grid.addWidget(value, row, 2)
+        elif it.widget() is not None:
+            grid.addWidget(it.widget(), row, 0, 1, 4)
+        elif sub is not None:
+            grid.addLayout(sub, row, 0, 1, 4)
+        elif it.spacerItem() is not None:
+            sp = it.spacerItem()
+            if sp.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Expanding:
+                tail.append(sp)
+                continue
+            grid.addItem(sp, row, 0, 1, 4)
+        row += 1
+    # the spare width goes to the sliders when one can stretch, else to an empty last
+    # column, so the labels' column stays as wide as its longest label
+    grow = any(isinstance(grid.itemAtPosition(r, 1).widget(), QSlider)
+               and grid.itemAtPosition(r, 1).widget().maximumWidth() > 2000
+               for r in range(grid.rowCount()) if grid.itemAtPosition(r, 1) is not None
+               and grid.itemAtPosition(r, 1).widget() is not None)
+    if not grow:
+        grid.setColumnStretch(1, 0)
+        grid.setColumnStretch(4, 1)
+    vbox.addLayout(grid)
+    for sp in tail:
+        vbox.addItem(sp)
+
+
+def _tidy_page(body):
+    """One spacing for every Settings page, whichever tab it was built in:
+    cards get the same inner margins, a group inside a card is a flat section (its rule
+    is the CSS's) lined up with the rest of the card, and dropdowns and number boxes in
+    a form keep their own width instead of stretching across the card."""
+    def nested(g):
+        p = g.parentWidget()
+        while p is not None and p is not body:
+            if isinstance(p, QGroupBox) or p.objectName() == "hmCard":
+                return True
+            p = p.parentWidget()
+        return False
+    for g in body.findChildren(QGroupBox):
+        lay = g.layout()
+        if lay is not None:
+            _line_up(lay)
+            for i in range(lay.count()):
+                _line_up(lay.itemAt(i).layout())
+            if nested(g):
+                lay.setContentsMargins(0, 6, 0, 0)
+            else:
+                lay.setContentsMargins(4, 2, 4, 2)
+    for f in body.findChildren(QFormLayout):
+        f.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for row in range(f.rowCount()):
+            item = f.itemAt(row, QFormLayout.ItemRole.FieldRole)
+            w = item.widget() if item is not None else None
+            if isinstance(w, (QComboBox, QAbstractSpinBox)):
+                sp = w.sizePolicy()
+                sp.setHorizontalPolicy(QSizePolicy.Policy.Fixed)
+                w.setSizePolicy(sp)
+
+
+def _switch_icons(night, accent):
+    """{state: path} of the little switch pictures Settings draws its checkboxes as (on in the
+    accent color, off in gray, faded when disabled). Drawn at twice the size they show, so they
+    stay sharp; paths with forward slashes, since a Qt style sheet reads backslashes as escapes."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".switches")
+    os.makedirs(folder, exist_ok=True)
+    off_track = "#2c3038" if night else "#cfd4dc"
+    out = {}
+    for state, track, x in (("on", accent, 46), ("off", off_track, 22)):
+        for dis, op in (("", 1), ("_dis", 0.4)):
+            name = f"{state}{dis}_{'n' if night else 'd'}_{accent.lstrip('#')}.svg"
+            path = os.path.join(folder, name)
+            if not os.path.exists(path):
+                svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="68" height="40" viewBox="0 0 68 40">'
+                       f'<g opacity="{op}"><rect x="2" y="2" width="64" height="36" rx="18" fill="{track}"/>'
+                       f'<circle cx="{x}" cy="20" r="14" fill="#ffffff"/></g></svg>')
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(svg)
+            out[state + dis] = path.replace("\\", "/")
+    return out
 
 
 def _settings_css(night):
-    """The settings window's look: a sidebar, pages of rounded cards, light or dark.
-    The What's New dialog uses it too."""
-    c = _settings_palette(night)
-    return """
+    """The settings window's look, matching the Elemental Browser: a sidebar, pages of cards made
+    of rows, light or dark, checkboxes drawn as switches. The What's New dialog uses it too."""
+    from . import settings_layout as _sl
+    c = dict(_settings_palette(night))
+    c["down"] = _sl.icon_path("down", c["sub"], 2.2)
+    c["up"] = _sl.icon_path("up", c["sub"], 2.2)
+    try:
+        sw = _switch_icons(night, c["accent"])
+        cb = _sl.check_box_icons(night, c["accent"])
+        switches = (
+            "QCheckBox { spacing: 9px; }\n"
+            "QCheckBox::indicator { width: 30px; height: 18px; border: none; background: transparent; }\n"
+            "QCheckBox::indicator:hover, QCheckBox::indicator:pressed, QCheckBox::indicator:focus "
+            "{ border: none; background: transparent; }\n"
+            f'QCheckBox::indicator:unchecked {{ image: url("{sw["off"]}"); }}\n'
+            f'QCheckBox::indicator:checked {{ image: url("{sw["on"]}"); }}\n'
+            f'QCheckBox::indicator:unchecked:disabled {{ image: url("{sw["off_dis"]}"); }}\n'
+            f'QCheckBox::indicator:checked:disabled {{ image: url("{sw["on_dis"]}"); }}\n'
+            'QCheckBox[hmPlain="true"] { spacing: 7px; }\n'
+            'QCheckBox[hmPlain="true"]::indicator { width: 15px; height: 15px; }\n'
+            f'QCheckBox[hmPlain="true"]::indicator:unchecked {{ image: url("{cb["off"]}"); }}\n'
+            f'QCheckBox[hmPlain="true"]::indicator:checked {{ image: url("{cb["on"]}"); }}\n')
+    except Exception:
+        switches = ""
+    return switches + """
 QDialog#hmSettings {{ background: {win}; }}
 QWidget#hmSidebar {{ background: {side}; border-right: 1px solid {border}; }}
-QLineEdit#hmSearch {{ padding: 4px 9px; min-height: 22px; border-radius: 7px; border: 1px solid {border}; background: {card}; color: {text}; }}
+QWidget#hmTopbar {{ background: {side}; border-bottom: 1px solid {border}; }}
+QLineEdit#hmSearch {{ padding: 4px 8px; min-height: 20px; border-radius: 8px; border: 1px solid {border}; background: {sunk}; color: {text}; }}
+QLineEdit#hmSearch:focus {{ border-color: {border2}; background: {card}; }}
 QListWidget#hmNav {{ background: transparent; border: none; outline: 0; font-size: 13px; }}
-QListWidget#hmNav::item {{ padding: 6px 10px; margin: 1px 0px; border-radius: 6px; color: {text}; }}
+QListWidget#hmNav::item {{ padding: 5px 8px; margin: 1px 0px; border-radius: 7px; color: {sub}; }}
 QListWidget#hmNav::item:hover:!selected {{ background: {hover}; }}
-QListWidget#hmNav::item:selected {{ background: {accent}; color: white; }}
-QListWidget#hmNav::item:disabled {{ color: {sub}; font-size: 10px; font-weight: 600; padding: 12px 10px 2px 10px; background: transparent; }}
+QListWidget#hmNav::item:selected {{ background: {accent_soft}; color: {text}; }}
+QListWidget#hmNav::item:disabled {{ color: {faint}; font-size: 10px; font-weight: 600; padding: 12px 8px 2px 8px; background: transparent; }}
 QScrollArea#hmPage, QWidget#hmPageBody {{ background: {win}; border: none; }}
-QLabel#hmPageTitle {{ font-size: 21px; font-weight: 600; color: {text}; }}
-QLabel#hmBrand {{ font-size: 16px; font-weight: 600; color: {text}; }}
+QLabel#hmPageTitle {{ font-size: 20px; font-weight: 600; color: {text}; }}
+QLabel#hmBrand {{ font-size: 15px; font-weight: 600; color: {text}; }}
 QLabel#hmPageSub {{ color: {sub}; }}
 QWidget#hmPageBody QGroupBox {{ background: {card}; border: 1px solid {border}; border-radius: 10px;
-    margin-top: 24px; padding: 14px 12px 10px 12px; font-weight: 600; }}
-QWidget#hmPageBody QGroupBox QWidget {{ font-weight: 400; }}
-QWidget#hmPageBody QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 6px; top: 4px; color: {text}; }}
-QWidget#hmPageBody QGroupBox QGroupBox {{ background: transparent; border: 1px solid {inner}; margin-top: 20px; }}
+    margin-top: 26px; padding: 0px; font-size: 11px; font-weight: 600; }}
+QWidget#hmPageBody QGroupBox QWidget {{ font-size: 13px; font-weight: 400; }}
+QWidget#hmPageBody QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 4px; top: 6px; color: {faint}; }}
+QWidget#hmPageBody QGroupBox[hmSection="true"], QWidget#hmPageBody QGroupBox QGroupBox {{ background: transparent; border: none;
+    border-top: 1px solid {border}; border-radius: 0px; margin-top: 30px; padding: 0px; }}
+QWidget#hmPageBody QGroupBox QGroupBox::title {{ left: 14px; top: 8px; }}
+QFrame#hmRow {{ background: transparent; border: none; border-top: 1px solid {border}; }}
+QFrame#hmRow[hmFirst="true"], QFrame#hmRow[hmNote="true"] {{ border-top: none; }}
+QFrame#hmRow[hmFeature="true"]:hover {{ background: {hover}; }}
+QLabel#hmFeatIcon {{ background: {sunk}; border-radius: 7px; }}
+QLabel[hmRowLabel="true"] {{ color: {text}; }}
+QLabel[hmRowLabel="true"]:disabled {{ color: {faint}; }}
+QLabel[hmRowNote="true"], QWidget#hmPageBody QGroupBox QLabel[hmRowNote="true"] {{ color: {faint}; font-size: 11.5px; }}
+QLabel[hmRowNote="true"]:disabled, QLabel[hmUnit="true"]:disabled {{ color: {faint}; }}
+QLabel[hmUnit="true"] {{ color: {sub}; }}
 QFrame#hmCard {{ background: {card}; border: 1px solid {border}; border-radius: 10px; }}
 QWidget#hmCardBody {{ background: transparent; }}
-QWidget#hmPageBody QFrame#hmCard QGroupBox {{ background: transparent; border: 1px solid {inner}; margin-top: 20px; }}
+QWidget#hmPageBody QFrame#hmCard QGroupBox {{ background: transparent; border: none; border-top: 1px solid {border};
+    border-radius: 0px; margin-top: 30px; padding: 0px; }}
+QWidget#hmPageBody QFrame#hmCard QGroupBox::title {{ left: 14px; top: 8px; }}
 QWidget#hmPageBody QPlainTextEdit {{ background: {win}; border: 1px solid {border}; border-radius: 8px;
     padding: 6px; color: {text}; }}
 QFrame#hmPreview {{ border: 1px solid {border}; border-radius: 8px; background: {win}; }}
 QToolButton#hmFold {{ border: none; color: {accent}; font-weight: 600; padding: 4px 2px; }}
+QPushButton {{ border: 1px solid {border2}; border-radius: 7px; padding: 4px 11px; background: {card}; color: {text}; min-height: 17px; }}
+QPushButton:hover {{ background: {hover}; }}
+QPushButton:pressed {{ background: {border}; }}
+QPushButton:disabled {{ color: {faint}; }}
+QPushButton:default {{ border-color: {border2}; }}
+QPushButton#hmPrimary {{ background: {text}; color: {card}; border-color: {text}; font-weight: 600; padding: 4px 18px; }}
+QPushButton#hmPrimary:hover {{ background: {sub}; border-color: {sub}; }}
+QPushButton#hmGhost {{ border-color: transparent; background: transparent; color: {sub}; }}
+QPushButton#hmGhost:hover {{ background: {hover}; color: {text}; }}
+QPushButton#hmPick {{ padding: 4px 9px; }}
+QPushButton#hmDanger {{ color: #d6453c; }}
+QWidget#hmSegBox {{ background: {sunk}; border: 1px solid {border}; border-radius: 8px; }}
+QPushButton#hmSegBtn {{ border: 1px solid transparent; border-radius: 6px; padding: 2px 10px; background: transparent; color: {sub}; min-height: 17px; font-size: 12px; }}
+QPushButton#hmSegBtn:hover:!checked {{ color: {text}; background: transparent; }}
+QPushButton#hmSegBtn:checked {{ background: {seg_on}; color: {text}; border-color: {border}; }}
+QPushButton#hmSegBtn:disabled {{ color: {faint}; }}
+QFrame#hmStep {{ background: {sunk}; border: 1px solid {border}; border-radius: 11px; }}
+QLabel#hmStepText {{ font-size: 12px; font-weight: 600; color: {text}; }}
+QLabel#hmStepText:disabled {{ color: {faint}; }}
+QToolButton#hmStepX {{ border: none; background: transparent; color: {sub}; font-size: 13px; padding: 0 3px; }}
+QToolButton#hmStepX:hover {{ color: {text}; }}
+QToolButton#hmStepAdd {{ border: 1px dashed {border2}; border-radius: 11px; background: transparent; color: {accent}; font-size: 13px; font-weight: 600; padding: 1px 9px; }}
+QToolButton#hmStepAdd:hover {{ background: {hover}; }}
+QToolButton#hmStepAdd:disabled {{ color: {faint}; }}
+QLineEdit#hmStepEdit {{ border: 1px solid {accent}; border-radius: 11px; padding: 1px 8px; background: {card}; color: {text}; font-size: 12px; }}
+QComboBox {{ border: 1px solid {border2}; border-radius: 7px; padding: 3px 22px 3px 9px; background: {card}; color: {text}; min-height: 19px; }}
+QComboBox:hover {{ background: {hover}; }}
+QComboBox:disabled {{ color: {faint}; }}
+QComboBox::drop-down {{ border: none; width: 20px; subcontrol-origin: padding; subcontrol-position: center right; }}
+QComboBox::down-arrow {{ image: url("{down}"); width: 11px; height: 11px; }}
+QComboBox QAbstractItemView {{ background: {card}; color: {text}; border: 1px solid {border}; selection-background-color: {accent_soft};
+    selection-color: {text}; outline: 0; padding: 4px; }}
+QAbstractSpinBox, QLineEdit, QKeySequenceEdit QLineEdit {{ border: 1px solid {border2}; border-radius: 7px; padding: 3px 6px; background: {card};
+    color: {text}; min-height: 19px; selection-background-color: {accent_soft}; selection-color: {text}; }}
+QAbstractSpinBox:disabled, QLineEdit:disabled {{ color: {faint}; }}
+QAbstractSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 16px; border: none; background: transparent; }}
+QAbstractSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; width: 16px; border: none; background: transparent; }}
+QAbstractSpinBox::up-arrow {{ image: url("{up}"); width: 9px; height: 9px; }}
+QAbstractSpinBox::down-arrow {{ image: url("{down}"); width: 9px; height: 9px; }}
+QSlider::groove:horizontal {{ height: 4px; background: {border2}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}
+QSlider::sub-page:horizontal:disabled {{ background: {faint}; }}
+QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -6px 0px; border-radius: 8px; background: #ffffff; border: 1px solid {border2}; }}
+QFrame#hmPop {{ background: {card}; border: 1px solid {border2}; border-radius: 0px; }}
+QScrollArea#hmPopList, QWidget#hmPopBody {{ background: transparent; border: none; }}
+QDialog#hmSettings QScrollBar:vertical {{ width: 12px; background: transparent; margin: 0px; }}
+QDialog#hmSettings QScrollBar::handle:vertical {{ background: {scroll}; border-radius: 3px; min-height: 40px; margin: 3px; }}
+QDialog#hmSettings QScrollBar::add-line:vertical, QDialog#hmSettings QScrollBar::sub-line:vertical {{ height: 0px; }}
+QDialog#hmSettings QScrollBar::add-page:vertical, QDialog#hmSettings QScrollBar::sub-page:vertical {{ background: transparent; }}
 QPushButton#hmDay {{ min-width: 26px; padding: 3px 4px; border-radius: 6px; border: 1px solid {border}; background: {card}; color: {text}; }}
 QPushButton#hmDay:checked {{ background: {accent}; border-color: {accent}; color: white; }}
+QPushButton[hmSeg] {{ padding: 2px 9px; margin: 0px; border: 1px solid {border}; border-left: none;
+    border-bottom: 1px solid {border}; border-radius: 0px; outline: none;
+    background: {card}; color: {text}; font-size: 12px; }}
+QPushButton[hmSeg]:focus {{ margin: 0px; border: 1px solid {border}; border-left: none; }}
+QPushButton[hmSeg="first"]:focus {{ border-left: 1px solid {border}; }}
+QPushButton[hmSeg="first"] {{ border-left: 1px solid {border}; border-top-left-radius: 6px; border-bottom-left-radius: 6px; }}
+QPushButton[hmSeg="last"] {{ border-top-right-radius: 6px; border-bottom-right-radius: 6px; }}
+QPushButton[hmSeg]:hover:!checked {{ background: {hover}; }}
+QPushButton[hmSeg]:checked {{ background: {accent_soft}; border-color: {border}; color: {text}; font-weight: 600; }}
+QPushButton[hmStep="true"] {{ padding: 0px; font-size: 13px; font-weight: 600; color: {accent}; }}
+QPushButton[hmStep="true"]:pressed {{ background: {hover}; }}
+QPushButton[hmStep="true"]:disabled {{ color: {faint}; }}
+QSpinBox#hmStepVal {{ border: 1px solid {border}; border-left: none; border-radius: 0px; margin: 0px; padding: 0px 2px; background: {card};
+    color: {text}; font-size: 12px; }}
+QToolButton#hmStripArrow {{ border: none; border-radius: 6px; color: {text}; font-size: 22px; padding: 0px; }}
+QToolButton#hmStripArrow:hover {{ background: {hover}; }}
+QToolButton#hmStripArrow:disabled {{ color: {border}; }}
+QFrame#hmRule {{ border: none; border-top: 1px solid {border}; max-height: 1px; }}
 QLabel[hmMatch="true"], QCheckBox[hmMatch="true"], QRadioButton[hmMatch="true"], QPushButton[hmMatch="true"] {{ background: {match}; border-radius: 4px; }}
-QWidget#hmFooter {{ background: {win}; border-top: 1px solid {border}; }}
-QLabel#hmHelp {{ color: {sub}; border: 1px solid {sub}; border-radius: 7px; font-size: 10px; font-weight: 700; }}
+QWidget#hmFooter {{ background: {side}; border-top: 1px solid {border}; }}
+QLabel#hmVersion {{ color: {faint}; }}
+QLabel#hmHelp {{ color: {faint}; border: 1px solid {faint}; border-radius: 7px; font-size: 10px; font-weight: 700; }}
 QLabel#hmHelp:hover {{ color: {accent}; border-color: {accent}; }}
 QToolTip {{ background: {card}; color: {text}; border: 1px solid {border}; border-radius: 6px; padding: 2px 4px; }}
 """.format(**c)
 
 
-@functools.lru_cache(maxsize=32)
+@functools.lru_cache(maxsize=64)     # the strip's and the picker's sizes of every photo
 def _theme_thumb(path, w, h):
     """A theme card's photo, scaled to the card: decoding a full-size photo takes ~30 ms,
     so it's done when the card is first drawn, and once a session."""
+    if path.endswith(".heic"):          # a Mac wallpaper: Qt can't always read these
+        try:
+            from . import mac_images
+            return QImage(mac_images.pixels(path, 0, w, h), w, h, w * 4, QImage.Format.Format_RGB32).copy()
+        except Exception:
+            return None
     img = QImage(path)
     if img.isNull():
-        return None
+        return pictures.read(path, w, h)
     return img.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+
+
+@functools.lru_cache(maxsize=32)
+def _day_thumb(paths, w, h):
+    """A card's picture for a theme that changes through the day: its sunrise, midday,
+    sunset and night pictures side by side, each running into the next. With only a day and
+    a night picture it's a clean split down the middle."""
+    out = None
+    for i, path in enumerate(paths):
+        r = QImageReader(path)          # scaled while it's read: much quicker than reading it whole
+        size = r.size()
+        if size.isEmpty():
+            img = pictures.read(path, w, h)
+        else:
+            r.setScaledSize(size.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
+            img = r.read()
+        if img is None or img.isNull():
+            return None
+        img = img.copy((img.width() - w) // 2, (img.height() - h) // 2, w, h)
+        img = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        if out is None:
+            out = img
+            continue
+        edge = w * i / len(paths)
+        if len(paths) == 2:
+            p = QPainter(out)
+            p.drawImage(QRect(round(edge), 0, w, h), img, QRect(round(edge), 0, w, h))
+            p.end()
+            continue
+        fade = QLinearGradient(edge - w * .1, 0, edge + w * .1, 0)
+        fade.setColorAt(0, QColor(0, 0, 0, 0))
+        fade.setColorAt(1, QColor(0, 0, 0, 255))
+        p = QPainter(img)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        p.fillRect(img.rect(), fade)
+        p.end()
+        p = QPainter(out)
+        p.drawImage(0, 0, img)
+        p.end()
+    return out
+
+
+def _draw_day_mark(p, x, y, color):
+    """A small sun and moon, 25 x 12, for a theme that changes through the day."""
+    p.setPen(QPen(color, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setBrush(color)
+    cx, cy = x + 6, y + 6
+    p.drawEllipse(QPointF(cx, cy), 2.1, 2.1)
+    for i in range(8):
+        a = math.pi * i / 4
+        p.drawLine(QPointF(cx + 4.1 * math.cos(a), cy + 4.1 * math.sin(a)),
+                   QPointF(cx + 5.3 * math.cos(a), cy + 5.3 * math.sin(a)))
+    moon, bite = QPainterPath(), QPainterPath()
+    moon.addEllipse(QPointF(x + 19.5, cy), 4.6, 4.6)
+    bite.addEllipse(QPointF(x + 21.8, cy - 1.7), 3.9, 3.9)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawPath(moon.subtracted(bite))
 
 
 class _FirstShow(QObject):
@@ -1614,22 +2236,43 @@ class _LazyCombo(QComboBox):
 
 class _ThemeCard(QWidget):
     """A theme in the gallery: a small heatmap, the deck pills, and the name, drawn in the
-    theme's colors for Anki's current mode."""
+    theme's colors for Anki's current mode. photo_first (the Settings strip): the photo in
+    full, the heatmap fading in over it while the pointer is on the card."""
     W, H = 136, 108
     # cell levels (0 = no reviews … 4 = busiest); the last columns are the forecast
     _LEVELS = ["0123432101", "1234321012", "2343210123", "1232101234", "0121012343"]
     _AHEAD = (0.9, 0.7, 0.8, 0.6, 0.75)    # forecast shading, first forecast column
     shade = False                         # Shade forecast by cards due (set by Settings)
+    CELL, GAP = 8, 2.2
+    GRID_W, GRID_H = 12 * 8 + 11 * 2.2, 5 * 8 + 4 * 2.2
+    FADE_MS = 200
 
-    def __init__(self, key, name, colors, night, on_pick, photo_path=None, parent=None):
+    def __init__(self, key, name, colors, night, on_pick, photo_path=None, parent=None, scale=1.0, size=None,
+                 photo_first=False, credit=None, scenes=None, pack=None, mac=None):
         super().__init__(parent)
+        if size:
+            self.W, self.H = size        # the Settings strip's size
         self.key, self.name, self.colors, self.night, self.on_pick = key, name, colors, night, on_pick
         self.selected = False
+        self.check = False              # draw a check badge when selected (rotation picker)
         self.photo = None
         self.photo_path = photo_path     # decoded when first drawn (_theme_thumb), not with the window
-        self.setFixedSize(self.W, self.H)
+        self.scenes = scenes             # the day's pictures, for a theme that changes through it
+        self.pack = pack                 # called with the key when the card is a download (photo_packs)
+                                         # or a Mac wallpaper not used yet (mac_wallpapers)
+        self.mac = mac                   # for one of those: True if this Mac has the full wallpaper
+        self.scale = scale               # drawn at W x H, shown this much smaller
+        self.photo_first = bool(photo_first and photo_path)
+        self.reveal = 0.0 if self.photo_first else 1.0     # how far the heatmap is faded in
+        self._anim = None
+        self.setFixedSize(round(self.W * scale), round(self.H * scale))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(name)
+        self.credit = credit             # the photographer (tooltip; the gallery shows it on hover)
+        self.on_hover = None             # called with the key on hover, None on leave
+        through = tx("Changes through the day")
+        self.setToolTip(f"{name}\n" + tx("Photo by {name} on Unsplash", name=credit) if credit else
+                        f"{name}\n{through}\n{photo_packs.PACKS[key]['credit_full']}"
+                        if key in photo_packs.PACKS else f"{name}\n{through}" if scenes or mac is not None else name)
 
     def set_colors(self, colors):
         self.colors = colors
@@ -1640,86 +2283,249 @@ class _ThemeCard(QWidget):
         self.update()
 
     def mousePressEvent(self, e):
-        self.on_pick(self.key)
+        if touch.phone():       # once the finger lifts: until then it may be a swipe
+            self._down = not _ThemeStrip.halted
+        else:
+            self._pick(e)
+
+    def mouseReleaseEvent(self, e):
+        if getattr(self, "_down", False):
+            self._down = False
+            if self.rect().contains(e.position().toPoint()):
+                self._pick(e)
+
+    def _pick(self, e):
+        if self.pack is None:
+            self.on_pick(self.key)
+        elif self.mac is not None:
+            self.pack(self.key)
+        elif not photo_packs.busy():
+            self.pack(self.key)
+        elif photo_packs.busy(self.key) and e.position().x() > self.width() - 34 * self.scale \
+                and e.position().y() < 34 * self.scale:
+            photo_packs.cancel()            # the \u00d7
+            self.pack(None)
+
+    def set_downloaded(self, photo_path, scenes):
+        """The pack is here: an ordinary theme card from now on."""
+        self.pack, self.photo_path, self.scenes, self.photo = None, photo_path, scenes, None
+        self.update()
+
+    def set_removed(self, photo_path, pack):
+        self.pack, self.photo_path, self.scenes, self.photo = pack, photo_path, None, None
+        self.update()
+
+    def _paint_mac(self, p):
+        """A Mac wallpaper's mark: Not downloaded, or how far along its pictures are."""
+        W, H = self.W, self.H
+        getting = mac_wallpapers.busy(self.key)
+        if self.mac and not getting:
+            return
+        text = tx("Getting ready") if getting else tx("Not downloaded")
+        f = p.font()
+        f.setPixelSize(11)
+        f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        w = QFontMetricsF(f).horizontalAdvance(text) + 16
+        r = QRectF(W - 8 - w, 8, w, 20)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 150))
+        p.drawRoundedRect(r, 10, 10)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+        if getting:
+            self._paint_progress(p, mac_wallpapers.state["done"] / max(1, mac_wallpapers.state["total"]))
+
+    def _paint_progress(self, p, part):
+        W, H = self.W, self.H
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(2, 2, W - 4, H - 4), 9, 9)
+        p.save()
+        p.setClipPath(clip)
+        p.fillRect(QRectF(2, H - 6, W - 4, 4), QColor(255, 255, 255, 70))
+        p.fillRect(QRectF(2, H - 6, (W - 4) * min(1.0, part), 4), QColor("#0a84ff" if self.night else "#007aff"))
+        p.restore()
+
+    def _paint_pack(self, p):
+        """A download's mark: its size, then how far along it is with an \u00d7, or Try again."""
+        W, H, total = self.W, self.H, photo_packs.mb(self.key)
+        getting = photo_packs.busy(self.key)
+        failed = not getting and photo_packs.failed(self.key)
+        got = photo_packs.state["got"] if getting else 0
+        text = tx("{n} of {of} MB", n=photo_packs.mb(self.key, got), of=total) if getting else tx("Try again") if failed else f"{total} MB"
+        f = p.font()
+        f.setPixelSize(11)
+        f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        tw = QFontMetricsF(f).horizontalAdvance(text)
+        w = tw + 16 + (0 if failed else 15)
+        r = QRectF(W - 8 - w, 8, w, 20)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 150))
+        p.drawRoundedRect(r, 10, 10)
+        pen = QPen(QColor("#ffffff"), 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        y = r.center().y()
+        if getting:
+            x = r.right() - 11
+            p.drawLine(QPointF(x - 3, y - 3), QPointF(x + 3, y + 3))
+            p.drawLine(QPointF(x - 3, y + 3), QPointF(x + 3, y - 3))
+        elif not failed:
+            x = r.x() + 12
+            for a, b in (((0, -4.5), (0, 1.6)), ((-2.8, -1), (0, 1.8)), ((2.8, -1), (0, 1.8)), ((-4, 4.7), (4, 4.7))):
+                p.drawLine(QPointF(x + a[0], y + a[1]), QPointF(x + b[0], y + b[1]))
+        p.drawText(QRectF(r.x() + (20 if not (getting or failed) else 8), r.y(), tw + 4, 20),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        if getting:
+            self._paint_progress(p, got / photo_packs.PACKS[self.key]["size"])
+
+    # the heatmap fades in on hover and out on leave: one short fade each time, never looping
+    def enterEvent(self, e):
+        self._fade(1.0)
+        if self.on_hover:
+            self.on_hover(self.key)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._fade(0.0)
+        if self.on_hover:
+            self.on_hover(None)
+        super().leaveEvent(e)
+
+    def _fade(self, to):
+        if not self.photo_first:
+            return
+        # one animation per card, reused: a stopped one set to delete itself can't be stopped again
+        if self._anim is None:
+            self._anim = QVariantAnimation(self)
+            self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._anim.valueChanged.connect(lambda v: self._set_reveal(float(v)))
+        self._anim.stop()
+        try:
+            still = lowpower.motion(get_config()) == "off"
+        except Exception:
+            still = False
+        if still or abs(to - self.reveal) < 0.01:
+            self._set_reveal(to)
+            return
+        self._anim.setStartValue(float(self.reveal))
+        self._anim.setEndValue(float(to))
+        self._anim.setDuration(max(1, int(self.FADE_MS * abs(to - self.reveal))))
+        self._anim.start()
+
+    def _set_reveal(self, v):
+        self.reveal = v
+        self.update()
 
     def paintEvent(self, e):
         c = self.colors
         night = self.night
+        W, H = self.W, self.H
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if self.scale != 1.0:
+            p.scale(self.scale, self.scale)
         bg = QColor("#262629" if night else "#ffffff")
         edge = QColor("#0a84ff" if night else "#007aff") if self.selected else QColor("#3a3a3e" if night else "#dcdce1")
-        p.setPen(QPen(edge, 2.2 if self.selected else 1))
+        p.setPen(QPen(edge, 1))
         p.setBrush(bg)
-        p.drawRoundedRect(QRectF(1.5, 1.5, self.W - 3, self.H - 3), 10, 10)
+        p.drawRoundedRect(QRectF(1.5, 1.5, W - 3, H - 3), 10, 10)
         if self.photo is None and self.photo_path:
-            self.photo = _theme_thumb(self.photo_path, self.W, self.H)
+            # decoded at the size it's shown (scale, and 2x for sharp screens), drawn into W x H
+            tw, th = round(W * self.scale * 2), round(H * self.scale * 2)
+            self.photo = (_day_thumb(self.scenes, tw, th) if self.scenes else None) or _theme_thumb(self.photo_path, tw, th)
             if self.photo is None:
                 self.photo_path = None
+        photo_first = self.photo_first and self.photo is not None
+        reveal = self.reveal if photo_first else 1.0
+        gw, gh, cell, gap = self.GRID_W, self.GRID_H, self.CELL, self.GAP
+        name_h = 16
+        if photo_first:
+            pad = 8
+            pw, ph = gw + 2 * pad, gh + 6 + 14 + 2 * pad
+            px0 = (W - pw) / 2
+            py0 = max(6.0, (H - name_h - 10 - ph) / 2)
+            x0, y0 = px0 + pad, py0 + pad
+            name_rect = QRectF(12, H - name_h - 8, W - 24, name_h)
+        else:
+            x0, y0 = (W - gw) / 2, 11
+            px0, py0, pw, ph = x0 - 6, 6, gw + 12, 78
+            name_rect = QRectF(x0, 87 + (H - 108), W - 2 * x0, name_h)
         if self.photo is not None:
-            # the photo behind a frosted panel, like the heatmap on that background
             clip = QPainterPath()
-            clip.addRoundedRect(QRectF(2, 2, self.W - 4, self.H - 4), 9, 9)
+            clip.addRoundedRect(QRectF(2, 2, W - 4, H - 4), 9, 9)
             p.save()
             p.setClipPath(clip)
-            p.drawImage(QPointF((self.W - self.photo.width()) / 2, (self.H - self.photo.height()) / 2), self.photo)
+            iw, ih = self.photo.width(), self.photo.height()
+            k = min(iw / W, ih / H)          # the centered part of the photo with the card's shape
+            sw, sh = W * k, H * k
+            p.drawImage(QRectF(0, 0, W, H), self.photo, QRectF((iw - sw) / 2, (ih - sh) / 2, sw, sh))
+            # a soft shade under the name, so it reads on any photo
+            shade = QLinearGradient(0, H - 40, 0, H)
+            shade.setColorAt(0, QColor(0, 0, 0, 0))
+            shade.setColorAt(1, QColor(0, 0, 0, 140))
+            p.fillRect(QRectF(0, H - 40, W, 40), shade)
             p.restore()
-            panel = QColor(bg)
-            panel.setAlphaF(0.80)
+            if reveal > 0:
+                # the frosted panel, like the heatmap on that background
+                panel = QColor(bg)
+                panel.setAlphaF(0.82)
+                p.setOpacity(reveal)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(panel)
+                p.drawRoundedRect(QRectF(px0, py0, pw, ph), 8, 8)
+                p.setOpacity(1)
+        if reveal > 0:
+            empty = QColor(c["empty_color_night"] if night else c["empty_color"])
+            base = QColor(c["base_color"])
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(panel)
-            p.drawRoundedRect(QRectF(6, 6, self.W - 12, 78), 7, 7)
-            if self.selected:
-                p.setPen(QPen(edge, 2.2))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRoundedRect(QRectF(1.5, 1.5, self.W - 3, self.H - 3), 10, 10)
-        empty = QColor(c["empty_color_night"] if night else c["empty_color"])
-        base = QColor(c["base_color"])
-        cell, gap, x0, y0 = 8, 2.2, 12, 11
-        p.setPen(Qt.PenStyle.NoPen)
-        for r, row in enumerate(self._LEVELS):
-            for col, ch in enumerate(row + "00"):
-                x, y = x0 + col * (cell + gap), y0 + r * (cell + gap)
-                if col >= 10 and self.shade:
-                    p.setBrush(QColor(c.get("forecast_shade_color") or DEFAULT_CONFIG["forecast_shade_color"]))
-                    p.setOpacity(self._AHEAD[r] * (1 if col == 10 else 0.7))
-                elif col >= 10:
-                    p.setBrush(QColor(c["forecast_color"]))
-                    p.setOpacity(0.55 if r % 2 else 0.35)
-                else:
-                    lvl = int(ch)
-                    if lvl == 0:
-                        p.setBrush(empty)
-                        p.setOpacity(1)
+            for r, row in enumerate(self._LEVELS):
+                for col, ch in enumerate(row + "00"):
+                    x, y = x0 + col * (cell + gap), y0 + r * (cell + gap)
+                    if col >= 10 and self.shade:
+                        p.setBrush(QColor(c.get("forecast_shade_color") or DEFAULT_CONFIG["forecast_shade_color"]))
+                        op = self._AHEAD[r] * (1 if col == 10 else 0.7)
+                    elif col >= 10:
+                        p.setBrush(QColor(c["forecast_color"]))
+                        op = 0.55 if r % 2 else 0.35
                     else:
-                        p.setBrush(base)
-                        p.setOpacity((0.28, 0.52, 0.76, 1.0)[lvl - 1])
-                p.drawRoundedRect(QRectF(x, y, cell, cell), 2.5, 2.5)
-        p.setOpacity(1)
-        tx, ty = x0 + 9 * (cell + gap), y0 + 2 * (cell + gap)
-        p.setPen(QPen(QColor(c["today_color"]), 1.6))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(QRectF(tx - 1, ty - 1, cell + 2, cell + 2), 3, 3)
-        # the deck list's count pills
+                        lvl = int(ch)
+                        if lvl == 0:
+                            p.setBrush(empty)
+                            op = 1
+                        else:
+                            p.setBrush(base)
+                            op = (0.28, 0.52, 0.76, 1.0)[lvl - 1]
+                    p.setOpacity(op * reveal)
+                    p.drawRoundedRect(QRectF(x, y, cell, cell), 2.5, 2.5)
+            p.setOpacity(reveal)
+            tx, ty = x0 + 9 * (cell + gap), y0 + 2 * (cell + gap)
+            p.setPen(QPen(QColor(c["today_color"]), 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(tx - 1, ty - 1, cell + 2, cell + 2), 3, 3)
+            # the deck list's count pills
+            f = p.font()
+            f.setPixelSize(9)
+            f.setBold(True)
+            p.setFont(f)
+            px, py = x0, y0 + gh + 6
+            for key, n in (("pill_new_color", "24"), ("pill_learn_color", "3"), ("pill_due_color", "180")):
+                w = 14 + 6 * len(n)
+                col = QColor(c[key])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(col)
+                p.drawRoundedRect(QRectF(px, py, w, 14), 7, 7)
+                p.setPen(QColor(themes.readable_text(c[key])))
+                p.drawText(QRectF(px, py, w, 14), Qt.AlignmentFlag.AlignCenter, n)
+                px += w + 5
+            p.setOpacity(1)
         f = p.font()
-        f.setPixelSize(9)
-        f.setBold(True)
-        p.setFont(f)
-        px = x0
-        for key, n in (("pill_new_color", "24"), ("pill_learn_color", "3"), ("pill_due_color", "180")):
-            w = 14 + 6 * len(n)
-            col = QColor(c[key])
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(col)
-            p.drawRoundedRect(QRectF(px, 66, w, 14), 7, 7)
-            p.setPen(QColor(themes.readable_text(c[key])))
-            p.drawText(QRectF(px, 66, w, 14), Qt.AlignmentFlag.AlignCenter, n)
-            px += w + 5
         f.setPixelSize(12)
         f.setBold(False)
         f.setWeight(QFont.Weight.DemiBold)
         p.setFont(f)
-        name_rect = QRectF(x0, 87, self.W - 2 * x0, 16)
         if self.photo is not None:
             p.setPen(QColor(0, 0, 0, 170))
             p.drawText(name_rect.translated(0, 1), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.name)
@@ -1727,7 +2533,319 @@ class _ThemeCard(QWidget):
         else:
             p.setPen(QColor("#e8e8ea" if night else "#1d1d1f"))
         p.drawText(name_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.name)
+        if (self.scenes or self.pack) and self.photo is not None:
+            mx, my = name_rect.right() - 25, name_rect.center().y() - 6
+            _draw_day_mark(p, mx, my + 1, QColor(0, 0, 0, 150))
+            _draw_day_mark(p, mx, my, QColor("#ffffff"))
+        if self.pack is not None and self.photo is not None:
+            self._paint_mac(p) if self.mac is not None else self._paint_pack(p)
+        if self.selected:
+            p.setPen(QPen(edge, 2.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(1.5, 1.5, W - 3, H - 3), 10, 10)
+        if self.check and self.selected:
+            # a picked theme in the rotation picker: a check badge in the corner
+            p.setPen(QPen(QColor("#ffffff"), 1.5))
+            p.setBrush(QColor("#0a84ff" if night else "#007aff"))
+            bx, by = W - 23, 5          # top-right corner, clear of the name
+            p.drawEllipse(QRectF(bx, by, 18, 18))
+            pen = QPen(QColor("#ffffff"), 2.0)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            path = QPainterPath()
+            path.moveTo(bx + 4.5, by + 9.2)
+            path.lineTo(bx + 7.4, by + 12.0)
+            path.lineTo(bx + 13.2, by + 5.6)
+            p.drawPath(path)
         p.end()
+
+
+class _ThemeStrip(QWidget):
+    """One row of theme cards that scrolls sideways (the arrows, a trackpad swipe, or the
+    mouse wheel) and loops: the row is laid out three times, and whenever the view nears
+    either end it moves back by exactly one copy, which looks the same, so it never ends."""
+    COPIES = 3
+    SPACING = 10
+    halted = False      # the finger that's down stopped a moving row: it isn't picking a theme
+
+    def __init__(self, make_card, keys, parent=None):
+        super().__init__(parent)
+        self.keys = list(keys)
+        self.n = len(self.keys)
+        self.loop = self.n > 1
+        copies = self.COPIES if self.loop else 1
+        self.cards = [make_card(k) for _ in range(copies) for k in self.keys]
+        self.main = self.cards[self.n:2 * self.n] if self.loop else self.cards    # the middle copy
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        inner = QWidget()
+        h = QHBoxLayout(inner)
+        h.setContentsMargins(2, 2, 2, 2)
+        h.setSpacing(self.SPACING)
+        for c in self.cards:
+            h.addWidget(c)
+        h.addStretch(1)
+        self.scroll.setWidget(inner)
+        self.scroll.setFixedHeight(max(c.height() for c in self.cards) + 4)
+        self.left, self.right = QToolButton(), QToolButton()
+        for b, text, step in ((self.left, "\u2039", -1), (self.right, "\u203a", 1)):
+            b.setObjectName("hmStripArrow")
+            b.setText(text)
+            b.setAutoRepeat(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedSize(22, self.scroll.height())
+            b.clicked.connect(lambda _c=False, st=step: self._page(st))
+        row.addWidget(self.left)
+        row.addWidget(self.scroll, 1)
+        row.addWidget(self.right)
+        self._home = None
+        self._wrapping = False
+        bar = self.scroll.horizontalScrollBar()
+        bar.valueChanged.connect(self._moved)
+        bar.rangeChanged.connect(lambda *_a: self._moved(bar.value()))
+        self.scroll.viewport().installEventFilter(self)
+        if touch.phone():
+            from . import settings_phone
+            settings_phone.swipe(self.scroll)
+            self._was = None
+            QScroller.scroller(self.scroll.viewport()).stateChanged.connect(self._state)
+
+    def _state(self, now):
+        if now == QScroller.State.Pressed:
+            _ThemeStrip.halted = self._was == QScroller.State.Scrolling
+        self._was = now
+
+    def _set_width(self):
+        """The width of one copy of the row (0 before it's laid out)."""
+        if not self.loop:
+            return 0
+        return self.cards[self.n].x() - self.cards[0].x()
+
+    def _moved(self, v):
+        bar = self.scroll.horizontalScrollBar()
+        if not self.loop:
+            self.left.setEnabled(v > bar.minimum())
+            self.right.setEnabled(v < bar.maximum())
+            return
+        w = self._set_width()
+        if w <= 0 or self._wrapping:
+            return
+        # keep the view inside the middle copy: past half a copy either way, move by a copy
+        if v < w * 0.5 or v > w * 1.5:
+            self._wrapping = True
+            try:
+                bar.setValue(v + w if v < w * 0.5 else v - w)
+            finally:
+                self._wrapping = False
+
+    def _page(self, step):
+        bar = self.scroll.horizontalScrollBar()
+        card = self.cards[0].width() + self.SPACING
+        n = max(1, round(self.scroll.viewport().width() / card) - 1)    # a page, keeping one card in view
+        bar.setValue(bar.value() + step * n * card)
+
+    def _follow(self, e):
+        """A finger on the row (phones): the scroller gets many copies to glide over, so the row
+        never ends here either. False: a short row, which Qt scrolls by itself."""
+        bar, w = self.scroll.horizontalScrollBar(), self._set_width()
+        if w <= 0 or bar.maximum() < w * 1.5:
+            return False
+        if e.type() == QEvent.Type.ScrollPrepare:
+            e.setViewportSize(QSizeF(self.scroll.viewport().size()))
+            e.setContentPosRange(QRectF(0, 0, w * 40, 0))
+            e.setContentPos(QPointF(w * 20 + bar.value() % w, 0))
+        else:
+            half = w // 2 + 1
+            bar.setValue(half + (round(e.contentPos().x()) - half) % w)
+        e.accept()
+        return True
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Type.ScrollPrepare, QEvent.Type.Scroll) and self._follow(e):
+            return True
+        if e.type() == QEvent.Type.Wheel:
+            d = e.angleDelta()
+            if abs(d.y()) > abs(d.x()):          # a mouse wheel scrolls the row sideways
+                bar = self.scroll.horizontalScrollBar()
+                bar.setValue(bar.value() - d.y())
+                return True
+        return super().eventFilter(obj, e)
+
+    def show_key(self, key):
+        """Center the card for key (its middle copy), once the row is laid out."""
+        self._home = key
+        QTimer.singleShot(0, self._center_home)
+
+    def _center_home(self):
+        card = next((c for c in self.main if c.key == self._home), None)
+        if card is None:
+            return
+        bar = self.scroll.horizontalScrollBar()
+        target = card.x() - (self.scroll.viewport().width() - card.width()) // 2
+        bar.setValue(max(bar.minimum(), min(bar.maximum(), target)))
+
+
+class _Segmented(QWidget):
+    """A row of joined buttons, one chosen (Settings' segmented control). picked(value) fires
+    on every click, the chosen one included (Chosen opens the theme picker each time)."""
+    picked = pyqtSignal(str)
+    HEIGHT = 24
+
+    def __init__(self, items, current, parent=None):
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        self.buttons = {}
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        for n, (label, value) in enumerate(items):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setProperty("hmSeg", "first" if n == 0 else ("last" if n == len(items) - 1 else "mid"))
+            b.setFixedHeight(self.HEIGHT)
+            b.setChecked(value == current)
+            b.clicked.connect(lambda _c=False, v=value: self.picked.emit(v))
+            group.addButton(b)
+            row.addWidget(b)
+            self.buttons[value] = b
+
+    def value(self):
+        return next((v for v, b in self.buttons.items() if b.isChecked()), None)
+
+    def set_value(self, value):
+        if value in self.buttons:
+            self.buttons[value].setChecked(True)
+
+    def set_label(self, value, text):
+        if value in self.buttons:
+            self.buttons[value].setText(text)
+
+
+class _RotationPicker(QDialog):
+    """The themes to rotate through: the gallery's cards, each click adds or removes one."""
+
+    def __init__(self, parent, chosen, night):
+        super().__init__(parent)
+        self.setWindowTitle(tx("Themes to rotate"))
+        self.setObjectName("hmSettings")
+        self.setStyleSheet(_settings_css(night))
+        self.chosen = [k for k in themes.THEMES if k in set(chosen)]
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 16, 18, 14)
+        v.setSpacing(10)
+        title = QLabel(tx("Themes to rotate"))
+        title.setObjectName("hmPageTitle")
+        v.addWidget(title)
+        sub = QLabel(tx("Click a theme to add or remove it."))
+        sub.setObjectName("hmPageSub")
+        v.addWidget(sub)
+        inner = QWidget()
+        inner.setObjectName("hmPageBody")
+        iv = QVBoxLayout(inner)
+        iv.setContentsMargins(0, 0, 6, 0)
+        iv.setSpacing(12)
+        self.cards = []
+        groups = ((tx("Photo themes"), [k for k, t in themes.THEMES.items() if t.get("photo")]),
+                  (tx("Color themes"), [k for k, t in themes.THEMES.items() if not t.get("photo")]))
+        for title_text, keys in groups:
+            box = QFrame()
+            box.setObjectName("hmCard")
+            bv = QVBoxLayout(box)
+            bv.setContentsMargins(14, 12, 14, 14)
+            bv.setSpacing(8)
+            head = QHBoxLayout()
+            head.addWidget(QLabel(f"<b>{title_text}</b>"))
+            head.addStretch(1)
+            for label, on in ((tx("All|themes"), True), (tx("None|themes"), False)):
+                link = QToolButton()
+                link.setObjectName("hmFold")
+                link.setText(label)
+                link.setCursor(Qt.CursorShape.PointingHandCursor)
+                link.clicked.connect(lambda _c=False, ks=keys, on=on: self._set_many(ks, on))
+                head.addWidget(link)
+            bv.addLayout(head)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(10)
+            photos = title_text == tx("Photo themes")
+            cols = 3 if photos else 4
+            for n, key in enumerate(keys):
+                t = themes.THEMES[key]
+                card = _ThemeCard(key, t["name"], themes.colors(key, night), night, self._toggle,
+                                  background.builtin_file(t["photo"]) if t.get("photo") else None,
+                                  size=(210, 120) if photos else None, photo_first=photos,
+                                  credit=(background.credit(t["photo"]) or (None,))[0] if t.get("photo") else None,
+                                  scenes=background.scenes(t["photo"]) if t.get("photo") else None)
+                card.check = True
+                card.set_selected(key in self.chosen)
+                grid.addWidget(card, n // cols, n % cols)
+                self.cards.append(card)
+            grid.setColumnStretch(cols, 1)
+            bv.addLayout(grid)
+            iv.addWidget(box)
+        iv.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setObjectName("hmPage")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(inner)
+        v.addWidget(scroll, 1)
+        self.note = QLabel()
+        self.note.setObjectName("hmPageSub")
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        self.ok = bb.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok.setText(tx("Done"))
+        foot = QHBoxLayout()
+        foot.addWidget(self.note)
+        foot.addStretch(1)
+        foot.addWidget(bb)
+        v.addLayout(foot)
+        self.resize(3 * (210 + 10) + 96, 680)
+        self._update()
+
+    def _set_many(self, keys, on):
+        keep = set(self.chosen)
+        keep = keep | set(keys) if on else keep - set(keys)
+        self.chosen = [k for k in themes.THEMES if k in keep]
+        for card in self.cards:
+            card.set_selected(card.key in self.chosen)
+        self._update()
+
+    def _toggle(self, key):
+        if key in self.chosen:
+            self.chosen.remove(key)
+        else:
+            self.chosen.append(key)
+        self.chosen = [k for k in themes.THEMES if k in set(self.chosen)]
+        for card in self.cards:
+            card.set_selected(card.key in self.chosen)
+        self._update()
+
+    def _update(self):
+        n = len(self.chosen)
+        self.ok.setEnabled(n >= 2)
+        self.note.setText(tx("{n} chosen", n=n) if n >= 2 else tx("Pick at least 2."))
+
+def _glow_inverted(cfg) -> bool:
+    """Invert glow; someone who had picked the old "Shade inverted" mode gets it on."""
+    if "glow_inverted" in cfg:
+        return bool(cfg.get("glow_inverted"))
+    return cfg.get("color_gradient_mode") == "shade_inverted"
 
 
 class _BrowserPreview(QFrame):
@@ -1735,15 +2853,17 @@ class _BrowserPreview(QFrame):
     preview is exactly what the card browser shows: cloze colors, state tints and symbols,
     flags, the selection, row spacing and the tags column."""
     ROWS = [  # sort field, card column, tags, card state
-        ("The {{c1::mitral valve}} closes at {{c2::S1}}", "Due today", "#AK_Step1::Cardio::Valves", {}),
-        ("{{c1::Staph aureus}} is the top cause of {{c2::acute endocarditis}}", "New", "#AK_Step1::Micro::Bacteria", {}),
-        ("Loop diuretics act on the {{c1::thick ascending limb}}", "Suspended", "#AK_Step1::Renal::Diuretics", {"suspended": True}),
-        ("{{c1::Ketamine}} is an {{c2::NMDA}} antagonist", "Buried", "#AK_Step1::Pharm::Anesthesia", {"buried": True}),
-        ("Kawasaki disease risks {{c1::coronary aneurysms}}", "Marked", "#AK_Step1::Peds::Vasculitis", {"marked": True}),
-        ("Most common site of a {{c1::berry aneurysm}}", "Red flag", "#AK_Step1::Neuro::Vascular", {"flag": 1}),
-        ("{{c1::B12}} deficiency: {{c2::subacute combined degeneration}}", "Blue flag", "#AK_Step1::Heme::Anemia", {"flag": 4}),
-        ("{{c1::Digoxin}} inhibits the {{c2::Na/K ATPase}}", "Selected", "#AK_Step1::Cardio::Pharm", {}),
+        ("The {{c1::mitral valve}} closes at {{c2::S1}}", tx("Due today"), "#AK_Step1::Cardio::Valves", {}),
+        ("{{c1::Staph aureus}} is the top cause of {{c2::acute endocarditis}}", tx("New"), "#AK_Step1::Micro::Bacteria", {}),
+        ("Loop diuretics act on the {{c1::thick ascending limb}}", tx("Suspended"), "#AK_Step1::Renal::Diuretics", {"suspended": True}),
+        ("{{c1::Ketamine}} is an {{c2::NMDA}} antagonist", tx("Buried"), "#AK_Step1::Pharm::Anesthesia", {"buried": True}),
+        ("Kawasaki disease risks {{c1::coronary aneurysms}}", tx("Marked"), "#AK_Step1::Peds::Vasculitis", {"marked": True}),
+        ("Most common site of a {{c1::berry aneurysm}}", tx("Red flag"), "#AK_Step1::Neuro::Vascular", {"flag": 1}),
+        ("{{c1::B12}} deficiency: {{c2::subacute combined degeneration}}", tx("Blue flag"), "#AK_Step1::Heme::Anemia", {"flag": 4}),
+        ("{{c1::Digoxin}} inhibits the {{c2::Na/K ATPase}}", tx("Selected"), "#AK_Step1::Cardio::Pharm", {}),
     ]
+    DOTS = [["#e74c3c"], ["#2ecc71", "#3498db"], [], ["#9b59b6"], ["#e74c3c", "#f1c40f", "#3498db", "#2ecc71"],
+            [], ["#1abc9c"], ["#e74c3c", "#e67e22"]]      # sample tag colors per row, for the dots
     HEIGHTS = {"comfortable": 38, "compact": 30, "tight": 24}
     HEADER_PAD = {"comfortable": "10px 12px", "compact": "8px 10px", "tight": "6px 8px"}
 
@@ -1753,7 +2873,7 @@ class _BrowserPreview(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.table = QTableWidget(len(self.ROWS), 3)
-        self.table.setHorizontalHeaderLabels(["Sort Field", "Card", "Tags"])
+        self.table.setHorizontalHeaderLabels([tx("Sort Field"), tx("Card"), tx("Tags")])
         for r, (field, card, tags, _state) in enumerate(self.ROWS):
             for c, text in enumerate((field, card, tags)):
                 self.table.setItem(r, c, QTableWidgetItem(text))
@@ -1779,8 +2899,10 @@ class _BrowserPreview(QFrame):
         lay.addWidget(self.table)
         self.delegate = None
 
-    def apply(self, colors, spacing, icons, tags):
+    def apply(self, colors, spacing, icons, tags, dots=False):
         rows = self.ROWS
+        for r, cols in enumerate(self.DOTS):
+            self.table.item(r, 0).setData(tag_colors.ROLE, list(cols) if dots else None)
 
         class Delegate(ModernBrowserDelegate):
             def _get_card_id_from_index(self, index):
@@ -1883,13 +3005,31 @@ class _WheelGuard(QObject):
         return True
 
 
+SETTINGS_COMPACT_BELOW = 800      # screens narrower than this (px) get the compact Settings layout
+
+
+def _settings_compact(widget) -> bool:
+    """True on a screen too narrow for Settings' sidebar layout (its minimum is 780 px wide)."""
+    try:
+        scr = widget.screen() or QApplication.primaryScreen()
+        return scr is not None and scr.availableGeometry().width() < SETTINGS_COMPACT_BELOW
+    except Exception:
+        return False
+
+
+def _settings_phone_width(widget) -> int:
+    scr = widget.screen() or QApplication.primaryScreen()
+    return scr.availableGeometry().width()
+
+
 class HeatmapSettingsDialog(QDialog):
     _last_page = 0          # reopen on the page you were last on (this session)
+    _phone_width = 0        # how wide a page can be, in the compact layout
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("hmSettings")
-        self.setWindowTitle("Elemental Settings")
+        self.setWindowTitle(tx("Elemental Settings"))
         self.setMinimumSize(780, 520)
         self.resize(920, 660)
         self.cfg = get_config()
@@ -1917,11 +3057,19 @@ class HeatmapSettingsDialog(QDialog):
 
         def groups(tab):
             inner = tab.widget() if isinstance(tab, QScrollArea) else tab
-            return {g.title(): g for g in inner.findChildren(QGroupBox, options=Qt.FindChildOption.FindDirectChildrenOnly)}
+            return _ByTitle({(g.property("hmEn") or g.title()).lower(): g for g in inner.findChildren(QGroupBox, options=Qt.FindChildOption.FindDirectChildrenOnly)})
 
         def unwrap(tab):
-            """A whole tab, as one card."""
+            """A whole tab, as one card. Its stretch at the end goes (the page has its own),
+            and a tab that is just one group is that group's card, not a card holding a box."""
             inner = tab.takeWidget() if isinstance(tab, QScrollArea) else tab
+            lay = inner.layout()
+            if lay is not None:
+                while lay.count() and lay.itemAt(lay.count() - 1).spacerItem() is not None:
+                    lay.takeAt(lay.count() - 1)
+                items = [lay.itemAt(i) for i in range(lay.count())]
+                if len(items) == 1 and isinstance(items[0].widget(), QGroupBox):
+                    return items[0].widget()
             inner.setAutoFillBackground(False)
             inner.setObjectName("hmCardBody")       # transparent on the card (only this panel, not its controls)
             card = QFrame()
@@ -1930,6 +3078,12 @@ class HeatmapSettingsDialog(QDialog):
             cl.setContentsMargins(8, 6, 8, 6)
             cl.addWidget(inner)
             return card
+
+        def cards(tab):
+            """A tab built as cards (its top-level widgets), each a card on the page."""
+            inner = tab.takeWidget() if isinstance(tab, QScrollArea) else tab
+            lay = inner.layout()
+            return [lay.itemAt(i).widget() for i in range(lay.count()) if lay.itemAt(i).widget() is not None]
 
         def titled(tab, title):
             """A whole tab as one titled group, like the others on a page."""
@@ -1942,45 +3096,301 @@ class HeatmapSettingsDialog(QDialog):
             bl.addWidget(inner)
             return box
 
-        G, A, S = groups(general), groups(appearance), groups(graphs)
-        # Anki's "Studied N cards" line is the deck list's, not the theme's
-        A["Deck Browser"].layout().addWidget(self.chk_replace)
-        for g, title in ((G["Heatmap Settings"], "Heatmap"), (A["Heatmap"], "Style"),
-                         (A["Deck Browser"], "Deck List"), (A["Custom Heatmap Modes"], "Extra Views"),
-                         (A["Colors"], "")):
+        from . import settings_layout as SL
+        pal = _settings_palette(night)
+        G, A, S, B = groups(general), groups(appearance), groups(graphs), groups(browser_tab)
+        T, P, D = groups(time_tab), groups(pill_tab), groups(day_tab)
+        # the old tabs keep anything not moved alive (and so safe to save) while the window is open
+        self._old_tabs = [general, appearance, graphs, time_tab, pill_tab, day_tab, bg_tab, reminders_tab, browser_tab]
+
+        def top(tab):
+            inner = tab.widget() if isinstance(tab, QScrollArea) else tab
+            lay = inner.layout()
+            return [lay.itemAt(i).widget() for i in range(lay.count()) if lay.itemAt(i).widget() is not None]
+
+        def previews(tab):
+            return [w for w in top(tab) if w.objectName() == "hmCard"]
+
+        def relabel(part, text):
+            lay = part if isinstance(part, QLayout) else None
+            first = lay.itemAt(0).widget() if lay is not None and lay.count() else None
+            if isinstance(first, QLabel):
+                first.setText(text)
+            return part
+
+        def retitle(g, title):
             g.setTitle(title)
+            return g
+
+        # short dropdowns become segmented controls (the dropdown stays, hidden, and holds the value)
+        for combo, labels in ((self.cell_shape_combo, None), (self.animations_combo, None), (self.home_layout_combo, None),
+                              (self.avg_combo, [tx("Week"), tx("Month"), tx("Year"), tx("All"), tx("Since…")]),
+                              (self.time_show_as, [tx("Finish time"), tx("Time left")]),
+                              (self.rp_style, [tx("Graph"), tx("Numbers"), tx("On hover")]), (self.rp_window, None),
+                              (self.rp_ring, [tx("Outline"), tx("Fade"), tx("Off")]), (self.rp_corner, None),
+                              (self.browser_spacing_combo, None), (self.fsrs_band_combo, [tx("±1 SD"), tx("±2 SD")]),
+                              (self.week_start_combo, None), (self.fc_mode_combo, None)):
+            try:
+                SL.segify(combo, labels)
+            except Exception:
+                traceback.print_exc()
+
+        # General: what's on, and motion
+        def go(title):
+            for it, *_r in self._pages:
+                if it.text() == title:
+                    self.nav.setCurrentItem(it)
+                    return
+        features = SL.card(tx("Features"))
+        fv = features.layout()
+        fv.setContentsMargins(0, 0, 0, 0)
+        fv.setSpacing(0)
+        for n, (ic, name, desc, sw, page) in enumerate((
+                ("heatmap", tx("Heatmap"), tx("On the home screen and deck overview"), None, tx("Heatmap")),
+                ("decklist", tx("Deck list"), tx("Modern deck list with rings and counts"), self.chk_modern, tx("Deck list")),
+                ("reminders", tx("Reminders"), tx("A pill under your decks"), None, tx("Deck list")),
+                ("live", tx("Live stats"), tx("Retention and time while you review"), self.chk_rp_enabled, tx("Live stats")),
+                ("time", tx("Time left"), tx("How long today's cards will take"), self.chk_time_enabled, tx("Time & focus")),
+                ("pomodoro", tx("Pomodoro"), tx("Focus blocks and breaks"), self.chk_rp_pomo, tx("Pomodoro")),
+                ("photo", tx("Background photo"), tx("Behind the home and review screens"), self.chk_bg_enabled, tx("Theme")),
+                ("ebrowser", tx("Elemental Browser"), tx("A faster card browser with AI search"), self.chk_beta_browser,
+                 tx("Elemental Browser")))):
+            row = SL.FeatureRow(ic, name, desc, sw, lambda p=page: go(p), pal)
+            row.setProperty("hmFirst", n == 0)
+            fv.addWidget(row)
+        features.setProperty("hmRowsDone", True)
+        motion = SL.card(tx("Motion"), [SL.take(self.animations_combo), SL.take(self.chk_low_power)])
+        touch_card = []
+        if touch.phone():       # only there: a computer has no such setting
+            self.chk_touch_taps = QCheckBox(tx("Tap to review"))
+            self.chk_touch_taps.setChecked(bool(self.cfg.get("touch_taps", True)))
+            taps_note = QLabel(tx("Tap the card to show the answer. On the answer, the left side is Again and the right side is Good."))
+            self.chk_touch_swipe = QCheckBox(tx("Swipe right for decks"))
+            self.chk_touch_swipe.setChecked(bool(self.cfg.get("touch_swipe", True)))
+            self.chk_touch_sync = QCheckBox(tx("Pull down to sync"))
+            self.chk_touch_sync.setChecked(bool(self.cfg.get("touch_sync", True)))
+            self.chk_touch_color = QCheckBox(tx("Dot for your last rating"), self)
+            self.chk_touch_color.setVisible(touch.phone_review.ios())
+            self.chk_touch_color.setChecked(bool(self.cfg.get("touch_color", True)))
+            self.chk_touch_pics = QCheckBox(tx("Tap the middle of a picture to enlarge it"))
+            self.chk_touch_pics.setChecked(bool(self.cfg.get("touch_pics", True)))
+            self.chk_touch_full = QCheckBox(tx("Open in full screen"), self)
+            self.chk_touch_full.setVisible(touch.can_fill())
+            self.chk_touch_full.setChecked(bool(self.cfg.get("touch_full", True)))
+            touch_card.append(SL.card(tx("Touch"), [*([self.chk_touch_full] if touch.can_fill() else []), self.chk_touch_taps, taps_note, self.chk_touch_swipe, self.chk_touch_sync, *([self.chk_touch_color] if touch.phone_review.ios() else []), self.chk_touch_pics]))
+
+        # Theme (the photo card keeps its own layout: a preview beside its choices)
+        glass = SL.card(tx("Glass"), [SL.take(self.chk_glass), SL.take(self.opacity_slider), SL.take(self.blur_slider)])
+        photo = titled(bg_tab, tx("Background photo"))
+        photo.setProperty("hmRowsDone", True)
+        photo.layout().setContentsMargins(14, 10, 14, 10)
+
+        # Decks & counting: every "which decks" choice in one place
+        def picker(checks, only):
+            pk = SL.DeckPicker(checks, only, {d: cb.text() for d, cb in checks.items()}, self)
+            pk.set_arrow(SL.icon_path("down", pal["sub"], 2.2))
+            return pk
+        deck_rows = QVBoxLayout()
+        for label, w in ((tx("Heatmap"), picker(self.deck_checkboxes, self.chk_deck_filter)),
+                         (tx("Retention"), picker(self.retention_deck_checkboxes, self.chk_retention_scope))):
+            r = QHBoxLayout()
+            r.addWidget(QLabel(label))
+            r.addWidget(w)
+            deck_rows.addLayout(r)
+        decks = SL.card(tx("Decks"), [deck_rows, relabel(SL.take(self.fsrs_deck_combo), tx("Forecast")),
+                                  relabel(SL.take(self.journal_deck_combo), tx("Journal view"))])
+
+        # Heatmap
+        views = retitle(A["Custom Heatmap Modes"], tx("Views"))
+        views.layout().insertLayout(0, relabel(SL.take(self.mode_combo), tx("Opens on")))
+        self.chk_show_overview.setText(tx("Show the heatmap"))
+        self.chk_overview_filter.setText(tx("Only that deck's reviews"))
+        look = SL.card(tx("Look"), [SL.take(self.cell_shape_combo), SL.take(self.heatmap_width_slider),
+                                SL.take(self.weeks_ahead_spin), SL.take(self.week_start_combo), SL.take(self.avg_combo), SL.take(self.chk_sep_months),
+                                SL.take(self.chk_forecast_shading), SL.take(self.chk_glow_invert),
+                                SL.take(self.glow_slider)])
+        def steps_group(pills, note):
+            box = QWidget()
+            v = QVBoxLayout(box)
+            v.setContentsMargins(24, 0, 0, 4)
+            r = QHBoxLayout()
+            r.addWidget(QLabel(tx("Notify at")))
+            r.addWidget(pills)
+            v.addLayout(r)
+            n = QLabel(note)
+            n.setObjectName("hmPageSub")
+            v.addWidget(n)
+            return box
+        notify_lead = QLabel(tx("Small notifications at the top of the review screen. Each one waits for "
+                             "the next question, so it never covers an answer."))
+        notify_lead.setObjectName("hmPageSub")
+        notify_lead.setWordWrap(True)
+        self.notify_lead = notify_lead
+        count_box = steps_group(self.milestone_pills, tx("Then every 1,000 cards."))
+        prog_box = steps_group(self.progress_pills, tx("Share of today's cards in the deck you're studying."))
+        notify = SL.card(tx("Milestones"), [notify_lead, SL.take(self.chk_card_milestones), count_box,
+                                                  SL.take(self.chk_deck_progress), prog_box, self.chk_best_notify])
+        for chk, box in ((self.chk_card_milestones, count_box), (self.chk_deck_progress, prog_box)):
+            box.setEnabled(chk.isChecked())
+            chk.toggled.connect(box.setEnabled)
+        marks = SL.card(tx("Marks"), [SL.take(self.chk_streak_marks), self.chk_best_mark])
+        wrap_note = QLabel(tx("When you stop reviewing, the deck screen shows how the session went."))
+        wrap_note.setObjectName("hmPageSub")
+        wrap_note.setWordWrap(True)
+        after = SL.card(tx("After a session"), [self.chk_session_wrap, wrap_note])
+        overview = SL.card(tx("Deck overview"), [SL.take(self.chk_show_overview), SL.take(self.chk_overview_filter)])
+
+        # Deck list (Anki's "Studied N cards" line is the deck list's), and the reminders under it
+        deck_list = retitle(A["Deck Browser"], tx("Deck list"))
+        deck_list.layout().addWidget(SL.take(self.chk_replace))
+        reminders = SL.card(tx("Reminders"), [reminders_tab])
+        lay_row = QHBoxLayout()
+        lay_row.addWidget(QLabel(tx("Home layout")))
+        lay_row.addStretch(1)
+        lay_row.addWidget(getattr(self.home_layout_combo, "_hm_seg", None) or self.home_layout_combo)
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel(tx("Your name")))
+        name_row.addStretch(1)
+        name_row.addWidget(self.greet_name)
+        home_layout = SL.card(tx("Aether"), [self.chk_home_greet, name_row, self.chk_greet_line])
+        # General: the home screen's look, and its tour
+        self.aether_tour_btn = QPushButton(tx("Show me around"))
+        look_note = QLabel(tx("Aether is the new layout. Classic is the original."))
+        look_note.setObjectName("hmPageSub")
+        look_note.setWordWrap(True)
+        tour_row = QHBoxLayout()
+        tour_row.addWidget(look_note, 1)
+        tour_row.addWidget(self.aether_tour_btn)
+        appearance = SL.card(tx("Appearance"), [lay_row, tour_row])
+        lang_row = QHBoxLayout()
+        lang_row.addWidget(QLabel(tx("Elemental's language")))
+        lang_row.addStretch(1)
+        lang_row.addWidget(self.language_combo)
+        lang_note = QLabel(tx("Changes when you restart Anki."))
+        lang_note.setObjectName("hmPageSub")
+        lang_note.setWordWrap(True)
+        language = SL.card(tx("Language"), [lang_row, lang_note])
+        # one switch for each kind of thing (device_sync.py), for the Anki profile that's open
+        self.chk_sync_records = QCheckBox(tx("Exams, journal, tag colors and saved searches"))
+        self.chk_sync_settings = QCheckBox(tx("Settings"))
+        self.chk_sync_theme = QCheckBox(tx("Theme and photo"))
+        self._sync_was = tuple(k in device_sync._on(self.cfg) for k in ("records", "settings", "theme"))
+        for chk, on in zip((self.chk_sync_records, self.chk_sync_settings, self.chk_sync_theme), self._sync_was):
+            chk.setChecked(on)
+        sync_own = QLabel(tx("Sizes, touch and the position of Live Stats stay different on each device."))
+        sync_note = QLabel()
+
+        def sync_says(*_a):
+            now = tuple(c.isChecked() for c in (self.chk_sync_records, self.chk_sync_settings, self.chk_sync_theme))
+            what, n = device_sync.status(any(now))
+            if what == "on" and now != self._sync_was and any(a and not b for a, b in zip(now, self._sync_was)):
+                what = "waiting"
+            if what == "media":         # the name of Anki's own switch, in Anki's language
+                sync_note.setText(tx("Turn on \u201c{name}\u201d in Anki's preferences first.",
+                                     name=anki_tr.preferences_synchronize_audio_and_images_too()))
+                return
+            sync_note.setText({
+                "off": tx("Uses AnkiWeb, like your cards. Each device needs this turned on."),
+                "account": tx("Needs an AnkiWeb account. Sync Anki once first."),
+                "waiting": tx("Starts with your next sync. Each device needs this turned on."),
+                "on": txn(n, "{n} other device has this on.", "{n} other devices have this on.") if n
+                      else tx("On. No other device has this on yet."),
+            }[what])
+        for lab in (sync_own, sync_note):
+            lab.setObjectName("hmPageSub")
+            lab.setWordWrap(True)
+        for chk in (self.chk_sync_records, self.chk_sync_settings, self.chk_sync_theme):
+            chk.toggled.connect(sync_says)
+        sync_says()
+        sync_note.setProperty("hmOwnRow", True)     # it's about all three
+        share = SL.card(tx("Same on all your devices"), [self.chk_sync_records, self.chk_sync_settings, sync_own, self.chk_sync_theme, sync_note])
+
+        def show_around():
+            # saves like Save does, on Aether, and opens the deck list with the tour
+            global _aether_tour_next
+            _aether_tour_next = True
+            self.home_layout_combo.setCurrentIndex(1)
+            self._do_save()
+            if mw.state != "deckBrowser":
+                mw.moveToState("deckBrowser")
+        self.aether_tour_btn.clicked.connect(show_around)
+
+        def calm_sync(*_a):
+            # Aether sets the width and draws plain numbers itself; it needs the modern deck theme
+            calm = self.home_layout_combo.currentIndex() == 1
+            modern = self.chk_modern.isChecked()
+            for w in (self.chk_count_pills, self.deck_width_slider, self.deck_width_label):
+                w.setEnabled(not (calm and modern) and modern)
+            seg = getattr(self.home_layout_combo, "_hm_seg", None) or self.home_layout_combo
+            seg.setEnabled(modern)
+            self.chk_home_greet.setEnabled(modern and calm)
+            for w in (self.greet_name, self.chk_greet_line):
+                w.setEnabled(modern and calm and self.chk_home_greet.isChecked())
+            self.aether_tour_btn.setEnabled(modern)
+        self.home_layout_combo.currentIndexChanged.connect(calm_sync)
+        self.chk_modern.toggled.connect(calm_sync)
+        self.chk_home_greet.toggled.connect(calm_sync)
+        calm_sync()
+
+        # Forecast: its check goes with it; its deck is on Decks & counting
+        fsrs = retitle(S["FSRS Forecast Simulation"], tx("Forecast"))
+        seg = getattr(self.fc_mode_combo, "_hm_seg", None)
+        if seg is not None and not self._fsrs_available:
+            for b in seg.findChildren(QPushButton):
+                if b.text() == tx("FSRS forecast"):
+                    b.setEnabled(False)
+                    b.setToolTip(self.fc_mode_combo.toolTip())
+        self.fc_mode_combo.currentIndexChanged.connect(lambda _i: self._fc_sync())
+        fsrs.layout().addLayout(SL.take(self.validate_btn))
+
+        self.chk_exclude_idle.setText(tx("Leave out cards left open longer than"))
+        self.idle_threshold_spin.setSuffix(tx(" sec"))
+
+        # Live stats shows the time the way Time & focus says
+        self.rp_show_as.hide()
 
         pages = [
-            (None, "General", "The default view and the extra views, how much history to show, and the stats bar.",
-             [G["Heatmap Settings"], A["Custom Heatmap Modes"], G["Stats Bar"]]),
-            ("APPEARANCE", "Theme", "Colors for the heatmap, its graphs and the deck list's pills, and a photo behind "
-             "them. Each theme has a light and a dark version that follows Anki.",
-             [self._theme_gallery(night), A["Heatmap"], A["Text"], titled(bg_tab, "Background"),
-              self._colors_fold(A["Colors"])]),
-            ("APPEARANCE", "Deck List", "The deck list next to the heatmap.", [A["Deck Browser"]]),
-            ("APPEARANCE", "Reminders", "One pill under your decks that rolls through these, a few seconds each. "
-             "Each shows only when it applies.", [unwrap(reminders_tab)]),
-            ("APPEARANCE", "AnKing Cards", "Restyle your AnKing cards with a cleaner reading layout.",
-             [self.create_anking_page(night)]) if self._anking_found() else None,
-            ("HEATMAP", "Data", "What each view counts, and which decks the heatmap covers.",
-             [G["Thresholds"], G["Deck Filter"], G["Retention Deck Scope"]]),
-            ("HEATMAP", "Graphs", "The graph panel under the heatmap.", [S["Graph Panel"]]),
-            ("HEATMAP", "Forecast", "The FSRS forecast of upcoming reviews.",
-             [S["FSRS Forecast Simulation"], S["Forecast Deck"], self.validate_btn]),
-            ("HEATMAP", "Day Details", "Click a day on the heatmap to see it up close. STATS by the heatmap's views shows longer stretches.",
-             [unwrap(day_tab)]),
-            ("REVIEWING", "Time Left & Focus", "How long today's cards will take, and your focus score.", [unwrap(time_tab)]),
-            ("REVIEWING", "Live Stats", "Your retention, time and focus in a corner of the review screen.", [unwrap(pill_tab)]),
-            ("BROWSER", "Card Browser", "The look of the card browser and note editor.", [unwrap(browser_tab)]),
-            ("HELP", "Feedback", "Found a bug or have an idea? Send it straight to the developer.",
-             [self.create_feedback_page()]),
-            ("HELP", "Version History", "What each update added.", self.create_history_page(night)),
+            (None, tx("General"), "general", tx("Turn parts of Elemental on or off."), [appearance, features, motion, *touch_card, share, language], False),
+            (None, tx("Theme"), "theme", tx("Colors, background photo, glass and text. Each theme has a light and a "
+             "dark version that follows Anki."),
+             [self._theme_gallery(night), photo, glass, A["Text"],
+              self._colors_fold(A["Colors"])], False),
+            (None, tx("Decks & counting"), "decks", tx("Which decks count, and what counts as a pass or a slow card."),
+             [decks, retitle(G["Thresholds"], tx("Counting")), D["Topics"]], False),
+            (tx("HOME SCREEN"), tx("Heatmap"), "heatmap", tx("What the heatmap shows and how it looks."),
+             [views, look, marks, overview], False),
+            (tx("HOME SCREEN"), tx("Deck list"), "decklist", tx("The deck list next to the heatmap, and the reminders under it."),
+             [home_layout, deck_list, reminders], False),
+            (tx("HOME SCREEN"), tx("Graphs & stats"), "graphs", tx("The stats bar above the heatmap and the graphs under it."),
+             [G["Stats Bar"], S["Graph Panel"]], False),
+            (tx("HOME SCREEN"), tx("Forecast"), "forecast", tx("What the heatmap and graph show for days ahead."), [fsrs], False),
+            (tx("REVIEWING"), tx("Live stats"), "live", tx("Your retention, time and focus in a corner of the review screen."),
+             previews(pill_tab) + [P["Live Stats"], P["Retention"], P["Finish time"], P["Where it sits"]], False),
+            (tx("REVIEWING"), tx("Time & focus"), "time", tx("How long today's cards will take, and your focus score."),
+             previews(time_tab) + [T["Time Left"], T["Focus score"]], False),
+            (tx("REVIEWING"), tx("Notifications"), "notify", tx("Small notifications while you review, and a summary after."),
+             [notify, after], False),
+            (tx("REVIEWING"), tx("Pomodoro"), "pomodoro", tx("Focus blocks with breaks in between, shown in Live stats."),
+             [retitle(P["Pomodoro timer"], tx("Timer"))], False),
+            (tx("REVIEWING"), tx("AnKing cards"), "anking", tx("Restyle your AnKing cards with a cleaner reading layout."),
+             [self.create_anking_page(night)], True) if self._anking_found() else None,
+            (tx("BROWSER"), tx("Elemental Browser"), "ebrowser", tx("A faster card browser. Anki's browser stays the same."),
+             [retitle(B["Elemental Browser (beta)"], tx("Browser")), self._ai_card()], False),
+            (tx("BROWSER"), tx("Anki browser"), "abrowser", tx("How Anki's own browser and note editor look."),
+             [retitle(B["Browser"], tx("Look")), retitle(B["Theme"], tx("Color scheme")), retitle(B["Tag Colors"], tx("Tag colors"))],
+             False),
+            (tx("HELP"), tx("Feedback"), "feedback", tx("Found a bug or have an idea? Send it straight to the developer."),
+             [self.create_feedback_page()], True),
+            (tx("HELP"), tx("Support Elemental"), "support", tx("Elemental is free. Here's how you can help."),
+             [more.thumb_card(pal, SL.icon_path, lambda: self._thumb_given()),
+              *([more.realm_card(pal, _Shot)] if more.show_realm() else [])], True),
+            (tx("HELP"), tx("Version history"), "history", tx("What each update added."), self.create_history_page(night), True),
         ]
 
         pages = [p for p in pages if p]
         sidebar = QWidget()
         sidebar.setObjectName("hmSidebar")
-        sidebar.setFixedWidth(200)
+        sidebar.setFixedWidth(212 if lang.code == "en" else 226)
         sv = QVBoxLayout(sidebar)
         sv.setContentsMargins(10, 12, 10, 10)
         sv.setSpacing(6)
@@ -1988,7 +3398,7 @@ class HeatmapSettingsDialog(QDialog):
         brand_row = QHBoxLayout()
         brand_row.setContentsMargins(6, 2, 6, 8)
         brand_row.setSpacing(9)
-        brand_row.addWidget(brand.LogoWidget(28, _base, _night, animate=True,
+        brand_row.addWidget(brand.LogoWidget(26, _base, _night, animate=True,
                                              motion=self.cfg.get("animations", "system")))
         brand_name = QLabel("Elemental")
         brand_name.setObjectName("hmBrand")
@@ -1997,30 +3407,45 @@ class HeatmapSettingsDialog(QDialog):
         sv.addLayout(brand_row)
         self.search = QLineEdit()
         self.search.setObjectName("hmSearch")
-        self.search.setPlaceholderText("Search settings")
+        self.search.setPlaceholderText(tx("Search settings"))
         self.search.setClearButtonEnabled(True)
+        _find = SL.icon_path("search", pal["faint"])
+        if _find:
+            self.search.addAction(QIcon(_find), QLineEdit.ActionPosition.LeadingPosition)
         sv.addWidget(self.search)
         self.nav = QListWidget()
         self.nav.setObjectName("hmNav")
+        self.nav.setIconSize(QSize(15, 15))
         self.nav.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sv.addWidget(self.nav, 1)
+
+        def rowify(g):
+            lay = g.layout()
+            if lay is None:
+                return
+            if not isinstance(lay, QVBoxLayout):
+                lay = SL.to_box(g)
+            SL.Rows().run(lay, g)
+            lay.setContentsMargins(0, 2, 0, 2)
 
         self.stack = QStackedWidget()
         self._pages = []        # (nav item, scroll area, body, section header item)
         header_items = {}
-        for section, title, sub, parts in pages:
+        for section, title, ic, sub, parts, raw in pages:
             if section and section not in header_items:
                 h = QListWidgetItem(section)
                 h.setFlags(Qt.ItemFlag.NoItemFlags)
                 self.nav.addItem(h)
                 header_items[section] = h
             item = QListWidgetItem(title)
+            item.setIcon(SL.nav_icon(ic, pal["faint"], pal["accent"]))
             self.nav.addItem(item)
             body = QWidget()
             body.setObjectName("hmPageBody")
             v = QVBoxLayout(body)
-            v.setContentsMargins(26, 20, 26, 22)
-            v.setSpacing(10)
+            v.setContentsMargins(26, 18, 26, 22)
+            v.setSpacing(4)
             t = QLabel(title)
             t.setObjectName("hmPageTitle")
             v.addWidget(t)
@@ -2029,20 +3454,27 @@ class HeatmapSettingsDialog(QDialog):
             d.setWordWrap(True)
             v.addWidget(d)
             for part in parts:
+                if not raw and isinstance(part, QGroupBox):
+                    if not part.property("hmRowsDone"):
+                        rowify(part)
+                    part.setTitle(part.title().upper())
                 v.addWidget(part)
             v.addStretch()
+            if raw:
+                _tidy_page(body)
             scroll = QScrollArea()
             scroll.setObjectName("hmPage")
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             scroll.setWidget(body)
-            self.stack.addWidget(scroll)
+            if touch.phone():
+                from . import settings_phone
+                settings_phone.swipe(scroll)
             self._pages.append((item, scroll, body, header_items.get(section)))
 
         self.nav.currentItemChanged.connect(self._on_nav)
         self.search.textChanged.connect(self._on_search)
-
         footer = QWidget()
         footer.setObjectName("hmFooter")
         fl = QHBoxLayout(footer)
@@ -2050,12 +3482,14 @@ class HeatmapSettingsDialog(QDialog):
         fl.addWidget(brand.LogoWidget(14, _base, _night))
         fl.addSpacing(2)
         ver = QLabel(f"Elemental {VERSION}")
-        ver.setObjectName("hmPageSub")
+        ver.setObjectName("hmVersion")
         fl.addWidget(ver)
         fl.addStretch()
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.save)
         btns.rejected.connect(self.reject)
+        btns.button(QDialogButtonBox.StandardButton.Save).setObjectName("hmPrimary")
+        btns.button(QDialogButtonBox.StandardButton.Cancel).setObjectName("hmGhost")
         fl.addWidget(btns)
 
         right = QWidget()
@@ -2072,18 +3506,60 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(right, 1)
 
         help_text.attach(self)
+        # Putting a page in the window styles everything on it (half of the time this window took
+        # to open): the page you see goes in now, the others one at a time once it's up (_mount).
+        self._waiting = {}
+        for n in range(len(self._pages)):
+            self._waiting[n] = QWidget()
+            self.stack.addWidget(self._waiting[n])
+        self._mounter = QTimer(self)
+        self._mounter.setInterval(30)
+        self._mounter.timeout.connect(self._mount_next)
+        self.finished.connect(self._drop_waiting)
 
         # Scrolling the page with the pointer over a dropdown, number box or slider
         # scrolls the page instead of changing that setting, unless you clicked into it.
         self._wheel_guard = _WheelGuard(self)
+
+        if _settings_compact(self):
+            self._go_compact(sidebar, rv)
+
+        self._fc_sync()
+        # A description that opens its card: room above it and a line under it
+        for lead in (self.focus_about, self.notify_lead):
+            try:
+                row = lead.parentWidget()
+                row.layout().setContentsMargins(14, 9, 14, 9)
+                lay = row.parentWidget().layout()
+                nxt = lay.itemAt(lay.indexOf(row) + 1).widget()
+                if nxt is not None:
+                    nxt.setProperty("hmFirst", False)
+                    nxt.style().unpolish(nxt)
+                    nxt.style().polish(nxt)
+            except Exception:
+                traceback.print_exc()
+        # The Time & focus preview takes the theme, photo and glass from other pages: redraw it on the way back
+        self.nav.currentItemChanged.connect(lambda *_a: self.time_preview.refresh())
+        last = min(max(0, HeatmapSettingsDialog._last_page), len(self._pages) - 1)
+        self.nav.setCurrentItem(self._pages[last][0])
+        self._mounter.start()
+
+    def _mount(self, n):
+        """Put page n in the window, in its placeholder's spot."""
+        ph = self._waiting.pop(n, None)
+        if ph is None:
+            return
+        page = self._pages[n][1]
+        self.stack.insertWidget(n, page)
+        self.stack.removeWidget(ph)
+        ph.deleteLater()
         for kind in (QComboBox, QAbstractSpinBox, QSlider):
-            for w in self.findChildren(kind):
+            for w in page.findChildren(kind):
                 w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 w.installEventFilter(self._wheel_guard)
-
         # macOS sizes number boxes for the digits alone, cutting off units like "39 wks":
         # make each one wide enough for its widest value, unit included.
-        for box in self.findChildren(QAbstractSpinBox):
+        for box in page.findChildren(QAbstractSpinBox):
             if isinstance(box, QDoubleSpinBox):
                 widest = f"{box.prefix()}{box.maximum():.{box.decimals()}f}{box.suffix()}"
             elif isinstance(box, QSpinBox):
@@ -2093,15 +3569,125 @@ class HeatmapSettingsDialog(QDialog):
             if box.specialValueText() and len(box.specialValueText()) > len(widest):
                 widest = box.specialValueText()
             box.setMinimumWidth(max(box.minimumWidth(), box.fontMetrics().horizontalAdvance(widest) + 46))
+        if self._phone_width:
+            try:
+                from . import settings_phone
+                settings_phone.fit(self._pages[n][2], self._phone_width)
+            except Exception:
+                _log_exc()
 
-        last = min(max(0, HeatmapSettingsDialog._last_page), len(self._pages) - 1)
-        self.nav.setCurrentItem(self._pages[last][0])
+    def _drop_waiting(self, _r=None):
+        """Closed before every page was in: those have no window to be deleted with."""
+        self._mounter.stop()
+        for n in self._waiting:
+            self._pages[n][1].deleteLater()
+
+    def _mount_next(self):
+        if self._waiting:
+            self._mount(min(self._waiting))
+        else:
+            self._mounter.stop()
+
+    def _go_compact(self, sidebar, rv):
+        """A narrow screen (a phone, e.g. Anki on iOS through Kioku): no sidebar. A bar on top
+        picks the page and holds the search; pages get slimmer margins and scroll sideways
+        if something on them still can't fit."""
+        sidebar.hide()
+        top = QWidget()
+        top.setObjectName("hmTopbar")
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(10, 8, 10, 8)
+        tl.setSpacing(8)
+        self.page_pick = QComboBox()
+        for item, *_rest in self._pages:
+            self.page_pick.addItem(item.text())
+        self.page_pick.currentIndexChanged.connect(
+            lambda i: self.nav.setCurrentItem(self._pages[i][0]) if 0 <= i < len(self._pages) else None)
+
+        def follow(item, _prev=None):       # the search (or anything else) changed page
+            for n, (it, *_r) in enumerate(self._pages):
+                if it is item and self.page_pick.currentIndex() != n:
+                    self.page_pick.blockSignals(True)
+                    self.page_pick.setCurrentIndex(n)
+                    self.page_pick.blockSignals(False)
+        self.nav.currentItemChanged.connect(follow)
+        tl.addWidget(self.page_pick, 3)
+        tl.addWidget(self.search, 2)
+        rv.insertWidget(0, top)
+        for _item, scroll, body, _h in self._pages:
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            body.layout().setContentsMargins(14, 12, 14, 16)
+        self.setMinimumSize(300, 360)
+        scr = self.screen().availableGeometry() if self.screen() else None
+        self._phone_width = _settings_phone_width(self) - 14      # less the scroll bar
+        if scr is not None:
+            self.resize(min(self.width(), scr.width()), min(self.height(), scr.height()))
 
     # ── version history ─────────────────────────────────────────────
     def create_history_page(self, night):
-        return [_release_card(r, night, installed=r["version"] == VERSION) for r in changelog.RELEASES]
+        return [_release_card(r, night, installed=r is changelog.RELEASES[0], settings=self) for r in changelog.RELEASES]
 
     # ── AnKing cards ────────────────────────────────────────────────
+    def _ai_card(self):
+        """AI search on the Elemental Browser page: which model, and buttons to open the browser,
+        replay its tour or remove the download."""
+        from . import ai_search
+        g = _group("AI search")
+        v = QVBoxLayout(g)
+        r = QHBoxLayout()
+        r.addWidget(QLabel(tx("Model:")))
+        self.ai_state = QLabel()
+        r.addWidget(self.ai_state)
+        v.addLayout(r)
+        b = QHBoxLayout()
+        self.ai_open = QPushButton(tx("Open the browser"))
+        self.ai_tour = QPushButton(tx("Replay the tour"))
+        self.ai_remove = QPushButton(tx("Remove…"))
+        self.ai_remove.setObjectName("hmDanger")
+        for w in (self.ai_open, self.ai_tour, self.ai_remove):
+            w.setAutoDefault(False)
+            b.addWidget(w)
+        v.addLayout(b)
+
+        def refresh():
+            try:
+                if not ai_search.supported():
+                    txt, have = tx("Not available on this device"), False
+                elif ai_search.installed():
+                    k = ai_search.current_model()
+                    txt, have = f"{ai_search.MODELS.get(k, {}).get('name', k)} · {ai_search.disk_mb()} MB", True
+                else:
+                    txt, have = tx("Not set up. Click AI in the browser's search bar."), False
+            except Exception:
+                txt, have = "", False
+            self.ai_state.setText(txt)
+            self.ai_remove.setVisible(have)
+        refresh()
+
+        def browser(tour):
+            from . import elemental_browser
+            elemental_browser.show(tour=tour)
+
+        def remove():
+            if askUser(tx("Remove AI search? This deletes its download and index. You can download it again later."),
+                       parent=self):
+                try:
+                    ai_search.remove()
+                except Exception as e:
+                    tooltip(tx("Couldn't remove it: {error}", error=e), parent=self)
+                refresh()
+        self.ai_open.clicked.connect(lambda: browser(False))
+        self.ai_tour.clicked.connect(lambda: browser(True))
+        self.ai_remove.clicked.connect(remove)
+
+        def on(enabled):
+            for w in (self.ai_open, self.ai_tour):
+                w.setEnabled(enabled)
+            if not enabled:
+                self.ai_open.setToolTip(tx("Turn on Elemental Browser and save first."))
+        on(bool(self.cfg.get("beta_elemental_browser", False)))
+        return g
+
     def _anking_found(self):
         """AnKingOverhaul note types with notes; the AnKing Cards page only shows up when there are some."""
         if not hasattr(self, "_ak_found"):
@@ -2125,16 +3711,16 @@ class HeatmapSettingsDialog(QDialog):
         self._ak_after = True
         self._ak_back = True
 
-        intro = QLabel("<b>Clean Reading Theme</b> puts the answer and Extra in one calm reading column, centers "
+        intro = QLabel(tx("<b>Clean Reading Theme</b> puts the answer and Extra in one calm reading column, centers "
                        "short answers and stacked lists, turns clozes into soft pills, and keeps tags quiet until "
                        "you hover them. <b>Beautify Text Dashes</b> turns lines that start with a dash into "
-                       "proper bullets.")
+                       "proper bullets."))
         intro.setWordWrap(True)
         v.addWidget(intro)
 
         self.ak_parts = {}
-        for key, tip in (("theme", "The card styling plus the small script in the card templates it needs."),
-                         ("beautify", "A small script in the card templates.")):
+        for key, tip in (("theme", tx("The card styling plus the small script in the card templates it needs.")),
+                         ("beautify", tx("A small script in the card templates."))):
             chk = QCheckBox(anking_style.PARTS[key]["name"])
             chk.setChecked(True)
             chk.setToolTip(tip)
@@ -2143,16 +3729,16 @@ class HeatmapSettingsDialog(QDialog):
 
         self.ak_types = {}
         if len(found) > 1:
-            v.addWidget(QLabel("Note types:"))
+            v.addWidget(QLabel(tx("Note types:")))
         for nt, n in found:
-            chk = QCheckBox(f"{nt['name']}  ·  {n:,} notes")
+            chk = QCheckBox(nt["name"] + "  ·  " + txn(n, "{n} notes", "{n} notes"))
             chk.setChecked(True)
             chk.setVisible(len(found) > 1)
             self.ak_types[nt["id"]] = chk
             v.addWidget(chk)
         if len(found) == 1:
             nt, n = found[0]
-            one = QLabel(f"For <b>{nt['name']}</b> · {n:,} notes")
+            one = QLabel(txn(n, "For <b>{name}</b> · {n} notes", "For <b>{name}</b> · {n} notes", name=nt["name"]))
             one.setStyleSheet("color: gray;")
             v.addWidget(one)
 
@@ -2172,6 +3758,8 @@ class HeatmapSettingsDialog(QDialog):
                 return "<body style='font:13px sans-serif;color:gray;padding:30px'>No cards of this type to show.</body>"
             use = anking_style.applied(nt, chosen_parts()) if self._ak_after else nt
             html, css = anking_style.render(mw.col, self._ak_note, use, self._ak_back)
+            if anking_style.has_theme(css) and hasattr(self, "ak_column"):
+                html += anking_style.layout_style(self.ak_size.value(), self.ak_column.value())
             dark = _is_dark_mode()
             return (f"<!doctype html><html class='{'night-mode' if dark else ''}'><head><meta charset='utf-8'>"
                     f"<style>body{{margin:20px;overflow-x:hidden}}</style><style>{css}</style></head>"
@@ -2197,11 +3785,62 @@ class HeatmapSettingsDialog(QDialog):
             return row
 
         bar = QHBoxLayout()
-        bar.addLayout(seg(["Now", "With these changes"], 1, lambda i: (setattr(self, "_ak_after", i == 1), self.ak_preview.refresh())))
+        bar.addLayout(seg([tx("Now"), tx("With these changes")], 1, lambda i: (setattr(self, "_ak_after", i == 1), self.ak_preview.refresh())))
         bar.addSpacing(12)
-        bar.addLayout(seg(["Front", "Back"], 1, lambda i: (setattr(self, "_ak_back", i == 1), self.ak_preview.refresh())))
+        bar.addLayout(seg([tx("Front"), tx("Back")], 1, lambda i: (setattr(self, "_ak_back", i == 1), self.ak_preview.refresh())))
         bar.addStretch()
         v.addLayout(bar)
+
+        # Text size: added when a card shows on desktop, so the note type isn't changed
+        own = anking_style.theme_size(found[0][0]["css"]) if found else 36
+        self._ak_own_size = own
+        sizes = QGridLayout()           # both sliders in one grid, so they line up
+        sizes.setHorizontalSpacing(10)
+        sizes.setColumnStretch(1, 1)
+        sizes.setProperty("hmHelpCol", 3)
+        sizes.addWidget(QLabel(tx("Text size:")), 0, 0)
+        self.ak_size = QSlider(Qt.Orientation.Horizontal)
+        self.ak_size.setRange(anking_style.SIZE_MIN, anking_style.SIZE_MAX)
+        self.ak_size.setValue(int(self.cfg.get("anking_text_size", 0) or 0) or own)
+        size_lbl = QLabel()
+        size_lbl.setFixedWidth(55)
+        sizes.addWidget(self.ak_size, 0, 1)
+        sizes.addWidget(size_lbl, 0, 2)
+
+        def size_changed(px):
+            size_lbl.setText(f"{px}px")
+            self.ak_preview.run_js(f"document.body.style.setProperty('--size','{px}px','important')")
+        self.ak_size.valueChanged.connect(size_changed)
+        size_changed(self.ak_size.value())
+
+        own_col = anking_style.theme_column(found[0][0]["css"]) if found else 760
+        self._ak_own_column = own_col
+        sizes.addWidget(QLabel(tx("Column width:")), 1, 0)
+        self.ak_column = QSlider(Qt.Orientation.Horizontal)
+        self.ak_column.setRange(anking_style.COLUMN_MIN, anking_style.COLUMN_MAX)
+        self.ak_column.setSingleStep(anking_style.COLUMN_STEP)
+        self.ak_column.setPageStep(anking_style.COLUMN_STEP * 5)
+        self.ak_column.setValue(int(self.cfg.get("anking_column", 0) or 0) or own_col)
+        col_lbl = QLabel()
+        col_lbl.setFixedWidth(55)
+        sizes.addWidget(self.ak_column, 1, 1)
+        sizes.addWidget(col_lbl, 1, 2)
+
+        def column_changed(px):
+            snapped = round(px / anking_style.COLUMN_STEP) * anking_style.COLUMN_STEP
+            if px != own_col and snapped != px:
+                self.ak_column.setValue(snapped)      # comes back here with the snapped value
+                return
+            col_lbl.setText(f"{px}px")
+            self.ak_preview.run_js(
+                f"var s=document.body.style;s.setProperty('--column','{px}px','important');"
+                f"s.setProperty('max-width','{px + anking_style.CARD_MARGIN}px','important')")
+        self.ak_column.valueChanged.connect(column_changed)
+        column_changed(self.ak_column.value())
+        v.addLayout(sizes)
+        self.ak_size_note = QLabel(tx("Needs the Clean Reading Theme on your cards."))
+        self.ak_size_note.setStyleSheet("color: gray;")
+        v.addWidget(self.ak_size_note)
         v.addWidget(self.ak_preview)
 
         self.ak_status = QLabel()
@@ -2209,8 +3848,8 @@ class HeatmapSettingsDialog(QDialog):
         v.addWidget(self.ak_status)
 
         btns = QHBoxLayout()
-        self.ak_apply = QPushButton("Apply to my AnKing cards")
-        self.ak_remove = QPushButton("Remove")
+        self.ak_apply = QPushButton(tx("Apply to my AnKing cards"))
+        self.ak_remove = QPushButton(tx("Remove"))
         for b in (self.ak_apply, self.ak_remove):
             b.setAutoDefault(False)
         btns.addWidget(self.ak_apply)
@@ -2218,8 +3857,8 @@ class HeatmapSettingsDialog(QDialog):
         btns.addStretch()
         v.addLayout(btns)
 
-        note = QLabel("Changes go below AnkiHub's protected line, so AnKing updates keep them. "
-                      "Edit → Undo works right after, Remove takes them out any time, and a backup is saved first.")
+        note = QLabel(tx("Changes go below AnkiHub's protected line, so AnKing updates keep them. "
+                      "Edit → Undo works right after, Remove takes them out any time, and a backup is saved first."))
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         v.addWidget(note)
@@ -2227,19 +3866,19 @@ class HeatmapSettingsDialog(QDialog):
         # for the author: the cards that hold the original can refresh the shared copy
         originals = [nt for nt, _n in found if any(anking_style.status(nt, k) == "original" for k in anking_style.PARTS)]
         if originals:
-            refresh = QPushButton("Update the shared copy from my cards")
-            refresh.setToolTip("Copies your current Clean Reading Theme and scripts into the add-on,\n"
-                               "so the next version you package shares them.")
+            refresh = QPushButton(tx("Update the shared copy from my cards"))
+            refresh.setToolTip(tx("Copies your current Clean Reading Theme and scripts into the add-on,\n"
+                               "so the next version you package shares them."))
             refresh.setAutoDefault(False)
 
             def do_refresh():
                 files = anking_style.refresh_bundle(mw.col.models.get(originals[0]["id"]))
-                tooltip(f"Updated {len(files)} files in the add-on.", parent=self)
+                tooltip(tx("Updated {n} files in the add-on.", n=len(files)), parent=self)
                 self.ak_preview.refresh()
             refresh.clicked.connect(do_refresh)
             v.addWidget(refresh, 0, Qt.AlignmentFlag.AlignLeft)
 
-        word = {"applied": "on your cards", "original": "your own original", "none": "not added"}
+        word = {"applied": tx("on your cards"), "original": tx("your own original"), "none": tx("not added")}
 
         def sync(*_):
             types = [mw.col.models.get(nt["id"]) or nt for nt in chosen_types()]
@@ -2253,27 +3892,31 @@ class HeatmapSettingsDialog(QDialog):
             can_add = any(anking_style.status(nt, k) != "original" for nt in types for k in parts)
             self.ak_apply.setEnabled(bool(types and parts and can_add))
             self.ak_remove.setEnabled(any(anking_style.status(nt, k) == "applied" for nt in types for k in parts))
+            # the sliders always move (the preview shows them with the theme); they only
+            # reach real cards once the theme is on them, so say so instead of greying them out
+            themed = any(anking_style.has_theme(nt["css"]) for nt in types)
+            self.ak_size_note.setVisible(not themed)
 
         def change(add):
             types = [mw.col.models.get(nt["id"]) for nt in chosen_types()]
             parts = chosen_parts()
-            names = " and ".join(anking_style.PARTS[k]["name"] for k in parts)
+            names = f" {tx('and')} ".join(anking_style.PARTS[k]["name"] for k in parts)
             notes = sum(n for nt, n in self._ak_targets if self.ak_types[nt["id"]].isChecked())
-            if add and not askUser(f"Add {names} to {len(types)} note type{'s' if len(types) != 1 else ''} "
-                                   f"({notes:,} notes)?\n\nYou can undo it with Edit → Undo, or take it out "
-                                   f"here with Remove.", parent=self):
+            if add and not askUser(txn(len(types), "Add {names} to {n} note type ({notes} notes)?", "Add {names} to {n} note types ({notes} notes)?",
+                                       names=names, notes=num(notes)) + "\n\n"
+                                   + tx("You can undo it with Edit → Undo, or take it out here with Remove."), parent=self):
                 return
             new = []
             for nt in types:
                 anking_style.backup(nt)
                 new.append(anking_style.applied(nt, parts) if add else anking_style.removed(nt, parts))
-            label = f"{'Apply' if add else 'Remove'} {names}"
+            label = tx("Apply {names}", names=names) if add else tx("Remove {names}", names=names)
 
             def done(*_):
                 self._ak_note = None
                 sync()
                 self.ak_preview.refresh()
-                tooltip(("Added " if add else "Removed ") + names + ".", parent=self)
+                tooltip(tx("Added {names}.", names=names) if add else tx("Removed {names}.", names=names), parent=self)
 
             try:
                 from aqt.operations import CollectionOp
@@ -2290,6 +3933,10 @@ class HeatmapSettingsDialog(QDialog):
         sync()
         return card
 
+    def _thumb_given(self):
+        self.cfg["thumb_done"] = True       # or Save would put the old value back
+        _thumb_done()
+
     # ── feedback ────────────────────────────────────────────────────
     def create_feedback_page(self):
         card = QFrame()
@@ -2301,30 +3948,30 @@ class HeatmapSettingsDialog(QDialog):
         form = QFormLayout()
         form.setHorizontalSpacing(12)
         self.fb_kind = QComboBox()
-        self.fb_kind.addItem("Bug", "bug")
-        self.fb_kind.addItem("Idea", "idea")
-        self.fb_kind.addItem("Something else", "other")
-        form.addRow("About:", self.fb_kind)
+        self.fb_kind.addItem(tx("Bug"), "bug")
+        self.fb_kind.addItem(tx("Idea"), "idea")
+        self.fb_kind.addItem(tx("Something else"), "other")
+        form.addRow(tx("About:"), self.fb_kind)
         self.fb_contact = QLineEdit()
-        self.fb_contact.setPlaceholderText("Only if you'd like a reply")
-        form.addRow("Email:", self.fb_contact)
+        self.fb_contact.setPlaceholderText(tx("Only if you'd like a reply"))
+        form.addRow(tx("Email:"), self.fb_contact)
         v.addLayout(form)
 
         self.fb_message = QPlainTextEdit()
-        self.fb_message.setPlaceholderText("What happened, or what would you like? For a bug, what you did "
-                                           "just before helps a lot.")
+        self.fb_message.setPlaceholderText(tx("What happened, or what would you like? For a bug, what you did "
+                                           "just before helps a lot."))
         self.fb_message.setMinimumHeight(150)
         v.addWidget(self.fb_message)
 
         diag_row = QHBoxLayout()
-        self.fb_diag = QCheckBox("Include version info and my add-on list")
+        self.fb_diag = QCheckBox(tx("Include version info and my add-on list"))
         self.fb_diag.setChecked(True)
-        self.fb_diag.setToolTip("The add-on, Anki, OS and Qt versions, which of the add-on's features are on,\n"
-                                "and your other add-ons. Never your cards, decks or reviews.")
+        self.fb_diag.setToolTip(tx("The add-on, Anki, OS and Qt versions, which of the add-on's features are on,\n"
+                                "and your other add-ons. Never your cards, decks or reviews."))
         diag_row.addWidget(self.fb_diag)
         show = QToolButton()
         show.setObjectName("hmFold")
-        show.setText("What's sent")
+        show.setText(tx("What's sent"))
         show.setCheckable(True)
         diag_row.addWidget(show)
         diag_row.addStretch()
@@ -2340,7 +3987,7 @@ class HeatmapSettingsDialog(QDialog):
         self.fb_status = QLabel()
         self.fb_status.setWordWrap(True)
         send_row.addWidget(self.fb_status, 1)
-        self.fb_send = QPushButton("Send feedback")
+        self.fb_send = QPushButton(tx("Send feedback"))
         self.fb_send.setDefault(False)
         self.fb_send.setAutoDefault(False)
         send_row.addWidget(self.fb_send)
@@ -2368,7 +4015,7 @@ class HeatmapSettingsDialog(QDialog):
             if ok:
                 self.fb_message.clear()
                 self.fb_status.setStyleSheet("color: #30a46c;")
-                self.fb_status.setText("Sent. Thank you!")
+                self.fb_status.setText(tx("Sent. Thank you!"))
             else:
                 self.fb_status.setStyleSheet("color: #e5484d;")
                 self.fb_status.setText(err)
@@ -2381,7 +4028,7 @@ class HeatmapSettingsDialog(QDialog):
             self._fb_sending = True
             self.fb_send.setEnabled(False)
             self.fb_status.setStyleSheet("color: gray;")
-            self.fb_status.setText("Sending…")
+            self.fb_status.setText(tx("Sending…"))
             diag = feedback.diagnostics(self.cfg, VERSION) if self.fb_diag.isChecked() else None
             feedback.send(self.fb_kind.currentData(), msg, self.fb_contact.text().strip(), diag, VERSION, sent)
 
@@ -2395,6 +4042,7 @@ class HeatmapSettingsDialog(QDialog):
     def _on_nav(self, item, _prev=None):
         for n, (it, scroll, _body, _h) in enumerate(self._pages):
             if it is item:
+                self._mount(n)
                 self.stack.setCurrentIndex(n)
                 HeatmapSettingsDialog._last_page = n
                 self._scroll_to_match(n)
@@ -2415,7 +4063,28 @@ class HeatmapSettingsDialog(QDialog):
             texts.append(w.toolTip())
         return " ".join(texts).lower()
 
+    def _fc_sync(self):
+        """Forecast → Show: with Cards due, the FSRS settings (and the forecast deck and
+        shading choices, since cards due are always shaded) are hidden."""
+        fsrs = self.fc_mode_combo.currentData() == "fsrs"
+        ws = [self.fsrs_days_spin, self.fsrs_ret_slider, self.fsrs_new_cards_spin, *self.fsrs_day_buttons,
+              self.fsrs_match_btn, self.fsrs_match_label, self.chk_fsrs_band, self.fsrs_band_combo,
+              self.fsrs_max_rev_spin, self.adv_group, self.validate_btn, self.fsrs_deck_combo,
+              self.chk_forecast_shading]
+        for w in ws:
+            w = getattr(w, "_hm_seg", None) or w
+            w.setVisible(fsrs)
+        self._adv_body.setVisible(fsrs and self.adv_group.isChecked())
+        self.fc_status.setText(self._fc_fsrs_note if fsrs else tx("Cards already scheduled for each day."))
+        ok = fsrs and self._fsrs_available
+        self.fc_status.setStyleSheet(("color: #27ae60;" if ok else "color: #e74c3c;") if fsrs else "color: #8a8f99;")
+        _ThemeCard.shade = not fsrs or self.chk_forecast_shading.isChecked()
+        for card in getattr(self, "_theme_cards", ()):
+            card.update()
+
     def _on_search(self, text):
+        for n in list(self._waiting):
+            self._mount(n)
         q = text.strip().lower()
         self._matches = {}
         strong = set()      # pages where the word is in a visible label, not just a tooltip or list item
@@ -2438,7 +4107,10 @@ class HeatmapSettingsDialog(QDialog):
             if header is not None:
                 header.setHidden(all(it.isHidden() for it, _s2, _b2, h in self._pages if h is header))
         cur = self.stack.currentIndex()
-        if self._pages[cur][0].isHidden() or (strong and cur not in strong):
+        named = [n for n, (it, *_r) in enumerate(self._pages) if q and q in it.text().lower()]
+        if named and cur not in named:      # a page called that wins over a mention elsewhere
+            self.nav.setCurrentItem(self._pages[named[0]][0])
+        elif self._pages[cur][0].isHidden() or (strong and cur not in strong):
             best = [n for n in range(len(self._pages)) if n in strong] or \
                    [n for n, (it, *_r) in enumerate(self._pages) if not it.isHidden()]
             if best:
@@ -2464,32 +4136,403 @@ class HeatmapSettingsDialog(QDialog):
         self._theme_key = self.cfg.get("heatmap_theme", themes.CUSTOM)
         if self._theme_key != themes.CUSTOM and self._theme_key not in themes.THEMES:
             self._theme_key = themes.CUSTOM
+        photo_packs.forget_error()
+        mac_wallpapers.forget_error()
         self._theme_cards = []
         photo_entries = [(k, t["name"], themes.colors(k, night), background.builtin_file(t["photo"]))
-                         for k, t in themes.THEMES.items() if t.get("photo")]
-        color_entries = [(themes.CUSTOM, "My colors", self._saved_colors, None)] + \
+                         for k, t in themes.THEMES.items() if t.get("photo") and not (t.get("mac") and mac_wallpapers.ON)]
+        # downloads first, here or not, so the card stays put when it's downloaded or removed
+        photo_entries = [(k, photo_packs.definition(k)["name"], themes.colors_of(photo_packs.definition(k), night),
+                          photo_packs.preview(k)) for k in photo_packs.offered()] + \
+            sorted(photo_entries, key=lambda e: not photo_packs.downloaded(e[0]))
+        color_entries = [(themes.CUSTOM, tx("My colors"), self._saved_colors, None)] + \
                         [(k, t["name"], themes.colors(k, night), None)
                          for k, t in themes.THEMES.items() if not t.get("photo")]
-        for title, note, entries in (
-                ("Photo themes", "Also sets the photo as your background (Background page).", photo_entries),
-                ("Color themes", "", color_entries)):
-            head = QLabel(f"<b>{title}</b>" + (f"&nbsp;&nbsp;<span style='color:gray'>{note}</span>" if note else ""))
-            outer.addWidget(head)
-            grid = QGridLayout()
-            grid.setHorizontalSpacing(10)
-            grid.setVerticalSpacing(10)
-            for n, (key, name, colors, photo_path) in enumerate(entries):
-                card = _ThemeCard(key, name, colors, night, self._pick_theme, photo_path)
+        # Photo themes, color themes and (on a Mac) its own wallpapers as tabs, one row
+        # showing at a time, opened on the tab with the theme in use
+        current = "mac" if mac_wallpapers.ON and mac_wallpapers.ready(self._theme_key) else \
+            "photo" if themes.photo(self._theme_key) else "color"
+        tabs = QHBoxLayout()
+        tabs.setSpacing(10)
+        self.theme_tabs = _Segmented([(tx("Photo themes"), "photo"), (tx("Color themes"), "color")] +
+                                     ([(tx("From your Mac"), "mac")] if mac_wallpapers.ON else []), current)
+        tabs.addWidget(self.theme_tabs)
+        note = QLabel()
+        note.setStyleSheet("color: gray")
+        tabs.addWidget(note)
+        tabs.addStretch(1)
+        self.theme_credit = QLabel()        # the photographer: the card pointed at, else the theme in use
+        self.theme_credit.setStyleSheet("color: gray; font-size: 11px")
+        tabs.addWidget(self.theme_credit)
+        outer.addLayout(tabs)
+
+        def show_credit(key=None):
+            if self.theme_tabs.value() == "mac":
+                self.theme_credit.setText(self._mac_links())
+                return
+            shown = key or self._theme_key
+            if photo_packs.failed(shown) or (key is None and photo_packs.state["s"] == "error"):
+                self.theme_credit.setText(photo_packs.state["err"])
+                return
+            stem = shown if shown in photo_packs.PACKS else themes.photo(shown)
+            c = background.credit_text(stem) if stem else ""
+            if photo_packs.downloaded(shown) and shown == self._theme_key:
+                link = "#0a84ff" if night else "#007aff"
+                c += f' · <a href="remove" style="color:{link};text-decoration:none">{tx("Remove download")}</a>'
+            elif stem in photo_packs.PACKS or (stem and background.scenes(stem)):
+                c = " · ".join(x for x in (c, tx("Changes through the day")) if x)
+            self.theme_credit.setText(c)
+        self._show_credit = show_credit
+        self.theme_credit.linkActivated.connect(
+            lambda href: self._add_wallpaper() if href == "add" else self._remove_pack(self._theme_key))
+        self._pack_timer = QTimer(self)         # only while something is downloading
+        self._pack_timer.setInterval(150)
+        self._pack_timer.timeout.connect(self._pack_tick)
+        self._pack_from = None                  # the theme picked when the download was started here
+        self._look_before = None                # the look before a download was picked here
+        stack = QStackedWidget()
+        self._theme_strips = []
+        for entries, wide in ((photo_entries, True), (color_entries, False)):
+            info = {e[0]: e for e in entries}
+
+            def make(key, info=info, wide=wide):
+                _k, name, colors, photo_path = info[key]
+                stem = themes.photo(key)
+                card = _ThemeCard(key, name, colors, night, self._pick_theme, photo_path,
+                                  size=(210, 120) if wide else (136, 112), photo_first=wide, scale=1.25,
+                                  credit=(background.credit(stem) or (None,))[0] if stem else None,
+                                  scenes=background.scenes(stem) if stem else None,
+                                  pack=self._get_pack if key not in themes.THEMES and key in photo_packs.PACKS else None)
                 if key == themes.CUSTOM:
-                    card.setToolTip("Your own colors (Customize colors below).")
-                grid.addWidget(card, n // 4, n % 4)
-                self._theme_cards.append(card)
-            grid.setColumnStretch(4, 1)
-            outer.addLayout(grid)
-            outer.addSpacing(4)
+                    card.setToolTip(tx("Your own colors (Customize colors below)."))
+                if wide:
+                    card.on_hover = lambda k: self._show_credit(k)
+                self._theme_cards.append(card)      # every copy: picking one marks them all
+                return card
+            strip = _ThemeStrip(make, [e[0] for e in entries])
+            strip.show_key(self._theme_key)
+            self._theme_strips.append(strip)
+            stack.addWidget(strip)
+
+        self._theme_stack = stack
+        if mac_wallpapers.ON:
+            self._mac_wanted = None             # the wallpaper to look for: clicked, but not on this Mac yet
+            self._mac_from = None               # the theme picked when one was started here
+            self._mac_timer = QTimer(self)      # only while one is being made or looked for
+            self._mac_timer.timeout.connect(self._mac_tick)
+            self._theme_strips.append(None)
+            self._fill_mac()
+
+        def tab(val):
+            stack.setCurrentIndex(("photo", "color", "mac").index(val))
+            note.setText(tx("Dynamic wallpapers on this Mac.") if val == "mac" else tx("Also sets the photo as your background."))
+            note.setVisible(val != "color")
+            self.theme_credit.setVisible(val != "color")
+            self._show_credit()
+            if mac_wallpapers.ON:
+                self._mac_row_update()
+            self._theme_strips[stack.currentIndex()].show_key(self._theme_key)
+        self.theme_tabs.picked.connect(tab)
+        tab(self.theme_tabs.value())
+        outer.addWidget(stack)
+        if mac_wallpapers.ON:
+            outer.addWidget(self._mac_row)
         for card in self._theme_cards:
             card.set_selected(card.key == self._theme_key)
+        if photo_packs.busy():
+            self._pack_timer.start()
+        if mac_wallpapers.busy():
+            self._mac_timer.start(150)
+        outer.addLayout(self._rotation_row())
         return box
+
+    # ── this Mac's own wallpapers (mac_wallpapers) ──────────────────
+    def _fill_mac(self):
+        """The row of wallpapers, made again when one is added or removed."""
+        night, old = self._night, self._theme_strips[2]
+        info = {e["key"]: e for e in mac_wallpapers.listed()}
+
+        def make(key):
+            e = info[key]
+            ready = mac_wallpapers.ready(key)
+            card = _ThemeCard(key, e["name"], themes.colors(key, night) if ready else themes.colors_of(e["pals"], night),
+                              night, self._pick_theme, background.builtin_file(key) if ready else e["photo"],
+                              size=(210, 120), photo_first=True, scale=1.25,
+                              scenes=background.scenes(key) if ready else None,
+                              pack=None if ready else self._get_mac, mac=e["here"])
+            card.set_selected(key == self._theme_key)
+            self._theme_cards.append(card)
+            return card
+        if old is not None:
+            self._theme_cards = [c for c in self._theme_cards if c not in old.cards]
+            self._theme_stack.removeWidget(old)
+            old.deleteLater()
+        else:
+            self._mac_row = QWidget()
+            h = QHBoxLayout(self._mac_row)
+            h.setContentsMargins(4, 2, 4, 2)
+            h.setSpacing(10)
+            self._mac_msg = QLabel()
+            self._mac_btn = QPushButton(tx("Open System Settings"))
+            self._mac_btn.setAutoDefault(False)
+            self._mac_btn.clicked.connect(lambda _c=False: mac_wallpapers.open_settings())
+            h.addWidget(self._mac_msg)
+            h.addWidget(self._mac_btn)
+            h.addStretch(1)
+        if info:
+            strip = _ThemeStrip(make, list(info))
+        else:
+            strip = QLabel(tx("No dynamic wallpapers found."))
+            strip.setStyleSheet("color: gray")
+            strip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            strip.cards, strip.show_key = [], lambda _key: None
+        self._theme_strips[2] = strip
+        self._theme_stack.insertWidget(2, strip)
+
+    def _mac_links(self):
+        color = "#0a84ff" if self._night else "#007aff"
+        links = [("remove", tx("Remove"))] if mac_wallpapers.ready(self._theme_key) else []
+        return " \u00b7 ".join(f'<a href="{href}" style="color:{color};text-decoration:none">{text}</a>'
+                               for href, text in links + [("add", tx("Add a wallpaper file\u2026"))])
+
+    def _mac_row_update(self):
+        """The line under the row: what to do about a wallpaper that isn't here yet, one
+        being added from a file, or what went wrong."""
+        st, text = mac_wallpapers.state, ""
+        if st["s"] == "error":
+            text = st["err"]
+        elif st["s"] == "get" and not self._pack_cards(st["key"]):
+            text = tx("Getting {name} ready…", name=st["name"])
+        elif self._mac_wanted:
+            text = self._mac_need(self._mac_wanted)
+        self._mac_msg.setText(text)
+        self._mac_btn.setVisible(bool(self._mac_wanted) and st["s"] == "")
+        self._mac_row.setVisible(bool(text) and self.theme_tabs.value() == "mac")
+
+    def _mac_need(self, key):
+        """What to do about one that isn't here: "Tahoe Evening and Night aren't on this Mac yet\u2026\""""
+        names, whole = mac_wallpapers.missing(key), mac_wallpapers.name_of(key)
+        if not names:                   # all here, just not finished arriving
+            return tx("Getting {name} ready…", name=whole)
+        names = names[:1] + [n[len(whole):].strip() if n.startswith(whole + " ") else n for n in names[1:]]
+        what = ", ".join(names[:-1]) + f" {tx('and')} " + names[-1] if len(names) > 1 else names[0]
+        if len(names) > 1:
+            return tx("{names} aren't on this Mac yet. Choose each once in System Settings → Wallpaper.", names=what)
+        return tx("{names} isn't on this Mac yet. Choose it once in System Settings → Wallpaper.", names=what)
+
+    def _get_mac(self, key):
+        """A wallpaper not used before was clicked: make its theme, or say how to get it."""
+        if mac_wallpapers.busy():
+            return
+        mac_wallpapers.forget_error()
+        self._mac_from = self._theme_key
+        self._mac_wanted = None if mac_wallpapers.start(key) else key
+        self._mac_timer.start(1500 if self._mac_wanted else 150)
+        self._mac_tick()
+
+    def _mac_tick(self):
+        if self._mac_wanted and not mac_wallpapers.busy() and self.isVisible() \
+                and mac_wallpapers.start(self._mac_wanted):         # it's here now
+            self._mac_wanted = None
+            self._mac_timer.start(150)
+        if not mac_wallpapers.busy():
+            if not (self._mac_wanted and self.isVisible()):
+                self._mac_timer.stop()
+            for key in [k for k in themes.THEMES if mac_wallpapers.ready(k)]:
+                if self.bg_source.findData(f"builtin:{key}") >= 0:
+                    continue
+                self.bg_source.addItem(themes.THEMES[key]["name"], f"builtin:{key}")
+                if self._pack_cards(key):
+                    for card in self._pack_cards(key):
+                        card.set_downloaded(background.builtin_file(key), background.scenes(key))
+                else:                       # from a file
+                    self._fill_mac()
+                    self._theme_stack.setCurrentIndex(("photo", "color", "mac").index(self.theme_tabs.value()))
+                    self._theme_strips[2].show_key(key)
+                if self._mac_from == self._theme_key:       # still where it was: pick the new one
+                    self._pick_theme(key)
+                self._mac_from = None
+            self._show_credit()
+        for card in self._pack_cards(mac_wallpapers.state["key"]):
+            card.mac = True
+            card.update()
+        self._mac_row_update()
+
+    def _add_wallpaper(self):
+        if mac_wallpapers.busy():
+            return
+        path, _filter = QFileDialog.getOpenFileName(self, tx("Add a wallpaper file"), "", tx("Dynamic wallpapers (*.heic *.heif)"))
+        if path:
+            mac_wallpapers.forget_error()
+            self._mac_wanted, self._mac_from = None, self._theme_key
+            mac_wallpapers.add_file(path)
+            self._mac_timer.start(150)
+            self._mac_tick()
+
+    # ── photo themes that are downloads (photo_packs) ───────────────
+    def _pack_cards(self, key):
+        return [c for c in self._theme_cards if c.key == key]
+
+    def _get_pack(self, key):
+        """A download's card was clicked: get it. None: it was canceled."""
+        if key is not None:
+            self._pack_from = self._theme_key
+            photo_packs.start(key)
+            self._pack_timer.start()
+        self._pack_tick()
+        self._show_credit(key)
+
+    def _pack_tick(self):
+        if not photo_packs.busy():
+            self._pack_timer.stop()
+        for key in photo_packs.PACKS:
+            here = photo_packs.downloaded(key)
+            for card in self._pack_cards(key):
+                if here and card.pack is not None:
+                    card.set_downloaded(background.builtin_file(key), background.scenes(key))
+                card.update()
+            if here and self.bg_source.findData(f"builtin:{key}") < 0:
+                self.bg_source.addItem(themes.THEMES[key]["name"], f"builtin:{key}")
+                if self._pack_from == self._theme_key:      # still where it was: pick the new one
+                    self._pick_theme(key)
+                self._pack_from = None
+        if not photo_packs.busy():
+            self._show_credit()
+
+    def _remove_pack(self, key):
+        """Delete a download, going back to the look before it (also in the saved settings,
+        which may already use it)."""
+        name = themes.THEMES[key]["name"]
+        mac = mac_wallpapers.ready(key)
+        if not (mac or photo_packs.downloaded(key)) or not askUser(
+                tx("Remove {name}? This deletes Elemental's copy. The original wallpaper stays.", name=name) if mac else
+                tx("Remove {name}? This deletes its {n} MB download. You can download it again later.", name=name, n=photo_packs.mb(key)),
+                parent=self):
+            return
+        look = self._look_before or photo_packs.look_before()
+        conf = get_config()
+        saved = photo_packs.in_use(key, conf)
+        if saved:
+            back = photo_packs.look_before()
+            conf.update({**get_saved_colors(), **back})     # not the theme's colors as My colors
+            write_config(conf, clear_caches=False)
+            self.cfg.update(back)
+        self._pick_theme(look["heatmap_theme"])
+        self.bg_source.setCurrentIndex(max(0, self.bg_source.findData(look["background_source"])))
+        self.chk_bg_enabled.setChecked(bool(look["background_enabled"]))
+        self.bg_source.removeItem(self.bg_source.findData(f"builtin:{key}"))
+        self._look_before = None
+        self._rot_chosen = [k for k in self._rot_chosen if k != key]
+        if mac:
+            mac_wallpapers.remove(key)
+            self._fill_mac()
+            self._theme_stack.setCurrentIndex(2)
+            self._theme_strips[2].show_key(key)
+        else:
+            photo_packs.remove(key)
+            for card in self._pack_cards(key):
+                card.set_removed(photo_packs.preview(key), self._get_pack)
+        self._show_credit()
+        if saved:
+            _rotation_redraw()
+            background._redraw_toolbar()
+
+    def _rotation_row(self):
+        """Rotate themes: when (Off / every few days / each time Anki opens) and which themes."""
+        v = QVBoxLayout()
+        v.setSpacing(6)
+        v.setContentsMargins(0, 4, 0, 0)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setObjectName("hmRule")
+        v.addWidget(line)
+        c = theme_rotation._cfg(self.cfg)
+        self._rot_mode_val = c["theme_rotation"] if c["theme_rotation"] in theme_rotation.MODES else "off"
+        self._rot_pool_val = c["theme_rotation_pool"] if c["theme_rotation_pool"] in ("photo", "all", "chosen") else "photo"
+        self._rot_chosen = [k for k in themes.THEMES if k in set(c["theme_rotation_themes"] or [])]
+        self._rot_away = [k for k in c["theme_rotation_themes"] or [] if k not in themes.THEMES]   # chosen on another device, not on this one
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        grid.addWidget(QLabel(f"<b>{tx('Rotate themes')}</b>"), 0, 0)
+        self.rot_mode = _Segmented([(tx("Off"), "off"), (tx("Every day"), "days"), (tx("Each time Anki opens"), "launch")],
+                                   self._rot_mode_val)
+        grid.addWidget(self.rot_mode, 0, 1, Qt.AlignmentFlag.AlignLeft)
+
+        self.rot_days_row = QWidget()
+        dr = QHBoxLayout(self.rot_days_row)
+        dr.setContentsMargins(4, 0, 0, 0)
+        dr.setSpacing(0)
+        # a stepper: − [3 days] +, the number can be typed too
+        self.rot_days = QSpinBox()
+        self.rot_days.setObjectName("hmStepVal")
+        self.rot_days.setRange(1, 60)
+        self.rot_days.setValue(int(c["theme_rotation_days"]))
+        self.rot_days.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.rot_days.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rot_days.setFixedSize(62, _Segmented.HEIGHT)
+        self.rot_days_less, self.rot_days_more = QPushButton("\u2212"), QPushButton("+")
+        for b, pos, step in ((self.rot_days_less, "first", -1), (self.rot_days_more, "last", 1)):
+            b.setProperty("hmSeg", pos)
+            b.setProperty("hmStep", True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setFixedSize(28, _Segmented.HEIGHT)
+            b.setAutoDefault(False)
+            b.setAutoRepeat(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, st=step: self.rot_days.setValue(self.rot_days.value() + st))
+        dr.addWidget(self.rot_days_less)
+        dr.addWidget(self.rot_days)
+        dr.addWidget(self.rot_days_more)
+        grid.addWidget(self.rot_days_row, 0, 2, Qt.AlignmentFlag.AlignLeft)
+
+        self.rot_pool_label = QLabel(tx("Themes"))
+        self.rot_pool = _Segmented([(tx("Photo themes"), "photo"), (tx("All themes"), "all"), (tx("Chosen"), "chosen")],
+                                   self._rot_pool_val)
+        grid.addWidget(self.rot_pool_label, 1, 0, Qt.AlignmentFlag.AlignRight)
+        grid.addWidget(self.rot_pool, 1, 1, 1, 2, Qt.AlignmentFlag.AlignLeft)
+        grid.setColumnStretch(3, 1)
+        v.addLayout(grid)
+        self._rot_start = (self._rot_mode_val, self.rot_days.value(), self._rot_pool_val,
+                           tuple(self._rot_chosen), self._theme_key)
+
+        def labels():
+            n = self.rot_days.value()
+            self.rot_days.setSuffix(tx(" day") if n == 1 else tx(" days"))
+            self.rot_days_less.setEnabled(n > self.rot_days.minimum())
+            self.rot_days_more.setEnabled(n < self.rot_days.maximum())
+            self.rot_mode.set_label("days", tx("Every day") if n == 1 else tx("Every {n} days", n=n))
+            self.rot_pool.set_label("chosen", tx("Chosen ({n})", n=len(self._rot_chosen)) if self._rot_chosen else tx("Choose…"))
+
+        def shown():
+            self.rot_days_row.setVisible(self._rot_mode_val == "days")
+            on = self._rot_mode_val != "off"
+            self.rot_pool_label.setVisible(on)
+            self.rot_pool.setVisible(on)
+
+        def mode_picked(val):
+            self._rot_mode_val = val
+            shown()
+
+        def pool_picked(val):
+            if val == "chosen":
+                dlg = _RotationPicker(self, self._rot_chosen or
+                                      [k for k, t in themes.THEMES.items() if t.get("photo")], self._night)
+                if dlg.exec():
+                    self._rot_chosen = list(dlg.chosen)
+                elif not self._rot_chosen:          # nothing chosen yet: stay where it was
+                    self.rot_pool.set_value(self._rot_pool_val)
+                    return
+            self._rot_pool_val = val
+            labels()
+
+        self.rot_mode.picked.connect(mode_picked)
+        self.rot_pool.picked.connect(pool_picked)
+        self.rot_days.valueChanged.connect(lambda *_a: labels())
+        labels()
+        shown()
+        return v
 
     def _colors_fold(self, colors_group):
         wrap = QWidget()
@@ -2501,8 +4544,8 @@ class HeatmapSettingsDialog(QDialog):
         btn.setCheckable(True)
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         btn.setArrowType(Qt.ArrowType.RightArrow)
-        btn.setText("Customize colors")
-        btn.setToolTip("Change any color. Changing one switches the theme to My colors.")
+        btn.setText(tx("Customize colors"))
+        btn.setToolTip(tx("Change any color. Changing one switches the theme to My colors."))
         v.addWidget(btn)
         v.addWidget(colors_group)
         colors_group.setVisible(False)
@@ -2518,7 +4561,15 @@ class HeatmapSettingsDialog(QDialog):
         return wrap
 
     def _pick_theme(self, key):
+        if photo_packs.removable(key) and not photo_packs.removable(self._theme_key):
+            self._look_before = {"heatmap_theme": self._theme_key, "background_source": self.bg_source.currentData(),
+                                 "background_enabled": self.chk_bg_enabled.isChecked()}
         self._theme_key = key
+        if hasattr(self, "_show_credit"):
+            self._show_credit()
+        if getattr(self, "_mac_wanted", None):      # picked something else instead
+            self._mac_wanted = None
+            self._mac_row_update()
         for card in self._theme_cards:
             card.set_selected(card.key == key)
         vals = self._saved_colors if key == themes.CUSTOM else themes.colors(key, self._night)
@@ -2547,18 +4598,19 @@ class HeatmapSettingsDialog(QDialog):
         widget = QWidget()
         layout = QVBoxLayout()
 
-        heatmap_group = QGroupBox("Heatmap Settings")
+        heatmap_group = _group("Heatmap settings")
         hm_layout = QVBoxLayout()
 
         combo_layout = QHBoxLayout()
-        combo_layout.addWidget(QLabel("Default Mode:"))
+        combo_layout.addWidget(QLabel(tx("Default mode:")))
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Activity Volume", "volume")
-        self.mode_combo.addItem("Retention Rate", "retention")
-        self.mode_combo.addItem("Review Speed", "score")
-        self.mode_combo.addItem("Time Studied", "time")
-        self.mode_combo.addItem("New Cards", "new_cards")
-        self.mode_combo.addItem("Focus", "focus")
+        self.mode_combo.addItem(tx("Activity volume"), "volume")
+        self.mode_combo.addItem(tx("Retention rate"), "retention")
+        self.mode_combo.addItem(tx("Review speed"), "score")
+        self.mode_combo.addItem(tx("Time studied"), "time")
+        self.mode_combo.addItem(tx("New cards"), "new_cards")
+        self.mode_combo.addItem(tx("Focus"), "focus")
+        self.mode_combo.addItem(tx("Journal"), "journal")
         # every view is listed, so saving never resets the one you last picked
         self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(self.cfg.get('display_mode', 'volume'))))
         combo_layout.addWidget(self.mode_combo)
@@ -2566,39 +4618,60 @@ class HeatmapSettingsDialog(QDialog):
         hm_layout.addLayout(combo_layout)
 
         avg_layout = QHBoxLayout()
-        avg_layout.addWidget(QLabel("Average Period:"))
+        avg_layout.addWidget(QLabel(tx("Average period:")))
         self.avg_combo = QComboBox()
-        self.avg_combo.addItem("Past Week", "week")
-        self.avg_combo.addItem("Past Month", "month")
-        self.avg_combo.addItem("Past Year", "year")
-        self.avg_combo.addItem("All Time", "all")
+        self.avg_combo.addItem(tx("Past week"), "week")
+        self.avg_combo.addItem(tx("Past month"), "month")
+        self.avg_combo.addItem(tx("Past year"), "year")
+        self.avg_combo.addItem(tx("All time"), "all")
+        self.avg_combo.addItem(tx("Since a date"), "custom")
         current_avg = self.cfg.get('avg_period', 'year')
-        avg_idx = {"week": 0, "month": 1, "year": 2, "all": 3}.get(current_avg, 2)
+        avg_idx = {"week": 0, "month": 1, "year": 2, "all": 3, "custom": 4}.get(current_avg, 2)
         self.avg_combo.setCurrentIndex(avg_idx)
         avg_layout.addWidget(self.avg_combo)
+        self.avg_start = QDateEdit()
+        self.avg_start.setCalendarPopup(True)
+        self.avg_start.setDisplayFormat({"en": "MMM d, yyyy", "de": "dd.MM.yyyy", "zh": "yyyy-MM-dd"}.get(lang.code, "dd/MM/yyyy"))
+        self.avg_start.setMaximumDate(QDate.currentDate())
+        start = _avg_start(self.cfg, date.today())
+        self.avg_start.setDate(QDate(start.year, start.month, start.day))
+        avg_layout.addWidget(self.avg_start)
+        self.avg_combo.currentIndexChanged.connect(
+            lambda *_a: self.avg_start.setVisible(self.avg_combo.currentData() == "custom"))
+        self.avg_start.setVisible(current_avg == "custom")
         avg_layout.addStretch()
         hm_layout.addLayout(avg_layout)
 
         weeks_layout = QHBoxLayout()
-        weeks_lbl = QLabel("Weeks ahead:")
+        weeks_lbl = QLabel(tx("Weeks ahead:"))
         weeks_layout.addWidget(weeks_lbl)
         self.weeks_ahead_spin = QSpinBox()
         self.weeks_ahead_spin.setRange(0, 52)
         self.weeks_ahead_spin.setValue(_weeks_ahead(self.cfg))
-        self.weeks_ahead_spin.setSuffix(" wks")
+        self.weeks_ahead_spin.setSuffix(tx(" wks"))
         self.weeks_ahead_spin.setFixedWidth(75)
         weeks_layout.addWidget(self.weeks_ahead_spin)
         weeks_layout.addStretch()
         hm_layout.addLayout(weeks_layout)
-        self.chk_sep_months = QCheckBox("Separate months")
+        wstart_layout = QHBoxLayout()
+        wstart_layout.addWidget(QLabel(tx("Week starts on:")))
+        self.week_start_combo = QComboBox()
+        self.week_start_combo.addItem(tx("Sunday"), "sun")
+        self.week_start_combo.addItem(tx("Monday"), "mon")
+        self.week_start_combo.setCurrentIndex(1 if self.cfg.get("week_start") == "mon" else 0)
+        wstart_layout.addWidget(self.week_start_combo)
+        wstart_layout.addStretch()
+        hm_layout.addLayout(wstart_layout)
+        self.chk_sep_months = QCheckBox(tx("Separate months"))
         self.chk_sep_months.setChecked(bool(self.cfg.get("separate_months", False)))
         hm_layout.addWidget(self.chk_sep_months)
-        self.chk_forecast_shading = QCheckBox("Shade forecast by cards due")
+        self.chk_forecast_shading = QCheckBox(tx("Shade forecast by cards due"))
         self.chk_forecast_shading.setChecked(bool(self.cfg.get("forecast_shading", False)))
         _ThemeCard.shade = self.chk_forecast_shading.isChecked()
 
         def shading(on):
-            _ThemeCard.shade = on
+            _ThemeCard.shade = on or getattr(self, "fc_mode_combo", None) is None or \
+                self.fc_mode_combo.currentData() != "fsrs"
             for card in getattr(self, "_theme_cards", ()):
                 card.update()
         self.chk_forecast_shading.toggled.connect(shading)
@@ -2607,20 +4680,20 @@ class HeatmapSettingsDialog(QDialog):
         heatmap_group.setLayout(hm_layout)
         layout.addWidget(heatmap_group)
 
-        stats_group = QGroupBox("Stats Bar")
+        stats_group = _group("Stats bar")
         stats_layout = QVBoxLayout()
 
-        self.chk_show_stats_bar = QCheckBox("Show stats bar")
-        self.chk_show_stats_bar.setToolTip("Toggle visibility of the stats numerics row (DUE, DONE, SPEED, etc.) above the heatmap.")
+        self.chk_show_stats_bar = QCheckBox(tx("Show stats bar"))
+        self.chk_show_stats_bar.setToolTip(tx("Toggle visibility of the stats numerics row (DUE, DONE, SPEED, etc.) above the heatmap."))
         self.chk_show_stats_bar.setChecked(self.cfg.get("show_stats_bar", True))
         stats_layout.addWidget(self.chk_show_stats_bar)
 
         streak_layout = QHBoxLayout()
-        streak_layout.addWidget(QLabel("Streak section displays:"))
+        streak_layout.addWidget(QLabel(tx("Streak section displays:")))
         self.streak_combo = QComboBox()
-        self.streak_combo.addItem("Current Streak", "streak")
-        self.streak_combo.addItem("% Days Studied (Past Week)", "pct_week")
-        self.streak_combo.addItem("% Days Studied (Past Month)", "pct_month")
+        self.streak_combo.addItem(tx("Current streak"), "streak")
+        self.streak_combo.addItem(tx("% days studied (past week)"), "pct_week")
+        self.streak_combo.addItem(tx("% days studied (past month)"), "pct_month")
         current_streak = self.cfg.get('streak_display', 'streak')
         streak_idx = {"streak": 0, "pct_week": 1, "pct_month": 2}.get(current_streak, 0)
         self.streak_combo.setCurrentIndex(streak_idx)
@@ -2631,11 +4704,11 @@ class HeatmapSettingsDialog(QDialog):
         stats_group.setLayout(stats_layout)
         layout.addWidget(stats_group)
 
-        threshold_group = QGroupBox("Thresholds")
+        threshold_group = _group("Thresholds")
         th_layout = QVBoxLayout()
 
         ret_layout = QHBoxLayout()
-        ret_layout.addWidget(QLabel("Retention Range (%):"))
+        ret_layout.addWidget(QLabel(tx("Retention range (%):")))
         self.ret_min_input = QSpinBox()
         self.ret_min_input.setRange(0, 100)
         self.ret_min_input.setValue(int(self.cfg.get('retention_min', 75)))
@@ -2648,13 +4721,13 @@ class HeatmapSettingsDialog(QDialog):
         ret_layout.addStretch()
         th_layout.addLayout(ret_layout)
 
-        self.chk_exclude_new_retention = QCheckBox("Exclude new cards from retention on their first day")
-        self.chk_exclude_new_retention.setToolTip("When enabled, cards introduced as new will not count towards retention on the day they were first studied. They will count normally on subsequent days.")
+        self.chk_exclude_new_retention = QCheckBox(tx("Count only graduated cards in retention"))
+        self.chk_exclude_new_retention.setToolTip(tx("Leaves cards out of your retention until they graduate from their learning steps."))
         self.chk_exclude_new_retention.setChecked(self.cfg.get("exclude_new_cards_from_retention", False))
         th_layout.addWidget(self.chk_exclude_new_retention)
 
         speed_layout = QHBoxLayout()
-        speed_layout.addWidget(QLabel("Speed Range (sec):"))
+        speed_layout.addWidget(QLabel(tx("Speed range (sec):")))
         self.speed_min_input = QDoubleSpinBox()
         self.speed_min_input.setRange(0.1, 60.0)
         self.speed_min_input.setSingleStep(0.5)
@@ -2671,18 +4744,18 @@ class HeatmapSettingsDialog(QDialog):
 
         # --- Idle card exclusion ---
         idle_row = QHBoxLayout()
-        self.chk_exclude_idle = QCheckBox("Exclude idle cards from time stats (idled >")
+        self.chk_exclude_idle = QCheckBox(tx("Exclude idle cards from time stats (idled >"))
         self.chk_exclude_idle.setToolTip(
-            "When enabled, reviews where you spent more than the threshold (e.g. walked away) "
+            tx("When enabled, reviews where you spent more than the threshold (e.g. walked away) "
             "are dropped from every time-based figure — the Time/Card average, the total study "
             "time, and the time heatmap and time graphs — so idle time doesn't skew them. "
-            "Review counts and retention are unaffected."
+            "Review counts and retention are unaffected.")
         )
         self.chk_exclude_idle.setChecked(self.cfg.get("exclude_idle_cards", True))
         idle_row.addWidget(self.chk_exclude_idle)
         self.idle_threshold_spin = QSpinBox()
         self.idle_threshold_spin.setRange(5, 600)
-        self.idle_threshold_spin.setSuffix(" sec)")
+        self.idle_threshold_spin.setSuffix(tx(" sec)"))
         self.idle_threshold_spin.setValue(int(self.cfg.get("idle_threshold_secs", 60)))
         self.idle_threshold_spin.setEnabled(self.chk_exclude_idle.isChecked())
         self.chk_exclude_idle.toggled.connect(self.idle_threshold_spin.setEnabled)
@@ -2694,17 +4767,17 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(threshold_group)
 
         # Deck Filter Settings
-        filter_group = QGroupBox("Deck Filter")
+        filter_group = _group("Deck filter")
         filter_layout = QVBoxLayout()
 
         # Overview settings
-        self.chk_show_overview = QCheckBox("Show heatmap on overview screen")
-        self.chk_show_overview.setToolTip("Display the heatmap on the screen before studying a deck.")
+        self.chk_show_overview = QCheckBox(tx("Show heatmap on overview screen"))
+        self.chk_show_overview.setToolTip(tx("Display the heatmap on the screen before studying a deck."))
         self.chk_show_overview.setChecked(self.cfg.get("show_overview_heatmap", True))
         filter_layout.addWidget(self.chk_show_overview)
 
-        self.chk_overview_filter = QCheckBox("Filter to current deck on overview")
-        self.chk_overview_filter.setToolTip("When enabled, only shows reviews from the selected deck and its sub-decks.")
+        self.chk_overview_filter = QCheckBox(tx("Filter to current deck on overview"))
+        self.chk_overview_filter.setToolTip(tx("When enabled, only shows reviews from the selected deck and its sub-decks."))
         self.chk_overview_filter.setChecked(self.cfg.get("overview_filter_current_deck", True))
         filter_layout.addWidget(self.chk_overview_filter)
 
@@ -2713,12 +4786,12 @@ class HeatmapSettingsDialog(QDialog):
 
         filter_layout.addSpacing(10)
 
-        self.chk_deck_filter = QCheckBox("Enable deck filtering on main heatmap")
-        self.chk_deck_filter.setToolTip("Filter the main deck browser heatmap to only show selected decks.")
+        self.chk_deck_filter = QCheckBox(tx("Enable deck filtering on main heatmap"))
+        self.chk_deck_filter.setToolTip(tx("Filter the main deck browser heatmap to only show selected decks."))
         self.chk_deck_filter.setChecked(self.cfg.get("heatmap_deck_filter_enabled", False))
         filter_layout.addWidget(self.chk_deck_filter)
 
-        filter_layout.addWidget(QLabel("Select decks to include:"))
+        filter_layout.addWidget(QLabel(tx("Select decks to include:")))
 
         # Deck list in scroll area
         scroll = QScrollArea()
@@ -2742,7 +4815,7 @@ class HeatmapSettingsDialog(QDialog):
                 self.deck_checkboxes[d_id] = chk
                 self.deck_list_layout.addWidget(chk)
         except:
-            self.deck_list_layout.addWidget(QLabel("Unable to load decks."))
+            self.deck_list_layout.addWidget(QLabel(tx("Unable to load decks.")))
 
         self.deck_list_layout.addStretch()
         scroll_widget.setLayout(self.deck_list_layout)
@@ -2751,9 +4824,9 @@ class HeatmapSettingsDialog(QDialog):
 
         # Select All / Deselect All
         btn_layout = QHBoxLayout()
-        select_all_btn = QPushButton("Select All")
+        select_all_btn = QPushButton(tx("Select all"))
         select_all_btn.clicked.connect(lambda: self._set_all_deck_checks(True))
-        deselect_all_btn = QPushButton("Deselect All")
+        deselect_all_btn = QPushButton(tx("Deselect all"))
         deselect_all_btn.clicked.connect(lambda: self._set_all_deck_checks(False))
         btn_layout.addWidget(select_all_btn)
         btn_layout.addWidget(deselect_all_btn)
@@ -2771,18 +4844,18 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(filter_group)
 
         # Retention Deck Scope — retention % from a specific deck, other stats from all
-        ret_scope_group = QGroupBox("Retention Deck Scope")
+        ret_scope_group = _group("Retention deck scope")
         ret_scope_layout = QVBoxLayout()
 
-        self.chk_retention_scope = QCheckBox("Calculate retention from specific decks only")
+        self.chk_retention_scope = QCheckBox(tx("Calculate retention from specific decks only"))
         self.chk_retention_scope.setToolTip(
-            "When enabled, the retention percentage is calculated only from the decks "
+            tx("When enabled, the retention percentage is calculated only from the decks "
             "selected below (and their sub-decks). Reviews, study time, and new-card counts "
-            "still reflect all of your studying — only the retention line is scoped.")
+            "still reflect all of your studying — only the retention line is scoped."))
         self.chk_retention_scope.setChecked(self.cfg.get("retention_deck_scope_enabled", False))
         ret_scope_layout.addWidget(self.chk_retention_scope)
 
-        ret_scope_layout.addWidget(QLabel("Retention is measured from these decks:"))
+        ret_scope_layout.addWidget(QLabel(tx("Retention is measured from these decks:")))
 
         ret_scroll = QScrollArea()
         ret_scroll.setWidgetResizable(True)
@@ -2805,7 +4878,7 @@ class HeatmapSettingsDialog(QDialog):
                 self.retention_deck_checkboxes[d_id] = chk
                 self.retention_deck_list_layout.addWidget(chk)
         except:
-            self.retention_deck_list_layout.addWidget(QLabel("Unable to load decks."))
+            self.retention_deck_list_layout.addWidget(QLabel(tx("Unable to load decks.")))
 
         self.retention_deck_list_layout.addStretch()
         ret_scroll_widget.setLayout(self.retention_deck_list_layout)
@@ -2813,9 +4886,9 @@ class HeatmapSettingsDialog(QDialog):
         ret_scope_layout.addWidget(ret_scroll)
 
         ret_btn_layout = QHBoxLayout()
-        ret_select_all_btn = QPushButton("Select All")
+        ret_select_all_btn = QPushButton(tx("Select all"))
         ret_select_all_btn.clicked.connect(lambda: self._set_all_retention_deck_checks(True))
-        ret_deselect_all_btn = QPushButton("Deselect All")
+        ret_deselect_all_btn = QPushButton(tx("Deselect all"))
         ret_deselect_all_btn.clicked.connect(lambda: self._set_all_retention_deck_checks(False))
         ret_btn_layout.addWidget(ret_select_all_btn)
         ret_btn_layout.addWidget(ret_deselect_all_btn)
@@ -2842,9 +4915,20 @@ class HeatmapSettingsDialog(QDialog):
         return scroll
 
     def create_reminders_tab(self):
-        """Reminders: the pill under your decks that rolls through these, in this order."""
+        """Reminders: the pill under your decks that rolls through these, in this order.
+        Only with the modern deck theme (it looks out of place on Anki's own deck list)."""
         w = QWidget()
-        v = QVBoxLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        off = QLabel(tx("Needs the modern deck theme, above."))
+        off.setObjectName("hmPageSub")
+        off.setContentsMargins(6, 2, 0, 0)
+        outer.addWidget(off)
+        body = QWidget()
+        body.setObjectName("hmCardBody")
+        outer.addWidget(body)
+        v = QVBoxLayout(body)
         v.setContentsMargins(4, 4, 4, 4)
         v.setSpacing(4)
 
@@ -2857,20 +4941,20 @@ class HeatmapSettingsDialog(QDialog):
             return c
 
         self.notice_more = {}
-        self.notice_more["notice_sync"] = check("notice_sync", "Cards not synced yet, and when you last synced")
-        self.chk_time_pill.setToolTip("How long today's cards will take. It needs Time Left (Time Left & Focus).")
+        self.notice_more["notice_sync"] = check("notice_sync", tx("Cards not synced yet, and when you last synced"))
+        self.chk_time_pill.setToolTip(tx("How long today's cards will take. It needs Time left (Time & focus)."))
         v.addWidget(self.chk_time_pill)
         self.chk_time_pill.setEnabled(self.chk_time_enabled.isChecked())
         self.chk_time_enabled.toggled.connect(self.chk_time_pill.setEnabled)
 
-        self.notice_more["notice_milestone"] = check("notice_milestone", "Streak milestones, on the day you reach them")
-        self.chk_exam_countdown = check("exam_countdown", "Your next exam")
+        self.notice_more["notice_milestone"] = check("notice_milestone", tx("Streak milestones, on the day you reach them"))
+        self.chk_exam_countdown = check("exam_countdown", tx("Your next exam"))
         ahead_row = QHBoxLayout()
         ahead_row.setContentsMargins(22, 0, 0, 2)
-        ahead_row.addWidget(QLabel("Show it from"))
+        ahead_row.addWidget(QLabel(tx("Show it from")))
         self.exam_countdown_days = QSpinBox()
         self.exam_countdown_days.setRange(1, 120)
-        self.exam_countdown_days.setSuffix(" days before")
+        self.exam_countdown_days.setSuffix(tx(" days before"))
         self.exam_countdown_days.setValue(int(self.cfg.get("exam_countdown_days", 14) or 14))
         ahead_row.addWidget(self.exam_countdown_days)
         ahead_row.addStretch()
@@ -2878,41 +4962,47 @@ class HeatmapSettingsDialog(QDialog):
         self.exam_countdown_days.setEnabled(self.chk_exam_countdown.isChecked())
         self.chk_exam_countdown.toggled.connect(self.exam_countdown_days.setEnabled)
 
-        self.chk_notice_backlog = check("notice_backlog", "Overdue cards", "When 20 or more review cards are past their due date.")
-        self.notice_more["notice_learning"] = check("notice_learning", "Learning cards still coming back today",
-                                                    "Once nothing else is due.")
-        self.chk_notice_tomorrow = check("notice_tomorrow", "Tomorrow's reviews, in the evening")
-        self.chk_notice_streak = check("notice_streak", "Your streak, in the evening if you haven't studied")
-        self.notice_more["notice_last_week"] = check("notice_last_week", "Last week, on Mondays")
-        self.notice_more["notice_this_week"] = check("notice_this_week", "This week against last week",
-                                                     "From Wednesday, when it's 15% or more above or below.")
-        v.addStretch()
+        self.chk_notice_backlog = check("notice_backlog", tx("Overdue cards"), tx("When 20 or more review cards are past their due date."))
+        self.notice_more["notice_learning"] = check("notice_learning", tx("Learning cards still coming back today"),
+                                                    tx("Once nothing else is due."))
+        self.chk_notice_tomorrow = check("notice_tomorrow", tx("Tomorrow's reviews, in the evening"))
+        self.chk_notice_streak = check("notice_streak", tx("Your streak, in the evening if you haven't studied"))
+        self.notice_more["notice_last_week"] = check("notice_last_week", tx("Last week, on Mondays"))
+        self.notice_more["notice_this_week"] = check("notice_this_week", tx("This week against last week"),
+                                                     tx("From Wednesday, when it's 15% or more above or below."))
+        outer.addStretch()
+
+        def modern(on):
+            body.setEnabled(on)
+            off.setVisible(not on)
+        self.chk_modern.toggled.connect(modern)
+        modern(self.chk_modern.isChecked())
         return w
 
     def create_appearance_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
 
-        heatmap_group = QGroupBox("Heatmap")
+        heatmap_group = _group("Heatmap")
         hm_layout = QVBoxLayout()
 
-        self.chk_glass = QCheckBox("Enable Glass Effect")
+        self.chk_glass = QCheckBox(tx("Enable glass effect"))
         self.chk_glass.setChecked(self.cfg.get("enable_glass", True))
         hm_layout.addWidget(self.chk_glass)
 
         shape_row = QHBoxLayout()
-        shape_row.addWidget(QLabel("Cell Shape:"))
+        shape_row.addWidget(QLabel(tx("Cell shape:")))
         self.cell_shape_combo = QComboBox()
-        self.cell_shape_combo.addItem("Square", "square")
-        self.cell_shape_combo.addItem("Rounded", "rounded")
-        self.cell_shape_combo.addItem("Circle", "circle")
+        self.cell_shape_combo.addItem(tx("Square"), "square")
+        self.cell_shape_combo.addItem(tx("Rounded"), "rounded")
+        self.cell_shape_combo.addItem(tx("Circle"), "circle")
         self.cell_shape_combo.setCurrentIndex(max(0, self.cell_shape_combo.findData(_cell_shape(self.cfg))))
         shape_row.addWidget(self.cell_shape_combo)
         shape_row.addStretch()
         hm_layout.addLayout(shape_row)
 
         hw_row = QHBoxLayout()
-        hw_row.addWidget(QLabel("Width:"))
+        hw_row.addWidget(QLabel(tx("Width:")))
         self.heatmap_width_slider = QSlider(Qt.Orientation.Horizontal)
         self.heatmap_width_slider.setRange(540, 900)
         self.heatmap_width_slider.setSingleStep(10)
@@ -2926,19 +5016,45 @@ class HeatmapSettingsDialog(QDialog):
         hm_layout.addLayout(hw_row)
 
         anim_row = QHBoxLayout()
-        anim_row.addWidget(QLabel("Animations:"))
+        anim_row.addWidget(QLabel(tx("Animations:")))
         self.animations_combo = QComboBox()
-        self.animations_combo.addItem("Follow system", "system")
-        self.animations_combo.addItem("Always", "on")
-        self.animations_combo.addItem("Off", "off")
-        self.animations_combo.setToolTip("Follow system: off when your computer is set to reduce motion.")
+        self.animations_combo.addItem(tx("Follow system"), "system")
+        self.animations_combo.addItem(tx("Always"), "on")
+        self.animations_combo.addItem(tx("Off"), "off")
+        self.animations_combo.setToolTip(tx("Follow system: off when your computer is set to reduce motion."))
         self.animations_combo.setCurrentIndex(max(0, self.animations_combo.findData(self.cfg.get("animations", "system"))))
         anim_row.addWidget(self.animations_combo)
         anim_row.addStretch()
         hm_layout.addLayout(anim_row)
 
-        self.chk_low_power = QCheckBox("Low-power mode")
-        self.chk_low_power.setToolTip("For slower computers: no blur and no animations.")
+        from . import card_milestones as _cm
+        from .settings_layout import StepPills
+        self.chk_card_milestones = QCheckBox(tx("Cards reviewed today"))
+        self.chk_card_milestones.setChecked(bool(self.cfg.get("card_milestones", True)))
+        hm_layout.addWidget(self.chk_card_milestones)
+        self.milestone_pills = StepPills(_cm.count_steps(self.cfg), 1, 100000)
+        self.milestone_pills.setToolTip(tx("Card counts that get a notification."))
+
+        self.chk_deck_progress = QCheckBox(tx("Deck progress"))
+        self.chk_deck_progress.setChecked(bool(self.cfg.get("deck_progress", True)))
+        hm_layout.addWidget(self.chk_deck_progress)
+        self.progress_pills = StepPills(_cm.prog_steps(self.cfg), 1, 99, "%")
+        self.progress_pills.setToolTip(tx("Shares of today's cards in a deck that get a notification."))
+
+        self.chk_best_notify = QCheckBox(tx("New best day"))
+        self.chk_best_notify.setChecked(_cm._best_on(self.cfg, "best_day_notify"))
+        self.chk_session_wrap = QCheckBox(tx("Session summary"))
+        self.chk_session_wrap.setChecked(bool(self.cfg.get("session_wrap", True)))
+        self.chk_best_mark = QCheckBox(tx("Mark new best days"))
+        self.chk_best_mark.setChecked(_cm._best_on(self.cfg, "best_day_mark"))
+
+        self.chk_streak_marks = QCheckBox(tx("Mark streak milestones"))
+        self.chk_streak_marks.setToolTip(tx("A gold glow on the heatmap every 100 days of a streak and each full year."))
+        self.chk_streak_marks.setChecked(bool(self.cfg.get("streak_marks", True)))
+        hm_layout.addWidget(self.chk_streak_marks)
+
+        self.chk_low_power = QCheckBox(tx("Low-power mode"))
+        self.chk_low_power.setToolTip(tx("For slower computers: no blur and no animations."))
         self._low_power_auto = lowpower.chosen(self.cfg.get("low_power")) if self.cfg.get("low_power") is None else None
         self.chk_low_power.setChecked(lowpower.chosen(self.cfg.get("low_power")))
         hm_layout.addWidget(self.chk_low_power)
@@ -2946,7 +5062,7 @@ class HeatmapSettingsDialog(QDialog):
         self.animations_combo.setEnabled(not self.chk_low_power.isChecked())
 
         slider_layout = QHBoxLayout()
-        slider_layout.addWidget(QLabel("Glass Opacity:"))
+        slider_layout.addWidget(QLabel(tx("Glass opacity:")))
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.opacity_slider.setRange(0, 100)
         current_opacity = int(self.cfg.get('glass_opacity', 0.4) * 100)
@@ -2958,89 +5074,37 @@ class HeatmapSettingsDialog(QDialog):
         slider_layout.addWidget(self.opacity_label)
         hm_layout.addLayout(slider_layout)
 
-        self.chk_replace = QCheckBox("Hide Anki default stats")
-        self.chk_replace.setToolTip("Hides the default 'Studied X cards in Y minutes' message.")
+        blur_layout = QHBoxLayout()
+        blur_layout.addWidget(QLabel(tx("Glass blur:")))
+        self.blur_slider = QSlider(Qt.Orientation.Horizontal)
+        self.blur_slider.setRange(0, lowpower.GLASS_BLUR_MAX)
+        self.blur_slider.setValue(lowpower.glass_blur(self.cfg))
+        self.blur_label = QLabel()
+        self.blur_label.setFixedWidth(35)
+        show_blur = lambda v: self.blur_label.setText(f"{v} px" if v else tx("None"))
+        self.blur_slider.valueChanged.connect(show_blur)
+        show_blur(self.blur_slider.value())
+        blur_layout.addWidget(self.blur_slider)
+        blur_layout.addWidget(self.blur_label)
+        hm_layout.addLayout(blur_layout)
+        # low-power mode takes all blur away
+        self.chk_low_power.toggled.connect(lambda on: self.blur_slider.setEnabled(not on))
+        self.blur_slider.setEnabled(not self.chk_low_power.isChecked())
+
+        self.chk_replace = QCheckBox(tx("Hide Anki default stats"))
+        self.chk_replace.setToolTip(tx("Hides the default 'Studied X cards in Y minutes' message."))
         self.chk_replace.setChecked(self.cfg.get("replace_stats", True))
         hm_layout.addWidget(self.chk_replace)
 
         hm_layout.addSpacing(10)
 
-        # Low Activity Visibility slider (controls intensity curve)
-        intensity_layout = QHBoxLayout()
-        intensity_lbl = QLabel("Low Activity Visibility:")
-        intensity_lbl.setToolTip("Controls how visible days with fewer reviews appear.\nHigher values make low-activity days stand out more.")
-        intensity_layout.addWidget(intensity_lbl)
-        self.intensity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.intensity_slider.setToolTip("Controls how visible days with fewer reviews are")
-        self.intensity_slider.setRange(30, 100)  # 0.3 to 1.0 (inverted display)
-        current_curve = self.cfg.get('cell_intensity_curve', 0.7)
-        # Convert: lower exponent = higher visibility, so invert for slider
-        slider_val = int((1.1 - current_curve) * 100)
-        self.intensity_slider.setValue(max(30, min(100, slider_val)))
-        self.intensity_slider.valueChanged.connect(self._update_intensity_label)
-        self.intensity_label = QLabel()
-        self.intensity_label.setFixedWidth(50)
-        self._update_intensity_label(self.intensity_slider.value())
-        intensity_layout.addWidget(self.intensity_slider)
-        intensity_layout.addWidget(self.intensity_label)
-        hm_layout.addLayout(intensity_layout)
+        # Colors: Glow only (days placed by rank, quiet to busy); it can be flipped
+        self.chk_glow_invert = QCheckBox(tx("Invert glow"))
+        self.chk_glow_invert.setChecked(_glow_inverted(self.cfg))
+        hm_layout.addWidget(self.chk_glow_invert)
 
-        # Minimum Cell Opacity slider
-        min_opacity_layout = QHBoxLayout()
-        min_opacity_lbl = QLabel("Minimum Cell Opacity:")
-        min_opacity_lbl.setToolTip("Sets the minimum visibility for any day with at least one review.\nHigher values ensure even single-review days are clearly visible.")
-        min_opacity_layout.addWidget(min_opacity_lbl)
-        self.min_opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.min_opacity_slider.setToolTip("Sets the minimum opacity for any day with at least one review")
-        self.min_opacity_slider.setRange(5, 50)  # 0.05 to 0.50
-        current_min = int(self.cfg.get('cell_min_opacity', 0.05) * 100)
-        self.min_opacity_slider.setValue(max(5, min(50, current_min)))
-        self.min_opacity_slider.valueChanged.connect(self._update_min_opacity_label)
-        self.min_opacity_label = QLabel()
-        self.min_opacity_label.setFixedWidth(50)
-        self._update_min_opacity_label(self.min_opacity_slider.value())
-        min_opacity_layout.addWidget(self.min_opacity_slider)
-        min_opacity_layout.addWidget(self.min_opacity_label)
-        hm_layout.addLayout(min_opacity_layout)
-
-        # Color Gradient Mode
-        gradient_layout = QHBoxLayout()
-        gradient_lbl = QLabel("Color Gradient Mode:")
-        gradient_lbl.setToolTip("How cell colors scale with review count.\nOpacity: transparent→opaque (original).\nShade: dark→bright solid color.\nShade Inverted: bright→dark solid color.")
-        gradient_layout.addWidget(gradient_lbl)
-        self.gradient_mode_combo = QComboBox()
-        self.gradient_mode_combo.addItem("Opacity (Transparent→Opaque)", "opacity")
-        self.gradient_mode_combo.addItem("Shade (Dark→Bright)", "shade")
-        self.gradient_mode_combo.addItem("Shade Inverted (Bright→Dark)", "shade_inverted")
-        self.gradient_mode_combo.addItem("Glow (Even Spread)", "glow")
-        current_gradient = self.cfg.get('color_gradient_mode', 'opacity')
-        for i in range(self.gradient_mode_combo.count()):
-            if self.gradient_mode_combo.itemData(i) == current_gradient:
-                self.gradient_mode_combo.setCurrentIndex(i)
-                break
-        self.gradient_mode_combo.currentIndexChanged.connect(self._on_gradient_mode_changed)
-        gradient_layout.addWidget(self.gradient_mode_combo)
-        hm_layout.addLayout(gradient_layout)
-
-        # Shade Dark Factor slider (only relevant in shade modes)
-        shade_layout = QHBoxLayout()
-        shade_lbl = QLabel("Shade Minimum Brightness:")
-        shade_lbl.setToolTip("In shade mode, how dark the lowest-activity cells are.\n0% = black, 50% = half-brightness.")
-        shade_layout.addWidget(shade_lbl)
-        self.shade_slider = QSlider(Qt.Orientation.Horizontal)
-        self.shade_slider.setRange(0, 50)
-        self.shade_slider.setValue(int(self.cfg.get('shade_dark_factor', 0.15) * 100))
-        self.shade_slider.valueChanged.connect(self._update_shade_label)
-        self.shade_label = QLabel()
-        self.shade_label.setFixedWidth(35)
-        shade_layout.addWidget(self.shade_slider)
-        shade_layout.addWidget(self.shade_label)
-        hm_layout.addLayout(shade_layout)
-        self._update_shade_label(self.shade_slider.value())
-
-        # Glow Contrast slider (only relevant in Glow)
         glow_layout = QHBoxLayout()
-        glow_layout.addWidget(QLabel("Glow Contrast:"))
+        glow_layout.addWidget(QLabel(tx("Glow contrast:")))
         self.glow_slider = QSlider(Qt.Orientation.Horizontal)
         self.glow_slider.setRange(0, 100)
         self.glow_slider.setValue(int(round(float(self.cfg.get('glow_contrast', themes.GLOW_CONTRAST)) * 100)))
@@ -3050,58 +5114,54 @@ class HeatmapSettingsDialog(QDialog):
         glow_layout.addWidget(self.glow_slider)
         glow_layout.addWidget(self.glow_label)
         hm_layout.addLayout(glow_layout)
-        self._on_gradient_mode_changed(self.gradient_mode_combo.currentIndex())
-
-        # Color Scale Maximum
-        scale_max_layout = QHBoxLayout()
-        scale_max_lbl = QLabel("Color Scale Maximum:")
-        scale_max_lbl.setToolTip(
-            "Sets the review count that maps to full color intensity.\n"
-            "0 = auto (uses your highest single-day count).\n"
-            "Set a fixed value so the scale stays consistent across weeks."
-        )
-        scale_max_layout.addWidget(scale_max_lbl)
-        self.color_scale_max_spin = QSpinBox()
-        self.color_scale_max_spin.setRange(0, 9999)
-        self.color_scale_max_spin.setSingleStep(10)
-        self.color_scale_max_spin.setSpecialValueText("Auto")
-        self.color_scale_max_spin.setValue(int(self.cfg.get('color_scale_max', 0)))
-        self.color_scale_max_spin.setToolTip(
-            "0 = Auto (peak day sets the ceiling).\n"
-            "e.g. 200 → any day with ≥200 reviews shows full color."
-        )
-        scale_max_layout.addWidget(self.color_scale_max_spin)
-        scale_max_layout.addStretch()
-        hm_layout.addLayout(scale_max_layout)
-        self._on_gradient_mode_changed(self.gradient_mode_combo.currentIndex())
 
         heatmap_group.setLayout(hm_layout)
         layout.addWidget(heatmap_group)
 
-        deck_group = QGroupBox("Deck Browser")
+        deck_group = _group("Deck browser")
         deck_layout = QVBoxLayout()
 
-        self.chk_modern = QCheckBox("Enable Modern Deck Theme")
+        self.chk_modern = QCheckBox(tx("Enable modern deck theme"))
         self.chk_modern.setChecked(self.cfg.get("modern_deck_theme", True))
         deck_layout.addWidget(self.chk_modern)
+
+        # Home layout (its own card on the Deck list page)
+        # Elemental's language: Anki's own, or one picked here (read when Anki starts)
+        self.language_combo = QComboBox()
+        self.language_combo.addItem(tx("Same as Anki"), "")
+        self.language_combo.addItem("English", "en")
+        for lang_code, lang_name in lang.LANGS.items():
+            self.language_combo.addItem(lang_name, lang_code)
+        self.language_combo.setCurrentIndex(max(0, self.language_combo.findData(self.cfg.get("language") or "")))
+        self.home_layout_combo = QComboBox()
+        self.home_layout_combo.addItems([tx("Classic"), tx("Aether")])
+        self.home_layout_combo.setCurrentIndex(1 if self.cfg.get("home_layout") in ("aether", "calm") else 0)
+        self.chk_home_greet = QCheckBox(tx("Greeting above the decks"))
+        self.chk_home_greet.setChecked(self.cfg.get("home_greeting", True))
+        self.greet_name = QLineEdit(str(self.cfg.get("greeting_name", "") or ""))
+        self.greet_name.setPlaceholderText(tx("Optional"))
+        self.greet_name.setMaxLength(40)
+        self.greet_name.setFixedWidth(180)
+        self.chk_greet_line = QCheckBox(tx("Short messages under the greeting"))
+        self.chk_greet_line.setChecked(bool(self.cfg.get("greeting_line", True)))
 
         sub_layout = QVBoxLayout()
         sub_layout.setContentsMargins(20, 0, 0, 0)
 
-        self.chk_deck_glass = QCheckBox("Liquid Glass Background")
+        self.chk_deck_glass = QCheckBox(tx("Liquid glass background"))
         self.chk_deck_glass.setChecked(self.cfg.get("enable_deck_glass", True))
         sub_layout.addWidget(self.chk_deck_glass)
 
-        self.chk_ratio = QCheckBox("Activity Ratio Ring")
+        self.chk_ratio = QCheckBox(tx("Activity ratio ring"))
         self.chk_ratio.setChecked(self.cfg.get("show_deck_ratio", True))
         sub_layout.addWidget(self.chk_ratio)
 
-        self.chk_count_pills = QCheckBox("Count pills")
+        self.chk_count_pills = QCheckBox(tx("Count pills"))
         self.chk_count_pills.setChecked(self.cfg.get("deck_count_pills", True))
         sub_layout.addWidget(self.chk_count_pills)
 
         width_row = QHBoxLayout()
-        width_row.addWidget(QLabel("Width:"))
+        width_row.addWidget(QLabel(tx("Width:")))
         self.deck_width_slider = QSlider(Qt.Orientation.Horizontal)
         self.deck_width_slider.setRange(400, 900)
         self.deck_width_slider.setValue(self.cfg.get("deck_list_width", 540))
@@ -3116,7 +5176,7 @@ class HeatmapSettingsDialog(QDialog):
 
         deck_layout.addLayout(sub_layout)
 
-        self.chk_home_dark = QCheckBox("Always dark")
+        self.chk_home_dark = QCheckBox(tx("Always dark"))
         self.chk_home_dark.setChecked(self.cfg.get("home_always_dark", False))
         deck_layout.addWidget(self.chk_home_dark)
 
@@ -3134,14 +5194,14 @@ class HeatmapSettingsDialog(QDialog):
         deck_group.setLayout(deck_layout)
         layout.addWidget(deck_group)
 
-        text_group = QGroupBox("Text")
+        text_group = _group("Text")
         text_layout = QVBoxLayout()
 
-        self.chk_monochrome = QCheckBox("High Contrast Text (Disable Colors)")
+        self.chk_monochrome = QCheckBox(tx("High contrast text (disable colors)"))
         self.chk_monochrome.setChecked(self.cfg.get("monochrome_text", False))
         text_layout.addWidget(self.chk_monochrome)
 
-        self.chk_shadows = QCheckBox("Enable Text Shadows")
+        self.chk_shadows = QCheckBox(tx("Enable text shadows"))
         self.chk_shadows.setChecked(self.cfg.get("enable_shadows", True))
         text_layout.addWidget(self.chk_shadows)
 
@@ -3149,17 +5209,17 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(text_group)
 
         # Colors Section
-        colors_group = QGroupBox("Colors")
+        colors_group = _group("Colors")
         colors_layout = QVBoxLayout()
 
         # Card Counts
-        pill_colors = QGroupBox("Deck List")
+        pill_colors = _group("Deck list")
         pc_layout = QGridLayout()
         pill_color_defs = [
-            ("pill_new_color", "New:", "#4a90e2"),
-            ("pill_learn_color", "Learning:", "#e74c3c"),
-            ("pill_due_color", "Due:", "#f1c40f"),
-            ("filtered_deck_color", "Filtered decks:", "#20b2aa"),
+            ("pill_new_color", tx("New:"), "#4a90e2"),
+            ("pill_learn_color", tx("Learning:"), "#e74c3c"),
+            ("pill_due_color", tx("Due:"), "#f1c40f"),
+            ("filtered_deck_color", tx("Filtered decks:"), "#20b2aa"),
         ]
         for row, (key, label, default) in enumerate(pill_color_defs):
             pc_layout.addWidget(QLabel(label), row, 0)
@@ -3179,15 +5239,15 @@ class HeatmapSettingsDialog(QDialog):
         colors_layout.addWidget(pill_colors)
 
         # Heatmap Colors
-        heatmap_colors = QGroupBox("Heatmap")
+        heatmap_colors = _group("Heatmap")
         hc_layout = QGridLayout()
         color_defs = [
-            ("base_color", "Volume Color:", "#8e44ad"),
-            ("today_color", "Today Cell Border:", "#2ecc71"),
-            ("forecast_color", "Forecast Color:", "#bdc3c7"),
-            ("forecast_shade_color", "Forecast Shading:", "#20b2aa"),
-            ("empty_color", "Empty Cell (Light):", "#ebedf0"),
-            ("empty_color_night", "Empty Cell (Dark):", "#282c34"),
+            ("base_color", tx("Volume color:"), "#8e44ad"),
+            ("today_color", tx("Today cell border:"), "#2ecc71"),
+            ("forecast_color", tx("Forecast color:"), "#bdc3c7"),
+            ("forecast_shade_color", tx("Forecast shading:"), "#20b2aa"),
+            ("empty_color", tx("Empty cell (light):"), "#ebedf0"),
+            ("empty_color_night", tx("Empty cell (dark):"), "#282c34"),
         ]
         for row, (key, label, default) in enumerate(color_defs):
             hc_layout.addWidget(QLabel(label), row, 0)
@@ -3209,15 +5269,15 @@ class HeatmapSettingsDialog(QDialog):
         colors_layout.addWidget(heatmap_colors)
 
         # Graph Colors
-        graph_colors = QGroupBox("Graph Lines")
+        graph_colors = _group("Graph lines")
         gc_layout = QGridLayout()
         graph_color_defs = [
-            ("graph_reviews_color", "Reviews:", "#3498db"),
-            ("graph_time_color", "Time/Card:", "#e67e22"),
-            ("graph_time_studied_color", "Time Studied:", "#3498db"),
-            ("graph_retention_color", "Retention:", "#f1c40f"),
-            ("graph_forecast_color", "Forecast:", "#95a5a6"),
-            ("fsrs_prediction_color", "FSRS Forecast:", "#9b59b6"),
+            ("graph_reviews_color", tx("Reviews:"), "#3498db"),
+            ("graph_time_color", tx("Time/Card:"), "#e67e22"),
+            ("graph_time_studied_color", tx("Time studied:"), "#3498db"),
+            ("graph_retention_color", tx("Retention:"), "#f1c40f"),
+            ("graph_forecast_color", tx("Forecast:"), "#95a5a6"),
+            ("fsrs_prediction_color", tx("FSRS forecast:"), "#9b59b6"),
         ]
         for row, (key, label, default) in enumerate(graph_color_defs):
             gc_layout.addWidget(QLabel(label), row, 0)
@@ -3242,18 +5302,35 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(colors_group)
 
         # ── Custom Heatmap Modes ──────────────────────────────────────────────
-        custom_modes_group = QGroupBox("Custom Heatmap Modes")
+        custom_modes_group = _group("Custom heatmap modes")
         cm_layout = QVBoxLayout()
         cm_layout.setSpacing(6)
 
-        cm_note = QLabel("Enable additional color modes in the heatmap toggle bar.\n"
-                         "Both use the same gradient style as Volume (solid color, opacity or shade).")
-        cm_note.setStyleSheet("color: #7f8c8d; font-size: 10px;")
-        cm_layout.addWidget(cm_note)
+        cm_top = QHBoxLayout()
+        cm_note = QLabel(tx("Pick up to {n}. Volume is always on.", n=VIEWS_MAX))
+        cm_note.setStyleSheet("color: gray;")
+        cm_top.addWidget(cm_note)
+        cm_top.addStretch()
+        self.views_count = QLabel()
+        self.views_count.setStyleSheet("color: gray;")
+        cm_top.addWidget(self.views_count)
+        cm_layout.addLayout(cm_top)
+
+        chk_volume = QCheckBox(tx("Volume"))
+        chk_volume.setChecked(True)
+        chk_volume.setEnabled(False)
+        chk_volume.setToolTip(tx("Always on"))
+        cm_layout.addWidget(chk_volume)
+        self.chk_show_ret_mode = QCheckBox(tx("Retention"))
+        self.chk_show_ret_mode.setChecked(bool(self.cfg.get("show_mode_retention", True)))
+        cm_layout.addWidget(self.chk_show_ret_mode)
+        self.chk_show_speed_mode = QCheckBox(tx("Speed"))
+        self.chk_show_speed_mode.setChecked(bool(self.cfg.get("show_mode_speed", True)))
+        cm_layout.addWidget(self.chk_show_speed_mode)
 
         # ─ Time Studied mode ─
         time_header = QHBoxLayout()
-        self.chk_show_time_mode = QCheckBox("Show Time Studied mode")
+        self.chk_show_time_mode = QCheckBox(tx("Time studied"))
         self.chk_show_time_mode.setChecked(bool(self.cfg.get("show_mode_time", True)))
         time_header.addWidget(self.chk_show_time_mode)
         time_header.addStretch()
@@ -3261,7 +5338,7 @@ class HeatmapSettingsDialog(QDialog):
 
         time_detail = QHBoxLayout()
         time_detail.setContentsMargins(20, 0, 0, 0)
-        time_detail.addWidget(QLabel("Color:"))
+        time_detail.addWidget(QLabel(tx("Color:")))
         self.time_color_input = QLineEdit()
         self.time_color_input.setText(self.cfg.get("custom_time_color", "#e67e22"))
         self.time_color_input.setFixedWidth(80)
@@ -3276,19 +5353,19 @@ class HeatmapSettingsDialog(QDialog):
         self.color_btns["custom_time_color"] = time_color_btn
         time_detail.addWidget(time_color_btn)
         time_detail.addSpacing(12)
-        time_detail.addWidget(QLabel("Scale max (min):"))
+        time_detail.addWidget(QLabel(tx("Scale max (min):")))
         self.time_scale_spin = QSpinBox()
         self.time_scale_spin.setRange(0, 9999)
-        self.time_scale_spin.setSpecialValueText("Auto")
+        self.time_scale_spin.setSpecialValueText(tx("Auto"))
         self.time_scale_spin.setValue(int(self.cfg.get("color_scale_max_time", 0)))
-        self.time_scale_spin.setToolTip("0 = auto (peak day sets the ceiling). Otherwise minutes studied = full color.")
+        self.time_scale_spin.setToolTip(tx("0 = auto (peak day sets the ceiling). Otherwise minutes studied = full color."))
         time_detail.addWidget(self.time_scale_spin)
         time_detail.addStretch()
         cm_layout.addLayout(time_detail)
 
         # ─ New Cards mode ─
         nc_header = QHBoxLayout()
-        self.chk_show_nc_mode = QCheckBox("Show New Cards mode")
+        self.chk_show_nc_mode = QCheckBox(tx("New cards"))
         self.chk_show_nc_mode.setChecked(bool(self.cfg.get("show_mode_newcards", True)))
         nc_header.addWidget(self.chk_show_nc_mode)
         nc_header.addStretch()
@@ -3296,7 +5373,7 @@ class HeatmapSettingsDialog(QDialog):
 
         nc_detail = QHBoxLayout()
         nc_detail.setContentsMargins(20, 0, 0, 0)
-        nc_detail.addWidget(QLabel("Color:"))
+        nc_detail.addWidget(QLabel(tx("Color:")))
         self.nc_color_input = QLineEdit()
         self.nc_color_input.setText(self.cfg.get("custom_newcards_color", "#27ae60"))
         self.nc_color_input.setFixedWidth(80)
@@ -3311,25 +5388,82 @@ class HeatmapSettingsDialog(QDialog):
         self.color_btns["custom_newcards_color"] = nc_color_btn
         nc_detail.addWidget(nc_color_btn)
         nc_detail.addSpacing(12)
-        nc_detail.addWidget(QLabel("Scale max (cards):"))
+        nc_detail.addWidget(QLabel(tx("Scale max (cards):")))
         self.nc_scale_spin = QSpinBox()
         self.nc_scale_spin.setRange(0, 9999)
-        self.nc_scale_spin.setSpecialValueText("Auto")
+        self.nc_scale_spin.setSpecialValueText(tx("Auto"))
         self.nc_scale_spin.setValue(int(self.cfg.get("color_scale_max_newcards", 0)))
-        self.nc_scale_spin.setToolTip("0 = auto (peak day sets the ceiling). Otherwise N new cards = full color.")
+        self.nc_scale_spin.setToolTip(tx("0 = auto (peak day sets the ceiling). Otherwise N new cards = full color."))
         nc_detail.addWidget(self.nc_scale_spin)
         nc_detail.addStretch()
         cm_layout.addLayout(nc_detail)
 
         # ─ Focus mode ─
-        self.chk_show_focus_mode = QCheckBox("Show Focus mode (daily focus score)")
+        self.chk_show_focus_mode = QCheckBox(tx("Focus"))
         self.chk_show_focus_mode.setToolTip(
-            "Colors each day by the share of cards answered within one standard deviation\n"
+            tx("Colors each day by the share of cards answered within one standard deviation\n"
             "of that card's usual time (each card has its own spread). A new card's first view\n"
             "gets two standard deviations of your new-card times, since you're reading it.\n"
-            "Needs Time Left (Settings → Time Left).")
+            "Needs Time Left (Settings → Time Left)."))
         self.chk_show_focus_mode.setChecked(bool(self.cfg.get("show_mode_focus", True)))
         cm_layout.addWidget(self.chk_show_focus_mode)
+
+        # ─ Journal mode ─
+        self.chk_show_journal_mode = QCheckBox(tx("Journal"))
+        self.chk_show_journal_mode.setChecked(bool(self.cfg.get("show_mode_journal", False)))
+        cm_layout.addWidget(self.chk_show_journal_mode)
+        j_detail = QHBoxLayout()
+        j_detail.setContentsMargins(20, 0, 0, 0)
+        j_detail.addWidget(QLabel(tx("Color:")))
+        self.journal_color_input = QLineEdit()
+        self.journal_color_input.setText(self.cfg.get("journal_color", "#1d9e75"))
+        self.journal_color_input.setFixedWidth(80)
+        self.journal_color_input.textChanged.connect(lambda t: self.on_color_hex_changed("journal_color", t))
+        self.color_inputs["journal_color"] = self.journal_color_input
+        j_detail.addWidget(self.journal_color_input)
+        j_color_btn = QPushButton()
+        j_color_btn.setFixedSize(24, 24)
+        j_color_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        j_color_btn.setStyleSheet(f"background-color: {self.cfg.get('journal_color', '#1d9e75')}; border:1px solid #bdc3c7; border-radius:4px;")
+        j_color_btn.clicked.connect(lambda: self.pick_graph_color("journal_color"))
+        self.color_btns["journal_color"] = j_color_btn
+        j_detail.addWidget(j_color_btn)
+        j_detail.addStretch()
+        cm_layout.addLayout(j_detail)
+        j_scope = QHBoxLayout()
+        j_scope.setContentsMargins(20, 0, 0, 0)
+        j_scope.addWidget(QLabel(tx("Finished reviews and new cards in:")))
+        self.journal_deck_combo = QComboBox()
+        self.journal_deck_combo.addItem(tx("All decks"), 0)
+        try:
+            for d in sorted(mw.col.decks.all_names_and_ids(), key=lambda d: d.name.lower()):
+                if not mw.col.decks.is_filtered(d.id):
+                    self.journal_deck_combo.addItem(d.name.replace("::", " › "), d.id)
+        except Exception:
+            pass
+        self.journal_deck_combo.setCurrentIndex(max(0, self.journal_deck_combo.findData(int(self.cfg.get("journal_deck", 0) or 0))))
+        j_scope.addWidget(self.journal_deck_combo)
+        j_scope.addStretch()
+        cm_layout.addLayout(j_scope)
+
+        # at most VIEWS_MAX views, Volume included: when full, the others can't be turned on
+        self._view_checks = [self.chk_show_ret_mode, self.chk_show_speed_mode, self.chk_show_time_mode,
+                             self.chk_show_nc_mode, self.chk_show_focus_mode, self.chk_show_journal_mode]
+
+        def views_changed(*_a):
+            n = 1 + sum(c.isChecked() for c in self._view_checks)
+            self.views_count.setText(tx("{n} of {of}", n=n, of=VIEWS_MAX))
+            for c in self._view_checks:
+                full = n >= VIEWS_MAX and not c.isChecked()
+                c.setEnabled(not full)
+                c.setProperty("hmFullTip", full)
+        # an older config with more on than fit: keep the first ones, as the heatmap does
+        on = [c for c in self._view_checks if c.isChecked()]
+        for c in on[VIEWS_MAX - 1:]:
+            c.setChecked(False)
+        for c in self._view_checks:
+            c.toggled.connect(views_changed)
+        views_changed()
 
         custom_modes_group.setLayout(cm_layout)
         layout.addWidget(custom_modes_group)
@@ -3347,23 +5481,23 @@ class HeatmapSettingsDialog(QDialog):
         widget = QWidget()
         layout = QVBoxLayout()
 
-        gb = QGroupBox("Graph Panel")
+        gb = _group("Graph panel")
         gl = QVBoxLayout()
 
-        self.chk_show_graph = QCheckBox("Show Bottom Graph Panel")
+        self.chk_show_graph = QCheckBox(tx("Show bottom graph panel"))
         self.chk_show_graph.setChecked(self.cfg.get("show_graph", True))
         gl.addWidget(self.chk_show_graph)
 
-        gl.addWidget(QLabel("Active Metrics:"))
+        gl.addWidget(QLabel(tx("Active metrics:")))
 
         metrics_layout = QVBoxLayout()
         metrics_layout.setContentsMargins(20, 0, 0, 0)
 
-        self.chk_rev = QCheckBox("Review Count")
-        self.chk_time = QCheckBox("Time/Card")
-        self.chk_time_studied = QCheckBox("Time Studied")
-        self.chk_ret = QCheckBox("Retention %")
-        self.chk_fut = QCheckBox("Forecast")
+        self.chk_rev = QCheckBox(tx("Review count"))
+        self.chk_time = QCheckBox(tx("Time/card"))
+        self.chk_time_studied = QCheckBox(tx("Time studied"))
+        self.chk_ret = QCheckBox(tx("Retention %"))
+        self.chk_fut = QCheckBox(tx("Forecast"))
 
         active = self.cfg.get("active_graphs_v14", [])
         self.chk_rev.setChecked("reviews" in active)
@@ -3372,7 +5506,7 @@ class HeatmapSettingsDialog(QDialog):
         self.chk_ret.setChecked("retention" in active)
         self.chk_fut.setChecked("forecast" in active)
 
-        self.chk_rev_rolling = QCheckBox("Rolling Average")
+        self.chk_rev_rolling = QCheckBox(tx("Rolling average"))
         self.chk_rev_rolling.setChecked(self.cfg.get("reviews_rolling_avg", False))
         self.chk_rev_rolling.setEnabled(self.chk_rev.isChecked())
         self.chk_rev.toggled.connect(self.chk_rev_rolling.setEnabled)
@@ -3380,7 +5514,7 @@ class HeatmapSettingsDialog(QDialog):
         self.rev_rolling_period = QSpinBox()
         self.rev_rolling_period.setRange(2, 30)
         self.rev_rolling_period.setValue(self.cfg.get("reviews_rolling_avg_period", 7))
-        self.rev_rolling_period.setSuffix(" days")
+        self.rev_rolling_period.setSuffix(tx(" days"))
         self.rev_rolling_period.setEnabled(self.chk_rev.isChecked() and self.chk_rev_rolling.isChecked())
         self.chk_rev.toggled.connect(lambda on: self.rev_rolling_period.setEnabled(on and self.chk_rev_rolling.isChecked()))
         self.chk_rev_rolling.toggled.connect(lambda on: self.rev_rolling_period.setEnabled(on and self.chk_rev.isChecked()))
@@ -3397,7 +5531,7 @@ class HeatmapSettingsDialog(QDialog):
 
         def _make_rolling_row(parent_chk, cfg_on_key, cfg_period_key):
             """Return (checkbox, spinbox, sub_layout) for a rolling-average sub-row."""
-            chk = QCheckBox("Rolling Average")
+            chk = QCheckBox(tx("Rolling average"))
             chk.setChecked(self.cfg.get(cfg_on_key, False))
             chk.setEnabled(parent_chk.isChecked())
             parent_chk.toggled.connect(chk.setEnabled)
@@ -3405,7 +5539,7 @@ class HeatmapSettingsDialog(QDialog):
             spin = QSpinBox()
             spin.setRange(2, 30)
             spin.setValue(self.cfg.get(cfg_period_key, 7))
-            spin.setSuffix(" days")
+            spin.setSuffix(tx(" days"))
             spin.setEnabled(parent_chk.isChecked() and chk.isChecked())
             parent_chk.toggled.connect(lambda on, c=chk, s=spin: s.setEnabled(on and c.isChecked()))
             chk.toggled.connect(lambda on, p=parent_chk, s=spin: s.setEnabled(on and p.isChecked()))
@@ -3443,7 +5577,7 @@ class HeatmapSettingsDialog(QDialog):
 
         gl.addLayout(metrics_layout)
 
-        self.chk_exam_markers = QCheckBox("Show Exam Date Markers")
+        self.chk_exam_markers = QCheckBox(tx("Show exam date markers"))
         self.chk_exam_markers.setChecked(self.cfg.get("show_exam_markers", True))
         gl.addWidget(self.chk_exam_markers)
 
@@ -3451,7 +5585,7 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(gb)
 
         # FSRS Forecast Simulation Settings (matches Anki's FSRS Simulator)
-        fsrs_group = QGroupBox("FSRS Forecast Simulation")
+        fsrs_group = _group("FSRS forecast simulation")
         fsrs_layout = QVBoxLayout()
 
         # Check FSRS status and get parameters
@@ -3464,25 +5598,27 @@ class HeatmapSettingsDialog(QDialog):
         except:
             pass
 
-        # Enable checkbox
-        self.chk_fsrs_enabled = QCheckBox("Enable FSRS Smart Prediction")
-        self.chk_fsrs_enabled.setChecked(self.cfg.get("fsrs_simulation_enabled", False))
-        self.chk_fsrs_enabled.setEnabled(fsrs_available)
+        # What future days show: the cards already due on them, or the FSRS forecast
+        self._fsrs_available = fsrs_available
+        self.fc_mode_combo = QComboBox()
+        self.fc_mode_combo.addItem(tx("Cards due"), "due")
+        self.fc_mode_combo.addItem(tx("FSRS forecast"), "fsrs")
+        self.fc_mode_combo.setCurrentIndex(
+            1 if fsrs_available and self.cfg.get("fsrs_simulation_enabled", False) else 0)
         if not fsrs_available:
-            self.chk_fsrs_enabled.setToolTip("FSRS must be enabled in Anki Preferences → Scheduling")
-        fsrs_layout.addWidget(self.chk_fsrs_enabled)
+            self.fc_mode_combo.setToolTip(tx("The FSRS forecast needs FSRS on in Anki's deck options."))
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel(tx("Show:")))
+        mode_row.addWidget(self.fc_mode_combo)
+        fsrs_layout.addLayout(mode_row)
 
-        # Status indicator with FSRS params info
-        status = QLabel()
+        # Under it: what Cards due counts, or which FSRS parameters the forecast uses
+        self.fc_status = status = QLabel()
         if fsrs_available:
-            if fsrs_weights:
-                status.setText("Using your optimized FSRS parameters")
-            else:
-                status.setText("FSRS enabled (using default parameters)")
-            status.setStyleSheet("color: #27ae60; font-size: 10px;")
+            self._fc_fsrs_note = (tx("Using your optimized FSRS parameters") if fsrs_weights
+                                  else tx("Using the default FSRS parameters"))
         else:
-            status.setText("FSRS not enabled in Anki Preferences")
-            status.setStyleSheet("color: #e74c3c; font-size: 10px;")
+            self._fc_fsrs_note = tx("FSRS is off in Anki's deck options")
         fsrs_layout.addWidget(status)
 
         # Main settings
@@ -3491,7 +5627,7 @@ class HeatmapSettingsDialog(QDialog):
 
         # Days to simulate
         days_row = QHBoxLayout()
-        days_row.addWidget(QLabel("Days to simulate:"))
+        days_row.addWidget(QLabel(tx("Days to simulate:")))
         self.fsrs_days_spin = QSpinBox()
         self.fsrs_days_spin.setRange(7, 365)
         self.fsrs_days_spin.setValue(self.cfg.get("fsrs_simulation_days", 90))
@@ -3501,7 +5637,7 @@ class HeatmapSettingsDialog(QDialog):
 
         # Desired retention slider
         ret_row = QHBoxLayout()
-        ret_row.addWidget(QLabel("Desired retention:"))
+        ret_row.addWidget(QLabel(tx("Desired retention:")))
         self.fsrs_ret_slider = QSlider(Qt.Orientation.Horizontal)
         self.fsrs_ret_slider.setRange(70, 99)
         self.fsrs_ret_slider.setValue(int(self.cfg.get("fsrs_simulation_retention", 0.9) * 100))
@@ -3516,7 +5652,7 @@ class HeatmapSettingsDialog(QDialog):
 
         # New cards per day (flat rate fed directly to the FSRS simulator)
         new_cards_row = QHBoxLayout()
-        new_cards_row.addWidget(QLabel("New cards/day:"))
+        new_cards_row.addWidget(QLabel(tx("New cards/day:")))
         self.fsrs_new_cards_spin = QSpinBox()
         self.fsrs_new_cards_spin.setRange(0, 9999)
         # Migrate from old per-weekday config: use the highest weekday value as the flat rate
@@ -3531,12 +5667,12 @@ class HeatmapSettingsDialog(QDialog):
             flat_val = legacy_flat
         self.fsrs_new_cards_spin.setValue(flat_val)
         self.fsrs_new_cards_spin.setToolTip(
-            "New cards you add on each chosen day, in the FSRS forecast.\n"
-            "Set to 0 to forecast only your existing scheduled cards."
+            tx("New cards you add on each chosen day, in the FSRS forecast.\n"
+            "Set to 0 to forecast only your existing scheduled cards.")
         )
         new_cards_row.addWidget(self.fsrs_new_cards_spin)
         new_cards_row.addSpacing(6)
-        new_cards_row.addWidget(QLabel("on"))
+        new_cards_row.addWidget(QLabel(tx("on|the days new cards are added")))
         new_cards_row.addSpacing(4)
         chosen = forecast_band.clean_days(self.cfg.get("fsrs_new_card_days", forecast_band.ALL_DAYS))
         self.fsrs_day_buttons = []
@@ -3548,8 +5684,9 @@ class HeatmapSettingsDialog(QDialog):
             b.setCheckable(True)
             b.setChecked(wd in chosen)
             b.setAutoDefault(False)
-            b.setToolTip("Add new cards on " + ["Mondays", "Tuesdays", "Wednesdays", "Thursdays",
-                                               "Fridays", "Saturdays", "Sundays"][wd])
+            b.setToolTip(tx(("Add new cards on Mondays", "Add new cards on Tuesdays", "Add new cards on Wednesdays",
+                             "Add new cards on Thursdays", "Add new cards on Fridays", "Add new cards on Saturdays",
+                             "Add new cards on Sundays")[wd]))
             self.fsrs_day_buttons.append(b)
             days_row.addWidget(b)
         new_cards_row.addLayout(days_row)
@@ -3557,10 +5694,10 @@ class HeatmapSettingsDialog(QDialog):
         settings_layout.addLayout(new_cards_row)
 
         match_row = QHBoxLayout()
-        match_btn = QPushButton(f"Match my last {forecast_band.MATCH_WEEKS} weeks")
+        self.fsrs_match_btn = match_btn = QPushButton(tx("Match my last {n} weeks", n=forecast_band.MATCH_WEEKS))
         match_btn.setAutoDefault(False)
-        match_btn.setToolTip("Fill in the days you usually add new cards on, and how many,\n"
-                             "from the forecast deck's last few weeks.")
+        match_btn.setToolTip(tx("Fill in the days you usually add new cards on, and how many,\n"
+                             "from the forecast deck's last few weeks."))
         match_btn.clicked.connect(self._match_new_card_days)
         match_row.addWidget(match_btn)
         self.fsrs_match_label = QLabel("")
@@ -3571,20 +5708,20 @@ class HeatmapSettingsDialog(QDialog):
 
         # Confidence band
         band_row = QHBoxLayout()
-        self.chk_fsrs_band = QCheckBox("Show a confidence band")
+        self.chk_fsrs_band = QCheckBox(tx("Show a confidence band"))
         self.chk_fsrs_band.setChecked(bool(self.cfg.get("fsrs_band_enabled", False)))
         self.chk_fsrs_band.setToolTip(
-            "A shaded range around the forecast, in standard deviations from your own data:\n"
-            f"how far your new cards strayed from the plan over the last {forecast_band.BAND_WEEKS} weeks (wider above\n"
+            tx("A shaded range around the forecast, in standard deviations from your own data:\n"
+            "how far your new cards strayed from the plan over the last {n} weeks (wider above\n"
             "the line, since an extra batch adds a lot), and how far past forecasts were off,\n"
             "rebuilt from your review history at first, then from the add-on's saved forecasts.\n"
             "Tested on past months, ±1 SD held about 2 in 3 days and ±2 SD about 6 in 7.\n"
-            "It can't foresee breaks, exam weeks or starting a new block."
+            "It can't foresee breaks, exam weeks or starting a new block.", n=forecast_band.BAND_WEEKS)
         )
         band_row.addWidget(self.chk_fsrs_band)
         self.fsrs_band_combo = QComboBox()
-        self.fsrs_band_combo.addItem("±1 SD (about 2 in 3 days)", 1)
-        self.fsrs_band_combo.addItem("±2 SD (about 6 in 7 days)", 2)
+        self.fsrs_band_combo.addItem(tx("±1 SD (about 2 in 3 days)"), 1)
+        self.fsrs_band_combo.addItem(tx("±2 SD (about 6 in 7 days)"), 2)
         self.fsrs_band_combo.setCurrentIndex(1 if int(self.cfg.get("fsrs_band_sd", 1) or 1) >= 2 else 0)
         self.fsrs_band_combo.setEnabled(self.chk_fsrs_band.isChecked())
         self.chk_fsrs_band.toggled.connect(self.fsrs_band_combo.setEnabled)
@@ -3594,7 +5731,7 @@ class HeatmapSettingsDialog(QDialog):
 
         # Maximum reviews/day
         max_rev_row = QHBoxLayout()
-        max_rev_row.addWidget(QLabel("Maximum reviews/day:"))
+        max_rev_row.addWidget(QLabel(tx("Maximum reviews/day:")))
         self.fsrs_max_rev_spin = QSpinBox()
         self.fsrs_max_rev_spin.setRange(1, 9999)
         self.fsrs_max_rev_spin.setValue(self.cfg.get("fsrs_simulation_max_reviews", 9999))
@@ -3604,16 +5741,28 @@ class HeatmapSettingsDialog(QDialog):
 
         fsrs_layout.addLayout(settings_layout)
 
-        # Advanced Settings (collapsible)
-        self.adv_group = QGroupBox("Advanced Settings")
+        # Advanced settings: a fold, like Customize colors (a checkable group's box
+        # doesn't show under the window's style sheet)
+        self.adv_group = QToolButton()
+        self.adv_group.setObjectName("hmFold")
         self.adv_group.setCheckable(True)
-        self.adv_group.setChecked(self.cfg.get("fsrs_advanced_expanded", False))
+        self.adv_group.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.adv_group.setText(tx("Advanced settings"))
+        self._adv_body = adv_body = QWidget()
+        adv_body.setObjectName("hmCardBody")
         adv_layout = QVBoxLayout()
-        adv_layout.setContentsMargins(10, 5, 10, 5)
+        adv_layout.setContentsMargins(16, 2, 0, 4)
+
+        def _adv_fold(on):
+            adv_body.setVisible(on)
+            self.adv_group.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+        self.adv_group.toggled.connect(_adv_fold)
+        self.adv_group.setChecked(bool(self.cfg.get("fsrs_advanced_expanded", False)))
+        _adv_fold(self.adv_group.isChecked())
 
         # Maximum interval
         max_ivl_row = QHBoxLayout()
-        max_ivl_row.addWidget(QLabel("Maximum interval (days):"))
+        max_ivl_row.addWidget(QLabel(tx("Maximum interval (days):")))
         self.fsrs_max_ivl_spin = QSpinBox()
         self.fsrs_max_ivl_spin.setRange(1, 36500)
         self.fsrs_max_ivl_spin.setValue(self.cfg.get("fsrs_simulation_max_interval", 36500))
@@ -3623,33 +5772,33 @@ class HeatmapSettingsDialog(QDialog):
 
         # Learning steps
         learn_row = QHBoxLayout()
-        learn_row.addWidget(QLabel("Learning step count:"))
+        learn_row.addWidget(QLabel(tx("Learning step count:")))
         self.fsrs_learn_spin = QSpinBox()
         self.fsrs_learn_spin.setRange(1, 10)
         self.fsrs_learn_spin.setValue(self.cfg.get("fsrs_learning_steps", 2))
-        self.fsrs_learn_spin.setToolTip("Number of learning reviews before graduation")
+        self.fsrs_learn_spin.setToolTip(tx("Number of learning reviews before graduation"))
         learn_row.addWidget(self.fsrs_learn_spin)
         learn_row.addStretch()
         adv_layout.addLayout(learn_row)
 
         # Relearning steps
         relearn_row = QHBoxLayout()
-        relearn_row.addWidget(QLabel("Relearning step count:"))
+        relearn_row.addWidget(QLabel(tx("Relearning step count:")))
         self.fsrs_relearn_spin = QSpinBox()
         self.fsrs_relearn_spin.setRange(1, 10)
         self.fsrs_relearn_spin.setValue(self.cfg.get("fsrs_relearning_steps", 1))
-        self.fsrs_relearn_spin.setToolTip("Number of relearning reviews after a lapse")
+        self.fsrs_relearn_spin.setToolTip(tx("Number of relearning reviews after a lapse"))
         relearn_row.addWidget(self.fsrs_relearn_spin)
         relearn_row.addStretch()
         adv_layout.addLayout(relearn_row)
 
         # Overhead calibration checkbox
-        self.chk_fsrs_overhead = QCheckBox("Count learning and relearning steps")
+        self.chk_fsrs_overhead = QCheckBox(tx("Count learning and relearning steps"))
         self.chk_fsrs_overhead.setChecked(self.cfg.get("fsrs_simulate_overhead", True))
         self.chk_fsrs_overhead.setToolTip(
-            "Counts every answer, as the heatmap and graph do: the learning steps of new cards\n"
+            tx("Counts every answer, as the heatmap and graph do: the learning steps of new cards\n"
             "and the relearning steps after a lapse, from your own last weeks of reviews.\n"
-            "Off: only reviews of cards already learned, as in Anki's FSRS simulator."
+            "Off: only reviews of cards already learned, as in Anki's FSRS simulator.")
         )
         adv_layout.addWidget(self.chk_fsrs_overhead)
 
@@ -3668,52 +5817,52 @@ class HeatmapSettingsDialog(QDialog):
             except:
                 _lapse_rate = None
                 _relearn_fail_rate = None
-            _lr_str  = f"{_lapse_rate:.1%}"        if _lapse_rate        is not None else "n/a"
-            _rfr_str = f"{_relearn_fail_rate:.1%}" if _relearn_fail_rate is not None else "n/a"
+            _lr_str  = lang.dec(f"{_lapse_rate:.1%}")        if _lapse_rate        is not None else tx("n/a")
+            _rfr_str = lang.dec(f"{_relearn_fail_rate:.1%}") if _relearn_fail_rate is not None else tx("n/a")
             try:
                 _rollover = mw.col.conf.get('rollover', 4)
                 _today = datetime.datetime.fromtimestamp(time.time() - _rollover * 3600).date()
                 _profile = forecast_band.learning_profile(mw.col, None, _today, _rollover, 0)
-                _learn_str = f"{sum(_profile):.1f}" if sum(_profile) else "n/a"
+                _learn_str = lang.dec(f"{sum(_profile):.1f}") if sum(_profile) else tx("n/a")
             except Exception:
                 _learn_str = "n/a"
-            return (f"  Observed: lapse rate {_lr_str}  ·  relearn fail rate {_rfr_str}"
-                    f"  ·  {_learn_str} learning answers per new card")
+            return tx("  Observed: lapse rate {lapse}  ·  relearn fail rate {relearn}  ·  {learn} learning answers per new card",
+                      lapse=_lr_str, relearn=_rfr_str, learn=_learn_str)
 
-        lapse_info = QLabel("  Observed: …")
+        lapse_info = QLabel(tx("  Observed: …"))
         _when_first_shown(lapse_info, lambda: lapse_info.setText(observed_text()))
         lapse_info.setStyleSheet("color: #7f8c8d; font-size: 10px;")
         adv_layout.addWidget(lapse_info)
 
         # Separator
         sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("color: #555;")
+        sep.setObjectName("hmRule")
+        adv_layout.addSpacing(4)
         adv_layout.addWidget(sep)
 
         # Custom FSRS weights section
-        weights_header = QLabel("FSRS Parameters")
+        weights_header = QLabel(tx("FSRS parameters"))
         weights_header.setStyleSheet("font-weight: bold; margin-top: 5px;")
         adv_layout.addWidget(weights_header)
 
         # Show auto-detected weights
         if fsrs_weights:
-            auto_label = QLabel(f"From Deck Options: [{', '.join(f'{w:.4f}' for w in fsrs_weights[:5])}...]")
+            auto_label = QLabel(tx("From Deck Options: {values}", values=f"[{', '.join(f'{w:.4f}' for w in fsrs_weights[:5])}...]"))
             auto_label.setStyleSheet("color: #7f8c8d; font-size: 9px;")
-            auto_label.setToolTip(f"The forecast deck's preset:\n{', '.join(f'{w:.4f}' for w in fsrs_weights)}")
+            auto_label.setToolTip(tx("The forecast deck's preset:") + "\n" + ", ".join(f"{w:.4f}" for w in fsrs_weights))
             adv_layout.addWidget(auto_label)
 
         # Use custom weights checkbox
-        self.chk_custom_weights = QCheckBox("Use custom FSRS parameters")
+        self.chk_custom_weights = QCheckBox(tx("Use custom FSRS parameters"))
         self.chk_custom_weights.setChecked(self.cfg.get("fsrs_use_custom_weights", False))
-        self.chk_custom_weights.setToolTip("Enter your own FSRS weights instead of using deck config")
+        self.chk_custom_weights.setToolTip(tx("Enter your own FSRS weights instead of using deck config"))
         adv_layout.addWidget(self.chk_custom_weights)
 
         # Custom weights input
         weights_input_layout = QVBoxLayout()
         weights_input_layout.setContentsMargins(20, 0, 0, 0)
 
-        weights_hint = QLabel("Paste weights from Deck Options → FSRS parameters:")
+        weights_hint = QLabel(tx("Paste weights from deck options → FSRS parameters:"))
         weights_hint.setStyleSheet("color: #7f8c8d; font-size: 9px;")
         weights_input_layout.addWidget(weights_hint)
 
@@ -3721,37 +5870,38 @@ class HeatmapSettingsDialog(QDialog):
         self.fsrs_weights_input.setPlaceholderText("e.g., 0.4, 0.6, 2.4, 5.8, 4.93, 0.94, 0.86, 0.01, 1.49, ...")
         self.fsrs_weights_input.setText(self.cfg.get("fsrs_custom_weights", ""))
         self.fsrs_weights_input.setToolTip(
-            "Enter 17 to 21 comma-separated numbers.\n"
+            tx("Enter 17 to 21 comma-separated numbers.\n"
             "Copy from: Deck Options → FSRS parameters\n"
-            "Example: 0.4, 0.6, 2.4, 5.8, 4.93, 0.94, 0.86, 0.01, 1.49, 0.14, 0.94, 2.18, 0.05, 0.34, 1.26, 0.29, 2.61"
+            "Example: 0.4, 0.6, 2.4, 5.8, 4.93, 0.94, 0.86, 0.01, 1.49, 0.14, 0.94, 2.18, 0.05, 0.34, 1.26, 0.29, 2.61")
         )
         weights_input_layout.addWidget(self.fsrs_weights_input)
 
         # Copy from deck button
         copy_btn_row = QHBoxLayout()
-        self.fsrs_copy_weights_btn = QPushButton("Copy from forecast deck")
+        self.fsrs_copy_weights_btn = QPushButton(tx("Copy from forecast deck"))
         self.fsrs_copy_weights_btn.clicked.connect(self._copy_deck_weights)
-        self.fsrs_copy_weights_btn.setToolTip("Copy the parameters from the Forecast Deck's preset in Deck Options.")
+        self.fsrs_copy_weights_btn.setToolTip(tx("Copy the parameters from the Forecast Deck's preset in Deck Options."))
         copy_btn_row.addWidget(self.fsrs_copy_weights_btn)
         copy_btn_row.addStretch()
         weights_input_layout.addLayout(copy_btn_row)
 
         adv_layout.addLayout(weights_input_layout)
 
-        self.adv_group.setLayout(adv_layout)
+        adv_body.setLayout(adv_layout)
         fsrs_layout.addWidget(self.adv_group)
+        fsrs_layout.addWidget(adv_body)
 
         fsrs_group.setLayout(fsrs_layout)
         layout.addWidget(fsrs_group)
 
         # Forecast Deck Selector
-        forecast_group = QGroupBox("Forecast Deck")
+        forecast_group = _group("Forecast deck")
         fc_layout = QVBoxLayout()
 
         deck_row = QHBoxLayout()
-        deck_row.addWidget(QLabel("Deck:"))
+        deck_row.addWidget(QLabel(tx("Deck:")))
         self.fsrs_deck_combo = QComboBox()
-        self.fsrs_deck_combo.addItem("Most recent deck (auto)", 0)
+        self.fsrs_deck_combo.addItem(tx("Most recent deck (auto)"), 0)
         if mw.col:
             for deck in sorted(mw.col.decks.all(), key=lambda d: d['name']):
                 self.fsrs_deck_combo.addItem(deck['name'], deck['id'])
@@ -3760,20 +5910,24 @@ class HeatmapSettingsDialog(QDialog):
             if self.fsrs_deck_combo.itemData(i) == saved_deck:
                 self.fsrs_deck_combo.setCurrentIndex(i)
                 break
-        self.fsrs_deck_combo.setToolTip("Select deck for forecast. 'Most recent' automatically uses the deck you last studied.")
+        self.fsrs_deck_combo.setToolTip(tx("Select deck for forecast. 'Most recent' automatically uses the deck you last studied."))
+        self.fsrs_deck_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.fsrs_deck_combo.setMinimumContentsLength(28)
         deck_row.addWidget(self.fsrs_deck_combo)
         deck_row.addStretch()
         fc_layout.addLayout(deck_row)
 
+        validate_btn = QPushButton(tx("Check forecast against history…"))
+        self.validate_btn = validate_btn
+        validate_btn.setToolTip(tx("How close the forecast came to what you actually reviewed."))
+        validate_btn.clicked.connect(self._open_backtest_dialog)
+        vrow = QHBoxLayout()
+        vrow.addWidget(validate_btn)
+        vrow.addStretch()
+        fc_layout.addLayout(vrow)
+
         forecast_group.setLayout(fc_layout)
         layout.addWidget(forecast_group)
-
-        validate_btn = QPushButton("Validate Forecast with Historical Data…")
-        self.validate_btn = validate_btn
-        validate_btn.setToolTip(
-            "Compare FSRS predictions against your actual review history to check model accuracy.")
-        validate_btn.clicked.connect(self._open_backtest_dialog)
-        layout.addWidget(validate_btn)
 
         layout.addStretch()
         widget.setLayout(layout)
@@ -3785,8 +5939,18 @@ class HeatmapSettingsDialog(QDialog):
         return scroll
 
     def _open_backtest_dialog(self):
-        dlg = BacktestDialog(self)
-        dlg.exec()
+        """The forecast check for the deck chosen above ("Most recent": the deck you last
+        studied, as the forecast picks it)."""
+        if not mw.col:
+            return
+        from . import forecast_check
+        did = int(self.fsrs_deck_combo.currentData() or 0)
+        if not did:
+            try:
+                did = int(FastEngine()._get_most_recent_deck() or 0)
+            except Exception:
+                did = 0
+        forecast_check.open_dialog(self, did, self.fsrs_learn_spin.value(), self.fsrs_relearn_spin.value())
 
     def _match_new_card_days(self):
         """Set the new-card count and days from the forecast deck's last few weeks."""
@@ -3805,18 +5969,18 @@ class HeatmapSettingsDialog(QDialog):
             counts = forecast_band.weekday_counts(mw.col, dids, today, rollover, forecast_band.MATCH_WEEKS)
         except Exception:
             traceback.print_exc()
-            self.fsrs_match_label.setText("Couldn't read your review history.")
+            self.fsrs_match_label.setText(tx("Couldn't read your review history."))
             return
         per_day, days = forecast_band.match(counts)
         if per_day == 0:
-            self.fsrs_match_label.setText(f"No new cards in the last {forecast_band.MATCH_WEEKS} weeks.")
+            self.fsrs_match_label.setText(tx("No new cards in the last {n} weeks.", n=forecast_band.MATCH_WEEKS))
             return
         self.fsrs_new_cards_spin.setValue(per_day)
         for wd, b in enumerate(self.fsrs_day_buttons):
             b.setChecked(wd in days)
         avg = " · ".join(f"{forecast_band.WEEKDAYS[w]} {round(sum(v) / len(v))}"
                          for w, v in counts.items() if v)
-        self.fsrs_match_label.setText(f"Average new cards: {avg}")
+        self.fsrs_match_label.setText(tx("Average new cards: {list}", list=avg))
 
     def _update_fsrs_ret_label(self, value):
         self.fsrs_ret_label.setText(f"{value}%")
@@ -3838,8 +6002,8 @@ class HeatmapSettingsDialog(QDialog):
         did = self._fsrs_weights_deck()
         weights = _saved_fsrs_weights(did)
         if not weights:
-            QMessageBox.warning(self, "No parameters found",
-                "This deck's preset has no optimized FSRS parameters. Optimize them in Deck Options first.")
+            QMessageBox.warning(self, tx("No parameters found"),
+                tx("This deck's preset has no optimized FSRS parameters. Optimize them in Deck Options first."))
             return
         name = ""
         try:
@@ -3848,40 +6012,12 @@ class HeatmapSettingsDialog(QDialog):
             pass
         self.fsrs_weights_input.setText(", ".join(f"{w:.4f}" for w in weights))
         self.chk_custom_weights.setChecked(True)
-        QMessageBox.information(self, "Copied",
-            f"Copied {len(weights)} FSRS parameters" + (f" from {name}." if name else "."))
+        QMessageBox.information(self, tx("Copied"),
+            tx("Copied {n} FSRS parameters from {name}.", n=len(weights), name=name) if name
+            else tx("Copied {n} FSRS parameters.", n=len(weights)))
 
     def update_opacity_label(self, value):
         self.opacity_label.setText(f"{value}%")
-
-    def _update_intensity_label(self, value):
-        # Higher slider value = lower exponent = more visible low activity
-        if value >= 80:
-            text = "High"
-        elif value >= 50:
-            text = "Medium"
-        else:
-            text = "Low"
-        self.intensity_label.setText(text)
-
-    def _update_min_opacity_label(self, value):
-        self.min_opacity_label.setText(f"{value}%")
-
-    def _update_shade_label(self, value):
-        self.shade_label.setText(f"{value}%")
-
-    def _on_gradient_mode_changed(self, index):
-        mode = self.gradient_mode_combo.itemData(index)
-        is_shade = mode in ('shade', 'shade_inverted')
-        self.shade_slider.setEnabled(is_shade)
-        self.shade_label.setEnabled(is_shade)
-        # Glow places days by rank, so these don't apply to it
-        for w in ("intensity_slider", "min_opacity_slider", "color_scale_max_spin"):
-            if hasattr(self, w):
-                getattr(self, w).setEnabled(mode != 'glow')
-        for w in ("glow_slider", "glow_label"):
-            if hasattr(self, w):
-                getattr(self, w).setEnabled(mode == 'glow')
 
     def on_color_hex_changed(self, key, text):
         if QColor.isValidColor(text) and key in self.color_btns:
@@ -3900,88 +6036,113 @@ class HeatmapSettingsDialog(QDialog):
         widget = QWidget()
         layout = QVBoxLayout()
 
-        self.chk_time_enabled = QCheckBox("Estimate time left")
+        self.chk_time_enabled = QCheckBox(tx("Estimate time left"))
         self.chk_time_enabled.setToolTip(
-            "Learns how long your cards take from your own review history and estimates how long\n"
-            "today's remaining cards will take, with a likely range. It improves itself each day.")
+            tx("Learns how long your cards take from your own review history and estimates how long\n"
+            "today's remaining cards will take, with a likely range. It improves itself each day."))
         self.chk_time_enabled.setChecked(self.cfg.get("time_estimate_enabled", False))
-        layout.addWidget(self.chk_time_enabled)
+        time_card = _group("Time Left")
+        tl = QVBoxLayout(time_card)
+        layout.addWidget(time_card)
+        tl.addWidget(self.chk_time_enabled)
 
-        group = QGroupBox("Show it")
+        group = QWidget()           # where it shows, under the switch
         g = QVBoxLayout()
-        self.chk_time_column = QCheckBox("Time column in the deck list")
+        g.setContentsMargins(24, 0, 0, 4)
+        self.chk_time_column = QCheckBox(tx("Time column in the deck list"))
         self.chk_time_column.setChecked(self.cfg.get("time_deck_column", True))
-        self.chk_time_pill = QCheckBox("Today's finish time")
+        self.chk_time_pill = QCheckBox(tx("Today's finish time"))
         self.chk_time_pill.setChecked(self.cfg.get("time_today_pill", True))
-        self.chk_time_overview = QCheckBox("On the deck overview")
+        self.chk_time_overview = QCheckBox(tx("On the deck overview"))
         self.chk_time_overview.setChecked(self.cfg.get("time_overview", True))
-        self.chk_time_desk = QCheckBox("Include the time between cards")
-        self.chk_time_desk.setToolTip("Counts the few seconds you spend between answers, so times match the clock.")
+        self.chk_time_desk = QCheckBox(tx("Include the time between cards"))
+        self.chk_time_desk.setToolTip(tx("Counts the few seconds you spend between answers, so times match the clock."))
         self.chk_time_desk.setChecked(self.cfg.get("time_desk_time", True))
         g.addWidget(self.chk_time_column)
         g.addWidget(self.chk_time_overview)
-        where = QLabel("Today's finish time under your decks is in Reminders.")
+        where = QLabel(tx("Today's finish time under your decks is in Reminders."))
         where.setObjectName("hmPageSub")
         g.addWidget(where)
         group.setLayout(g)
-        layout.addWidget(group)
-        layout.addWidget(self.chk_time_desk)
-        self.chk_away_lookup = QCheckBox("Focus score: count leaving Anki during a card as a lookup")
+        tl.addWidget(group)
+        tl.addWidget(self.chk_time_desk)
+        focus_card = _group("Focus score")
+        fl_ = QVBoxLayout(focus_card)
+        layout.addWidget(focus_card)
+        about = QLabel(tx("Your focus score is based on how long you take to answer each card. Every card is "
+                       "compared with your own history on that card, so if one takes much longer than usual, "
+                       "your score goes down. There's some room built in, so being a little slower won't "
+                       "count against you."))
+        about.setObjectName("hmPageSub")
+        about.setWordWrap(True)
+        self.focus_about = about
+        fl_.addWidget(about)
+        self.chk_away_lookup = QCheckBox(tx("Count leaving Anki during a card as a lookup"))
         self.chk_away_lookup.setToolTip(
-            "Cards where you open the editor or browser are always left out of the focus score.\n"
+            tx("Cards where you open the editor or browser are always left out of the focus score.\n"
             "Switching to another app could be a lookup or a video, so by default it still counts.\n"
-            "Tick this if you only leave Anki to look things up.")
+            "Tick this if you only leave Anki to look things up."))
         self.chk_away_lookup.setChecked(self.cfg.get("focus_away_is_lookup", False))
-        layout.addWidget(self.chk_away_lookup)
-        self.chk_reading_counts = QCheckBox("Focus score: don't count time spent reading the answer")
+        fl_.addWidget(self.chk_away_lookup)
+        self.chk_reading_counts = QCheckBox(tx("Don't count time spent reading the answer"))
         self.chk_reading_counts.setToolTip(
-            "Judges a card by how long the question side took, as long as Anki stayed in front.\n"
-            "Off by default: reading the back carefully and staring at it look the same.")
+            tx("Judges a card by how long the question side took, as long as Anki stayed in front.\n"
+            "Off by default: reading the back carefully and staring at it look the same."))
         self.chk_reading_counts.setChecked(self.cfg.get("focus_reading_counts", False))
-        layout.addWidget(self.chk_reading_counts)
+        fl_.addWidget(self.chk_reading_counts)
+        self.chk_scroll_out = QCheckBox(tx("Leave out cards I scroll"))
+        self.chk_scroll_out.setToolTip(tx("Scrolling means you're reading the card closely."))
+        self.chk_scroll_out.setChecked(self.cfg.get("focus_scroll_left_out", True))
+        fl_.addWidget(self.chk_scroll_out)
         sf = QFormLayout()
+        fl_.addLayout(sf)
         self.focus_lookup_key = QKeySequenceEdit(QKeySequence(time_left.lookup_key()))
         if hasattr(self.focus_lookup_key, "setMaximumSequenceLength"):
             self.focus_lookup_key.setMaximumSequenceLength(1)
         if hasattr(self.focus_lookup_key, "setClearButtonEnabled"):
             self.focus_lookup_key.setClearButtonEnabled(True)
         self.focus_lookup_key.setMaximumWidth(120)
-        self.focus_lookup_key.setToolTip("Press it during review to leave that card out of the focus score.")
-        sf.addRow("Leave a card out of focus:", self.focus_lookup_key)
-        key_taken = QLabel("Anki already uses this key.")
+        self.focus_lookup_key.setToolTip(tx("Press it during review to leave that card out of the focus score."))
+        sf.addRow(tx("Leave a card out of focus:"), self.focus_lookup_key)
+        key_taken = QLabel(tx("Anki already uses this key."))
         key_taken.setStyleSheet("color: #d1383d;")
         sf.addRow("", key_taken)
         # Keys a review-screen shortcut can't share: Anki's menus (F is Create Filtered
         # Deck) and its reviewer keys. Two shortcuts on one key both stop working.
         taken = {"E", "M", "R", "V", "O", "I", "U", "5", "6", "7", "*", "=", "-", "!", "@",
                  "1", "2", "3", "4", "Space", "Return", "Enter"}
-        try:
-            taken |= {a.shortcut().toString() for a in mw.findChildren(QAction) if not a.shortcut().isEmpty()}
-        except Exception:
-            pass
+        menus = []
 
         def check_key():
             k = self.focus_lookup_key.keySequence().toString()
+            if k and not menus:         # Anki's menus are only gone through when there's a key to check
+                menus.append(True)
+                try:
+                    taken.update(a.shortcut().toString() for a in mw.findChildren(QAction) if not a.shortcut().isEmpty())
+                except Exception:
+                    pass
             key_taken.setVisible(bool(k) and k in taken)
         self.focus_lookup_key.keySequenceChanged.connect(lambda _s: check_key())
         check_key()
         self.time_show_as = self._show_as_combo()
-        sf.addRow("Show today's time as:", self.time_show_as)
-        layout.addLayout(sf)
+        tf = QFormLayout()
+        tf.addRow(tx("Show today's time as:"), self.time_show_as)
+        tl.addLayout(tf)
 
-        btn = QPushButton("Accuracy check…")
-        btn.setToolTip("How close the estimate has been on your recent days.")
+        btn = QPushButton(tx("Accuracy check…"))
+        btn.setToolTip(tx("How close the estimate has been on your recent days."))
         btn.clicked.connect(lambda: time_left.show_accuracy())
         row = QHBoxLayout()
         row.addWidget(btn)
         row.addStretch()
-        layout.addLayout(row)
+        tl.addLayout(row)
 
         def sync(on):
             group.setEnabled(on)
             self.chk_time_desk.setEnabled(on)
             self.chk_away_lookup.setEnabled(on)
             self.chk_reading_counts.setEnabled(on)
+            self.chk_scroll_out.setEnabled(on)
             self.focus_lookup_key.setEnabled(on)
             self.time_show_as.setEnabled(on)
             btn.setEnabled(on and time_left.enabled())
@@ -3994,17 +6155,43 @@ class HeatmapSettingsDialog(QDialog):
                 inp = self.color_inputs.get(key) if hasattr(self, "color_inputs") else None
                 c = inp.text() if inp is not None else self.cfg.get(key, "")
                 return c if QColor.isValidColor(c) else "#888888"
+            night = _is_dark_mode()
+            photo = None
+            try:        # the home screen's photo, as picked on the Theme page (not yet saved)
+                if self.chk_bg_enabled.isChecked():
+                    src = str(self.bg_source.currentData() or "")
+                    if src.startswith("builtin:"):
+                        path = background.photo_rel(src[len("builtin:"):])
+                    else:
+                        path = background.current_path()
+                    photo = (path, self.bg_main.value() / 100.0) if path else None
+            except Exception:
+                photo = None
+            try:
+                glass = (self.chk_glass.isChecked(), self.opacity_slider.value() / 100.0, self.blur_slider.value())
+            except Exception:
+                glass = (True, 0.4)
+            try:
+                focus = review_pill.focus_preview()
+            except Exception:
+                focus = ""
             return time_left.preview_page(self.chk_time_column.isChecked(), self.chk_time_pill.isChecked(),
                                           self.chk_time_overview.isChecked(),
-                                          self.time_show_as.currentData() == "left", _is_dark_mode(),
-                                          (color("pill_new_color"), color("pill_learn_color"), color("pill_due_color")))
+                                          self.time_show_as.currentData() == "left", night,
+                                          (color("pill_new_color"), color("pill_learn_color"), color("pill_due_color")),
+                                          photo, glass, focus)
 
-        self.time_preview = _HtmlPreview(272, time_html)
-        cap = QLabel("Preview, with sample numbers.")
+        self.time_preview = _HtmlPreview(404, time_html, base_dir=os.path.dirname(os.path.abspath(__file__)))
+        cap = QLabel(tx("Preview, with sample numbers."))
         cap.setStyleSheet("color: gray;")
-        layout.insertWidget(0, self.time_preview)
-        layout.insertWidget(1, cap)
-        layout.insertSpacing(2, 6)
+        prev_card = QFrame()
+        prev_card.setObjectName("hmCard")
+        pcl = QVBoxLayout(prev_card)
+        pcl.setContentsMargins(12, 12, 12, 10)
+        pcl.setSpacing(8)
+        pcl.addWidget(self.time_preview)
+        pcl.addWidget(cap)
+        layout.insertWidget(0, prev_card)
         for sig in (self.chk_time_column.toggled, self.chk_time_pill.toggled, self.chk_time_overview.toggled,
                     self.time_show_as.currentIndexChanged):
             sig.connect(self.time_preview.refresh)
@@ -4016,7 +6203,7 @@ class HeatmapSettingsDialog(QDialog):
     def create_day_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
-        group = QGroupBox("Topics")
+        group = _group("Topics")
         form = QFormLayout()
         # Tag folders with at least one level under them, as choices; any folder can be typed.
         try:
@@ -4038,28 +6225,28 @@ class HeatmapSettingsDialog(QDialog):
         self.day_topic_tag = _LazyCombo(folders)
         self.day_topic_tag.setEditable(True)
         self.day_topic_tag.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.day_topic_tag.lineEdit().setPlaceholderText("AnKing systems, else subdecks")
+        self.day_topic_tag.lineEdit().setPlaceholderText(tx("AnKing systems, else subdecks"))
         comp = self.day_topic_tag.completer()
         if comp is not None:
             comp.setFilterMode(Qt.MatchFlag.MatchContains)
             comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.day_topic_tag.setCurrentText(self.cfg.get("day_topic_tag", ""))
         self.day_topic_tag.setMinimumWidth(320)
-        form.addRow("Group by tags under:", self.day_topic_tag)
+        form.addRow(tx("Group by tags under:"), self.day_topic_tag)
         self.day_topic_level = QSpinBox()
         self.day_topic_level.setRange(1, 6)
         self.day_topic_level.setValue(int(self.cfg.get("day_topic_level", 1) or 1))
-        form.addRow("Levels below it:", self.day_topic_level)
+        form.addRow(tx("Levels below it:"), self.day_topic_level)
         self.day_topic_example = QLabel()
         self.day_topic_example.setStyleSheet("color: gray;")
         self.day_topic_example.setWordWrap(True)
         form.addRow("", self.day_topic_example)
         self.stats_topic_level = QSpinBox()
         self.stats_topic_level.setRange(0, 6)
-        self.stats_topic_level.setSpecialValueText("Auto")
+        self.stats_topic_level.setSpecialValueText(tx("Auto"))
         self.stats_topic_level.setValue(int(self.cfg.get("stats_topic_level", 0) or 0))
-        self.stats_topic_level.setToolTip("Auto: the same as above, at most 2. Exams and finals fold into their course.")
-        form.addRow("Levels in Stats:", self.stats_topic_level)
+        self.stats_topic_level.setToolTip(tx("Auto: the same as above, at most 2. Exams and finals fold into their course."))
+        form.addRow(tx("Levels in Stats:"), self.stats_topic_level)
         group.setLayout(form)
         layout.addWidget(group)
 
@@ -4069,16 +6256,19 @@ class HeatmapSettingsDialog(QDialog):
             self.day_topic_level.setEnabled(bool(prefix))
             self.stats_topic_level.setEnabled(bool(prefix))
             if not prefix:
-                self.day_topic_example.setText("Leave it blank to group AnKing cards by system, and other cards by subdeck.")
+                self.day_topic_example.setText(tx("Leave it blank to group AnKing cards by system, and other cards by subdeck."))
                 return
+            under = "::".join(prefix) + "::"
             for t in self._day_tags:
+                if not t.lower().startswith(under):
+                    continue
                 parts = t.split("::")
                 if len(parts) >= len(prefix) + level and [p.lower() for p in parts[:len(prefix)]] == prefix:
                     sub = parts[len(prefix):len(prefix) + level]
                     label = day_view._tidy(sub[-1]) + (f" ({day_view._tidy(sub[-2])})" if level > 1 else "")
-                    self.day_topic_example.setText(f"A topic would look like: {label}")
+                    self.day_topic_example.setText(tx("A topic would look like: {name}", name=label))
                     return
-            self.day_topic_example.setText("No tags go that deep under this folder.")
+            self.day_topic_example.setText(tx("No tags go that deep under this folder."))
 
         self.day_topic_tag.currentTextChanged.connect(lambda _t: example())
         self.day_topic_level.valueChanged.connect(lambda _v: example())
@@ -4091,10 +6281,10 @@ class HeatmapSettingsDialog(QDialog):
         # Finish clock or hours left. The Time Left and Live Stats tabs each have one,
         # kept in step, since it's one setting.
         c = QComboBox()
-        c.addItem("Finish time (Finish ~9:40 PM)", "finish")
-        c.addItem("Time left (~1h 20m left)", "left")
+        c.addItem(tx("Finish time (Finish ~9:40 PM)"), "finish")
+        c.addItem(tx("Time left (~1h 20m left)"), "left")
         c.setCurrentIndex(1 if self.cfg.get("time_show_as") == "left" else 0)
-        c.setToolTip("Hover Live Stats for the other one.")
+        c.setToolTip(tx("Hover Live Stats for the other one."))
         twin = getattr(self, "time_show_as", None)
         if twin is not None:
             c.currentIndexChanged.connect(twin.setCurrentIndex)
@@ -4121,10 +6311,18 @@ class HeatmapSettingsDialog(QDialog):
                 sp.setSuffix(suffix)
             return sp
 
-        self.chk_rp_enabled = QCheckBox("Show Live Stats while you review")
-        self.chk_rp_enabled.setToolTip("Your stats in a corner of the review screen. Hover it for the details.")
+        def card(title):
+            """A titled card on the page (the page takes this tab's widgets as its cards)."""
+            g = _group(title)
+            v = QVBoxLayout(g)
+            layout.addWidget(g)
+            return v
+
+        main_card = card("Live Stats")
+        self.chk_rp_enabled = QCheckBox(tx("Show Live Stats while you review"))
+        self.chk_rp_enabled.setToolTip(tx("Your stats in a corner of the review screen. Hover it for the details."))
         self.chk_rp_enabled.setChecked(self.cfg.get("review_pill_enabled", False))
-        layout.addWidget(self.chk_rp_enabled)
+        main_card.addWidget(self.chk_rp_enabled)
 
         def indented(child_layout):
             box = QWidget()
@@ -4133,110 +6331,154 @@ class HeatmapSettingsDialog(QDialog):
             return box
 
         # Part 1: retention
-        self.chk_rp_retention = QCheckBox("Retention")
-        self.chk_rp_retention.setToolTip("Your retention for the deck you're studying and how far you are from your target.")
+        ret_card = card("Retention")
+        self.chk_rp_retention = QCheckBox(tx("Show retention"))
+        self.chk_rp_retention.setToolTip(tx("Your retention for the deck you're studying and how far you are from your target."))
         self.chk_rp_retention.setChecked(rp["show_retention"])
-        layout.addWidget(self.chk_rp_retention)
+        ret_card.addWidget(self.chk_rp_retention)
         rf = QFormLayout()
-        self.rp_style = combo([("Graph", "graph"), ("Numbers (margin and %)", "numbers"),
-                               ("Only when I hover", "hover")], rp["retention_style"])
-        self.rp_style.setToolTip("What Live Stats shows for retention. The hover panel always has the full numbers.")
-        rf.addRow("Shows:", self.rp_style)
+        self.rp_style = combo([(tx("Graph"), "graph"), (tx("Numbers (margin and %)"), "numbers"),
+                               (tx("Only when I hover"), "hover")], rp["retention_style"])
+        self.rp_style.setToolTip(tx("What Live Stats shows for retention. The hover panel always has the full numbers."))
+        rf.addRow(tx("Shows:"), self.rp_style)
         self.rp_target = spin(50, 99, rp["target_retention"], "%")
-        self.rp_target.setToolTip("Live Stats tells you how many more you can miss, or how many you need right, to stay at it.")
-        rf.addRow("Target retention:", self.rp_target)
-        self.rp_window = combo([("Today", "today"), ("All time", "all")], rp["window"])
-        rf.addRow("Count it over:", self.rp_window)
-        self.rp_span = spin(10, 2000, rp["rolling_window"], " cards")
-        self.rp_span.setToolTip("How many of today's recent cards the graph spans.")
-        rf.addRow("Graph spans the last:", self.rp_span)
+        self.rp_target.setToolTip(tx("Live Stats tells you how many more you can miss, or how many you need right, to stay at it."))
+        rf.addRow(tx("Target retention:"), self.rp_target)
+        self.rp_window = combo([(tx("Today"), "today"), (tx("All time"), "all")], rp["window"])
+        rf.addRow(tx("Count it over:"), self.rp_window)
+        self.rp_span = spin(10, 2000, rp["rolling_window"], tx(" cards"))
+        self.rp_span.setToolTip(tx("How many of today's recent cards the graph spans."))
+        rf.addRow(tx("Graph spans the last:"), self.rp_span)
         self.rp_smooth = spin(0, 10, rp["smoothing"])
-        self.rp_smooth.setToolTip("0 = card-by-card steps; higher = smoother. The end point is never smoothed.")
-        rf.addRow("Graph smoothing:", self.rp_smooth)
+        self.rp_smooth.setToolTip(tx("0 = card-by-card steps; higher = smoother. The end point is never smoothed."))
+        rf.addRow(tx("Graph smoothing:"), self.rp_smooth)
         ret = indented(rf)
-        layout.addWidget(ret)
+        ret_card.addWidget(ret)
 
         # Part 2: when you'll finish
-        self.chk_rp_time = QCheckBox("When you'll finish")
-        self.chk_rp_time.setToolTip("When you'll be done, as a finish time or time left, with its likely range when you hover.")
+        fin_card = card("Finish time")
+        self.chk_rp_time = QCheckBox(tx("Show when you'll finish"))
+        self.chk_rp_time.setToolTip(tx("When you'll be done, as a finish time or time left. Hover for the other one."))
         self.chk_rp_time.setChecked(bool(rp["show_time_left"]))
-        layout.addWidget(self.chk_rp_time)
+        fin_card.addWidget(self.chk_rp_time)
         ff = QVBoxLayout()
         sf = QFormLayout()
         self.rp_show_as = self._show_as_combo()
-        sf.addRow("Show as:", self.rp_show_as)
-        ff.addLayout(sf)
-        self.chk_rp_focus = QCheckBox("Show a cue when you seem to be drifting")
-        self.chk_rp_focus.setToolTip("Amber when several recent cards took far longer than they usually take you.")
+        sf.addRow(tx("Show as:"), self.rp_show_as)
+        self.chk_rp_focus = QCheckBox(tx("Show a cue when you seem to be drifting"))
+        self.chk_rp_focus.setToolTip(tx("Amber when several recent cards took far longer than they usually take you."))
         self.chk_rp_focus.setChecked(bool(rp["focus_cue"]))
-        ff.addWidget(self.chk_rp_focus)
-        ring_row = QHBoxLayout()
-        ring_row.addWidget(QLabel("Ring after each answer:"))
         self.rp_ring = QComboBox()
-        self.rp_ring.addItem("Drawn outline", "draw")
-        self.rp_ring.addItem("Gentle fade", "fade")
-        self.rp_ring.addItem("Off", "off")
-        self.rp_ring.setToolTip("Green around Live Stats when the card took no longer than its usual time plus one\n"
-                                "of its standard deviations, amber when it took longer. No ring for lookups.")
+        self.rp_ring.addItem(tx("Drawn outline"), "draw")
+        self.rp_ring.addItem(tx("Gentle fade"), "fade")
+        self.rp_ring.addItem(tx("Off"), "off")
+        self.rp_ring.setToolTip(tx("Green around Live Stats when the card took no longer than its usual time plus one\n"
+                                "of its standard deviations, amber when it took longer. No ring for lookups."))
         ring_now = rp.get("ring_style", "draw") if rp.get("focus_ring", True) else "off"
         self.rp_ring.setCurrentIndex(max(0, self.rp_ring.findData(ring_now)))
-        ring_row.addWidget(self.rp_ring)
-        ring_row.addStretch()
-        ff.addLayout(ring_row)
-        note = QLabel("Needs Time Left switched on.")
+        sf.addRow(tx("Ring after each answer:"), self.rp_ring)
+        ff.addLayout(sf)
+        ff.addWidget(self.chk_rp_focus)
+        note = QLabel(tx("Needs Time Left switched on."))
         note.setStyleSheet("color: gray;")
         ff.addWidget(note)
         fin = indented(ff)
-        layout.addWidget(fin)
+        fin_card.addWidget(fin)
+
+        self.chk_rp_progress = QCheckBox(tx("Show progress through today's cards"))
+        self.chk_rp_progress.setToolTip(tx("How many of today's cards in this deck you've done."))
+        self.chk_rp_progress.setChecked(bool(rp.get("progress", True)))
+        main_card.addWidget(self.chk_rp_progress)
 
         # Part 3: a pomodoro timer
         pc = pomodoro.cfg()
-        self.chk_rp_pomo = QCheckBox("Pomodoro timer")
-        self.chk_rp_pomo.setToolTip("A focus timer at the end of Live Stats, with breaks in between.")
+        pomo_card = card("Pomodoro timer")
+        self.chk_rp_pomo = QCheckBox(tx("Use a pomodoro timer"))
+        self.chk_rp_pomo.setToolTip(tx("A focus timer at the end of Live Stats, with breaks in between."))
         self.chk_rp_pomo.setChecked(bool(self.cfg.get("pomo_enabled", False)))
-        layout.addWidget(self.chk_rp_pomo)
+        pomo_card.addWidget(self.chk_rp_pomo)
         pv = QVBoxLayout()
         pform = QFormLayout()
-        self.rp_pomo_focus = spin(5, 120, pc["pomo_focus_min"], " min")
-        pform.addRow("Focus blocks:", self.rp_pomo_focus)
-        self.rp_pomo_break = spin(1, 60, pc["pomo_break_min"], " min")
-        pform.addRow("Breaks:", self.rp_pomo_break)
+        self.rp_pomo_focus = spin(5, 120, pc["pomo_focus_min"], tx(" min"))
+        pform.addRow(tx("Focus blocks:"), self.rp_pomo_focus)
+        self.rp_pomo_break = spin(1, 60, pc["pomo_break_min"], tx(" min"))
+        pform.addRow(tx("Breaks:"), self.rp_pomo_break)
         long_row = QHBoxLayout()
-        self.rp_pomo_long = spin(1, 90, pc["pomo_long_min"], " min")
+        self.rp_pomo_long = spin(1, 90, pc["pomo_long_min"], tx(" min"))
         self.rp_pomo_every = spin(2, 12, pc["pomo_long_every"])
         long_row.addWidget(self.rp_pomo_long)
-        long_row.addWidget(QLabel("after every"))
+        long_row.addWidget(QLabel(tx("after every")))
         long_row.addWidget(self.rp_pomo_every)
-        long_row.addWidget(QLabel("blocks"))
+        long_row.addWidget(QLabel(tx("blocks")))
         long_row.addStretch()
-        pform.addRow("Long breaks:", long_row)
+        pform.addRow(tx("Long breaks:"), long_row)
         pv.addLayout(pform)
-        self.chk_rp_pomo_pause = QCheckBox("Pause when I leave reviews")
+        self.chk_rp_pomo_pause = QCheckBox(tx("Pause when I leave reviews"))
         self.chk_rp_pomo_pause.setChecked(bool(pc["pomo_pause_away"]))
         pv.addWidget(self.chk_rp_pomo_pause)
-        self.chk_rp_pomo_drift = QCheckBox("Offer a break when my focus drifts")
+        self.chk_rp_pomo_drift = QCheckBox(tx("Offer a break when my focus drifts"))
         self.chk_rp_pomo_drift.setChecked(bool(pc["pomo_drift_break"]))
         pv.addWidget(self.chk_rp_pomo_drift)
-        self.chk_rp_pomo_notify = QCheckBox("Notify me when a break ends")
+        self.chk_rp_pomo_notify = QCheckBox(tx("Notify me when a break ends"))
         self.chk_rp_pomo_notify.setChecked(bool(pc["pomo_notify"]))
         pv.addWidget(self.chk_rp_pomo_notify)
+        self.chk_rp_pomo_chime = QCheckBox(tx("Play a chime when a block or break ends"))
+        self.chk_rp_pomo_chime.setChecked(bool(pc.get("pomo_chime", True)))
+        pv.addWidget(self.chk_rp_pomo_chime)
+        # which sound for each, a Play button to hear it (picking one plays it too), and the volume
+        chime_grid = QGridLayout()
+        chime_grid.setContentsMargins(24, 0, 0, 0)
+        chime_grid.setHorizontalSpacing(10)
+        self.rp_chime_pick = {}
+        vol = lambda: self.rp_chime_vol.value() / 100
+        for row, (kind, label) in enumerate((("block", tx("When a block ends:")), ("break", tx("When a break ends:")))):
+            pick = QComboBox()
+            for key, name in chime.SOUNDS[kind]:
+                pick.addItem(name, key)
+            pick.setCurrentIndex(max(0, pick.findData(pc.get(f"pomo_chime_{kind}"))))
+            pick.activated.connect(lambda _i, k=kind, p=pick: chime.play(k, vol(), p.currentData()))
+            play = QPushButton(tx("Play"))
+            play.setAutoDefault(False)
+            play.clicked.connect(lambda _c=False, k=kind, p=pick: chime.play(k, vol(), p.currentData()))
+            chime_grid.addWidget(QLabel(label), row, 0)
+            chime_grid.addWidget(pick, row, 1)
+            chime_grid.addWidget(play, row, 2, Qt.AlignmentFlag.AlignLeft)
+            self.rp_chime_pick[kind] = pick
+        chime_grid.addWidget(QLabel(tx("Volume:")), 2, 0)
+        self.rp_chime_vol = QSlider(Qt.Orientation.Horizontal)
+        self.rp_chime_vol.setRange(5, 100)
+        self.rp_chime_vol.setValue(int(pc.get("pomo_chime_volume", 60) or 60))
+        vol_lbl = QLabel(f"{self.rp_chime_vol.value()}%")
+        self.rp_chime_vol.valueChanged.connect(lambda val: vol_lbl.setText(f"{val}%"))
+        vol_row = QHBoxLayout()
+        vol_row.setSpacing(10)
+        vol_row.addWidget(self.rp_chime_vol, 1)
+        vol_row.addWidget(vol_lbl)
+        chime_grid.addLayout(vol_row, 2, 1, 1, 2)
+        chime_grid.setColumnStretch(3, 1)
+        chime_box = QWidget()
+        chime_box.setLayout(chime_grid)
+        pv.addWidget(chime_box)
+        self.chk_rp_pomo_chime.toggled.connect(chime_box.setEnabled)
+        chime_box.setEnabled(self.chk_rp_pomo_chime.isChecked())
         pomo_box = indented(pv)
-        layout.addWidget(pomo_box)
+        pomo_card.addWidget(pomo_box)
 
-        place = QGroupBox("Where it sits")
+        place = _group("Where it sits")
         pf = QFormLayout()
-        self.rp_corner = combo([("Top right", "top-right"), ("Top left", "top-left"),
-                                ("Bottom right", "bottom-right"), ("Bottom left", "bottom-left")], rp["position"])
-        pf.addRow("Corner:", self.rp_corner)
-        self.chk_rp_drag = QCheckBox("Drag it with the ⋮ handle (double-click the handle to reset)")
+        self.rp_corner = combo([(tx("Top right"), "top-right"), (tx("Top left"), "top-left"),
+                                (tx("Bottom right"), "bottom-right"), (tx("Bottom left"), "bottom-left")], rp["position"])
+        pf.addRow(tx("Corner:"), self.rp_corner)
+        self.chk_rp_drag = QCheckBox(tx("Drag it with the ⋮ handle (double-click the handle to reset)"))
         self.chk_rp_drag.setChecked(bool(rp["draggable"]))
-        pf.addRow(self.chk_rp_drag)
+        if not touch.narrow():          # the handle needs a mouse
+            pf.addRow(self.chk_rp_drag)
         place.setLayout(pf)
         layout.addWidget(place)
 
         def sync(*_):
             on = self.chk_rp_enabled.isChecked()
-            for w in (self.chk_rp_retention, self.chk_rp_time, self.chk_rp_pomo, place):
+            for w in (self.chk_rp_retention, self.chk_rp_time, self.chk_rp_progress, self.chk_rp_pomo, place):
                 w.setEnabled(on)
             ret.setEnabled(on and self.chk_rp_retention.isChecked())
             fin.setEnabled(on and self.chk_rp_time.isChecked())
@@ -4271,6 +6513,7 @@ class HeatmapSettingsDialog(QDialog):
                 "focus_cue": self.chk_rp_focus.isChecked(),
                 "min_reviews_to_show": 0,
                 "pomo": self.chk_rp_pomo.isChecked(),
+                "progress": self.chk_rp_progress.isChecked(),
             }
             night = _is_dark_mode()
             payload = review_pill.preview_payload(overrides, night, self.rp_show_as.currentData() == "left")
@@ -4285,12 +6528,12 @@ class HeatmapSettingsDialog(QDialog):
 
         self.rp_preview = _HtmlPreview(372, pill_html, base_dir=os.path.dirname(os.path.abspath(__file__)))
         head = QHBoxLayout()
-        cap = QLabel("Preview, with sample numbers. Hovering Live Stats opens this panel.")
+        cap = QLabel(tx("Preview, with sample numbers. Hovering Live Stats opens this panel."))
         cap.setStyleSheet("color: gray;")
         head.addWidget(cap, 1)
-        ring_btn = QPushButton("Show the ring")
-        ring_btn.setToolTip("The ring drawn around Live Stats after each answer: green when the card took no\n"
-                            "longer than usual, amber when it did.")
+        ring_btn = QPushButton(tx("Show the ring"))
+        ring_btn.setToolTip(tx("The ring drawn around Live Stats after each answer: green when the card took no\n"
+                            "longer than usual, amber when it did."))
 
         def play_ring():
             style = self.rp_ring.currentData()
@@ -4303,13 +6546,18 @@ class HeatmapSettingsDialog(QDialog):
         self.rp_ring.currentIndexChanged.connect(lambda *_: ring_btn.setEnabled(self.rp_ring.currentData() != "off"))
         ring_btn.setEnabled(self.rp_ring.currentData() != "off")
         head.addWidget(ring_btn)
-        layout.insertWidget(0, self.rp_preview)
-        layout.insertLayout(1, head)
-        layout.insertSpacing(2, 6)
+        prev_card = QFrame()
+        prev_card.setObjectName("hmCard")
+        pcl = QVBoxLayout(prev_card)
+        pcl.setContentsMargins(12, 12, 12, 10)
+        pcl.setSpacing(8)
+        pcl.addWidget(self.rp_preview)
+        pcl.addLayout(head)
+        layout.insertWidget(0, prev_card)
         for sig in (self.chk_rp_retention.toggled, self.rp_style.currentIndexChanged, self.rp_target.valueChanged,
                     self.rp_window.currentIndexChanged, self.rp_span.valueChanged, self.rp_smooth.valueChanged,
                     self.chk_rp_time.toggled, self.chk_rp_focus.toggled, self.rp_show_as.currentIndexChanged,
-                    self.rp_corner.currentIndexChanged, self.chk_rp_pomo.toggled):
+                    self.rp_corner.currentIndexChanged, self.chk_rp_pomo.toggled, self.chk_rp_progress.toggled):
             sig.connect(self.rp_preview.refresh)
 
         layout.addStretch()
@@ -4319,75 +6567,107 @@ class HeatmapSettingsDialog(QDialog):
     def create_background_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
+        layout.setSpacing(10)
 
-        self.chk_bg_enabled = QCheckBox("Show a background photo")
-        self.chk_bg_enabled.setToolTip("A faint photo behind the deck list, overview and review screen.")
+        self.chk_bg_enabled = QCheckBox(tx("Show a background photo"))
+        self.chk_bg_enabled.setToolTip(tx("A faint photo behind the deck list, overview and review screen."))
         self.chk_bg_enabled.setChecked(bool(self.cfg.get("background_enabled", False)))
         layout.addWidget(self.chk_bg_enabled)
 
-        def strength(key, default):
-            row = QHBoxLayout()
+        PW, PH = 232, 130               # the preview: the photo at the strength chosen
+        night = _is_dark_mode()
+
+        def slider(key, default):
             sl = QSlider(Qt.Orientation.Horizontal)
             sl.setRange(0, 100)
             sl.setValue(int(round(float(self.cfg.get(key, default)) * 100)))
             lab = QLabel(f"{sl.value()}%")
-            lab.setFixedWidth(35)
+            lab.setFixedWidth(38)
+            lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             sl.valueChanged.connect(lambda v: lab.setText(f"{v}%"))
-            row.addWidget(sl)
-            row.addWidget(lab)
-            return sl, row
+            return sl, lab
 
-        form = QFormLayout()
-        self.bg_source = QComboBox()
-        self.bg_source.addItem("My photos", "mine")
-        self.bg_source.insertSeparator(1)
-        for stem, label in background.BUILTIN.items():
-            if background.builtin_file(stem):
-                self.bg_source.addItem(label, f"builtin:{stem}")
-        self.bg_source.setToolTip("A built-in photo, or your own photos from the folder (Open folder).")
-        self.bg_source.setCurrentIndex(max(0, self.bg_source.findData(self.cfg.get("background_source", "builtin:dusk"))))
-        form.addRow("Photos:", self.bg_source)
-        self.bg_rotation = QComboBox()
-        self.bg_rotation.addItem("Every day", "daily")
-        self.bg_rotation.addItem("Each time Anki opens", "launch")
-        self.bg_rotation.addItem("Keep one photo", "fixed")
-        self.bg_rotation.setToolTip("Every day: changes when your next day starts (Preferences › Review),\n"
-                                    "and shows every photo once before repeating any.")
-        self.bg_rotation.setCurrentIndex(max(0, self.bg_rotation.findData(self.cfg.get("background_rotation", "daily"))))
-        form.addRow("New photo:", self.bg_rotation)
-        self.bg_image = QComboBox()
-        form.addRow("Photo:", self.bg_image)
-        self.bg_main, main_row = strength("background_opacity_main", 0.6)
-        self.bg_main.setToolTip("The deck list, overview, and top and bottom bars.")
-        form.addRow("Strength:", main_row)
-        self.chk_bg_review = QCheckBox("Also behind the review screen")
-        self.chk_bg_review.setChecked(bool(self.cfg.get("background_in_review", True)))
-        form.addRow(self.chk_bg_review)
-        self.bg_review, review_row = strength("background_opacity_review", 0.1)
-        self.bg_review.setToolTip("Kept low so cards stay easy to read.")
-        form.addRow("Review strength:", review_row)
-        self.chk_bg_bars = QCheckBox("Also on the top and bottom bars")
-        self.chk_bg_bars.setChecked(bool(self.cfg.get("background_on_bars", True)))
-        form.addRow(self.chk_bg_bars)
-        opts = QWidget()
-        form.setContentsMargins(24, 0, 0, 6)
-        opts.setLayout(form)
-        layout.addWidget(opts)
+        body = QWidget()
+        bl = QHBoxLayout(body)
+        bl.setContentsMargins(24, 2, 0, 0)
+        bl.setSpacing(20)
 
-        today_row = QHBoxLayout()
+        left = QVBoxLayout()
+        left.setSpacing(6)
         self.bg_preview = QLabel()
-        self.bg_preview.setFixedSize(96, 60)
-        self.bg_preview.setScaledContents(False)
-        today_row.addWidget(self.bg_preview)
-        self.bg_today = QLabel()
-        today_row.addWidget(self.bg_today, 1)
-        self.bg_next = QPushButton("Next photo")
-        self.bg_next.setToolTip("Switch now. The new photo stays for the rest of the day.")
-        today_row.addWidget(self.bg_next)
-        folder_btn = QPushButton("Open folder")
-        folder_btn.setToolTip("Add or remove photos here (JPG, PNG, WebP).")
-        today_row.addWidget(folder_btn)
-        layout.addLayout(today_row)
+        self.bg_preview.setFixedSize(PW, PH)
+        left.addWidget(self.bg_preview)
+        self.bg_today = QLabel()            # the photographer, or today's photo from your folder
+        self.bg_today.setStyleSheet("color: gray; font-size: 11px")
+        self.bg_today.setFixedWidth(PW)
+        left.addWidget(self.bg_today)
+        left.addStretch(1)
+        bl.addLayout(left)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
+        r = 0
+        self.bg_source = QComboBox()
+        self.bg_source.addItem(tx("My photos"), "mine")
+        self.bg_source.insertSeparator(1)
+        for stem, label in background.named_photos():
+            self.bg_source.addItem(label, f"builtin:{stem}")
+        self.bg_source.setToolTip(tx("A built-in photo, or your own photos from the folder (Open folder)."))
+        self.bg_source.setCurrentIndex(max(0, self.bg_source.findData(self.cfg.get("background_source", "builtin:dusk"))))
+        grid.addWidget(QLabel(tx("Photo")), r, 0)
+        grid.addWidget(self.bg_source, r, 1, 1, 2)
+        r += 1
+        self.bg_rotation = QComboBox()
+        self.bg_rotation.addItem(tx("Every day"), "daily")
+        self.bg_rotation.addItem(tx("Each time Anki opens"), "launch")
+        self.bg_rotation.addItem(tx("Keep one photo"), "fixed")
+        self.bg_rotation.setToolTip(tx("Every day: changes when your next day starts (Preferences › Review),\n"
+                                    "and shows every photo once before repeating any."))
+        self.bg_rotation.setCurrentIndex(max(0, self.bg_rotation.findData(self.cfg.get("background_rotation", "daily"))))
+        rot_label = QLabel(tx("New photo"))
+        grid.addWidget(rot_label, r, 0)
+        grid.addWidget(self.bg_rotation, r, 1, 1, 2)
+        r += 1
+        self.bg_image = QComboBox()
+        image_label = QLabel(tx("Keep"))
+        grid.addWidget(image_label, r, 0)
+        grid.addWidget(self.bg_image, r, 1, 1, 2)
+        r += 1
+        self.bg_main, main_val = slider("background_opacity_main", 0.6)
+        self.bg_main.setToolTip(tx("The deck list, overview, and top and bottom bars."))
+        grid.addWidget(QLabel(tx("Home screens")), r, 0)
+        grid.addWidget(self.bg_main, r, 1)
+        grid.addWidget(main_val, r, 2)
+        r += 1
+        self.chk_bg_review = QCheckBox(tx("Review screen"))
+        self.chk_bg_review.setChecked(bool(self.cfg.get("background_in_review", True)))
+        self.bg_review, review_val = slider("background_opacity_review", 0.1)
+        self.bg_review.setToolTip(tx("Kept low so cards stay easy to read."))
+        grid.addWidget(self.chk_bg_review, r, 0)
+        grid.addWidget(self.bg_review, r, 1)
+        grid.addWidget(review_val, r, 2)
+        r += 1
+        self.chk_bg_bars = QCheckBox(tx("Top and bottom bars"))
+        self.chk_bg_bars.setChecked(bool(self.cfg.get("background_on_bars", True)))
+        grid.addWidget(self.chk_bg_bars, r, 0, 1, 3)
+        r += 1
+        mine_btns = QHBoxLayout()
+        mine_btns.addStretch(1)
+        self.bg_next = QPushButton(tx("Next photo"))
+        self.bg_next.setToolTip(tx("Switch now. The new photo stays for the rest of the day."))
+        folder_btn = QPushButton(tx("Open folder"))
+        folder_btn.setToolTip(tx("Add or remove photos here (JPG, PNG, WebP)."))
+        for btn in (self.bg_next, folder_btn):
+            btn.setAutoDefault(False)
+            mine_btns.addWidget(btn)
+        grid.addLayout(mine_btns, r, 0, 1, 3)
+        right = QVBoxLayout()
+        right.addLayout(grid)
+        right.addStretch(1)
+        bl.addLayout(right, 1)
+        layout.addWidget(body)
 
         self.bg_copy = QPushButton()
         layout.addWidget(self.bg_copy, 0, Qt.AlignmentFlag.AlignLeft)
@@ -4407,46 +6687,81 @@ class HeatmapSettingsDialog(QDialog):
             self.bg_image.blockSignals(False)
             other = background.other_addon()
             n = len(other["photos"]) if other else 0
-            self.bg_copy.setText(f"Copy {n} photo{'s' if n != 1 else ''} from {other['name'] if other else ''}")
+            self.bg_copy.setText(txn(n, "Copy {n} photo from {name}", "Copy {n} photos from {name}", name=other["name"] if other else ""))
             self.bg_copy.setVisible(n > 0)
             notes = []
             if not files and self.bg_source.currentData() == "mine":
-                notes.append("The folder is empty. Add photos to it with Open folder.")
+                notes.append(tx("The folder is empty. Add photos to it with Open folder."))
             if other and other["enabled"]:
-                notes.append(f"Turn off {other['name']} in Tools › Add-ons so the two photos don't stack.")
+                notes.append(tx("Turn off {name} in Tools › Add-ons so the two photos don't stack.", name=other["name"]))
             self.bg_note.setText("\n".join(notes))
             self.bg_note.setVisible(bool(notes))
             sync()
 
-        preview_of = {}
+        scaled = {}         # path -> the photo cropped to the preview (at 2x, for sharp screens)
+        shown = {"path": None}
+
+        def draw_preview():
+            path = shown["path"]
+            if path not in scaled:
+                img = QImage()
+                if path:
+                    r = QImageReader(path)      # scaled while it's read: much quicker than reading it whole
+                    size = r.size()
+                    if size.isValid():
+                        r.setScaledSize(size.scaled(PW * 2, PH * 2, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
+                        img = r.read()
+                    else:
+                        img = pictures.read(path, PW * 2, PH * 2) or img
+                scaled[path] = None if img.isNull() else img
+            img = scaled[path]
+            pm = QPixmap(PW * 2, PH * 2)
+            pm.setDevicePixelRatio(2)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(0, 0, PW, PH), 9, 9)
+            p.setClipPath(clip)
+            p.fillRect(QRectF(0, 0, PW, PH), QColor("#2c2c2c" if night else "#f5f5f5"))   # Anki's canvas
+            if img is not None and self.chk_bg_enabled.isChecked():
+                p.setOpacity(self.bg_main.value() / 100.0)
+                sw, sh = img.width(), img.height()
+                k = min(sw / PW, sh / PH)
+                p.drawImage(QRectF(0, 0, PW, PH), img, QRectF((sw - PW * k) / 2, (sh - PH * k) / 2, PW * k, PH * k))
+                p.setOpacity(1)
+            p.setClipping(False)
+            p.setPen(QPen(QColor("#3a3a3e" if night else "#dcdce1"), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(0.5, 0.5, PW - 1, PH - 1), 9, 9)
+            p.end()
+            self.bg_preview.setPixmap(pm)
 
         def show_preview(path):
-            if path not in preview_of:
-                img = QImage(path) if path else QImage()
-                preview_of[path] = (QPixmap.fromImage(img.scaled(
-                    96, 60, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation).copy(0, 0, 96, 60)) if not img.isNull() else None)
-            pm = preview_of[path]
-            self.bg_preview.setVisible(pm is not None)
-            if pm is not None:
-                self.bg_preview.setPixmap(pm)
+            shown["path"] = path
+            draw_preview()
 
         def sync(*_):
             on = self.chk_bg_enabled.isChecked()
             mine = self.bg_source.currentData() == "mine"
             have = bool(background.photos())
             fixed = self.bg_rotation.currentData() == "fixed"
-            opts.setEnabled(on)
-            for w in (self.bg_rotation, self.bg_image):     # only your own photos rotate
+            for w in (self.bg_source, self.bg_rotation, self.bg_image, self.bg_main, self.chk_bg_review,
+                      self.bg_review, self.chk_bg_bars, self.bg_next, folder_btn):
+                w.setEnabled(on)
+            for w in (self.bg_rotation, rot_label):         # only your own photos rotate
                 w.setVisible(mine)
-                form.labelForField(w).setVisible(mine)
-            self.bg_image.setEnabled(on and mine and fixed)
+            for w in (self.bg_image, image_label):
+                w.setVisible(mine and fixed)
             self.bg_review.setEnabled(on and self.chk_bg_review.isChecked())
-            self.bg_next.setVisible(mine)
-            self.bg_next.setEnabled(on and have and not fixed)
+            review_val.setEnabled(on and self.chk_bg_review.isChecked())
+            self.bg_next.setVisible(mine and not fixed)
+            self.bg_next.setEnabled(on and have)
+            folder_btn.setVisible(mine)
             if not mine:
                 stem = self.bg_source.currentData().split(":", 1)[1]
-                self.bg_today.setText("")
+                self.bg_today.setText(background.credit_text(stem))
                 show_preview(background.builtin_file(stem))
                 return
             st = None if fixed else background.current()    # None until switched on and saved
@@ -4455,9 +6770,9 @@ class HeatmapSettingsDialog(QDialog):
             if not have:
                 self.bg_today.setText("")
             elif st in background.photos():
-                self.bg_today.setText(st if fixed else f"Today: {st}")
+                self.bg_today.setText(st if fixed else tx("Today: {name}", name=st))
             else:
-                self.bg_today.setText(f"{len(background.photos())} photos in the folder")
+                self.bg_today.setText(txn(len(background.photos()), "{n} photos in the folder", "{n} photos in the folder"))
             show_preview(os.path.join(background.FOLDER, st) if st in background.photos() else None)
 
         def next_photo():
@@ -4468,7 +6783,7 @@ class HeatmapSettingsDialog(QDialog):
 
         def copy():
             n = background.copy_from_other()
-            tooltip(f"Copied {n} photo{'s' if n != 1 else ''}.", parent=self)
+            tooltip(txn(n, "Copied {n} photo.", "Copied {n} photos."), parent=self)
             fill()
 
         self.bg_next.clicked.connect(next_photo)
@@ -4477,6 +6792,7 @@ class HeatmapSettingsDialog(QDialog):
         for sig in (self.chk_bg_enabled.toggled, self.chk_bg_review.toggled, self.bg_rotation.currentIndexChanged,
                     self.bg_image.currentIndexChanged):
             sig.connect(sync)
+        self.bg_main.valueChanged.connect(lambda *_: draw_preview())
         self.bg_source.currentIndexChanged.connect(fill)
         fill()
 
@@ -4492,60 +6808,142 @@ class HeatmapSettingsDialog(QDialog):
         widget = QWidget()
         layout = QVBoxLayout()
 
+        # Each part is its own card on the page (see the page list): Browser, Tag Colors, Theme
+        browser_group = _group("Browser")
+        bl = QVBoxLayout()
+        browser_group.setLayout(bl)
+        layout.addWidget(browser_group)
+
         # Enable browser theme checkbox
-        self.chk_browser_theme = QCheckBox("Enable Card Browser Theme")
-        self.chk_browser_theme.setToolTip("Apply modern theme styling to the card browser window.")
+        self.chk_browser_theme = QCheckBox(tx("Enable card browser theme"))
+        self.chk_browser_theme.setToolTip(tx("Apply modern theme styling to the card browser window."))
         self.chk_browser_theme.setChecked(self.cfg.get("enable_browser_theme", True))
-        layout.addWidget(self.chk_browser_theme)
+        bl.addWidget(self.chk_browser_theme)
 
         # Enable editor theme checkbox (browser edit panel + add cards window)
-        self.chk_editor_theme = QCheckBox("Enable Note Editor Theme")
-        self.chk_editor_theme.setToolTip("Style the note editor fields (browser edit panel and Add Cards window).\nTakes effect for newly opened editors.")
+        self.chk_editor_theme = QCheckBox(tx("Enable note editor theme"))
+        self.chk_editor_theme.setToolTip(tx("Style the note editor fields (browser edit panel and Add Cards window).\nTakes effect for newly opened editors."))
         self.chk_editor_theme.setChecked(self.cfg.get("enable_editor_theme", True))
-        layout.addWidget(self.chk_editor_theme)
+        bl.addWidget(self.chk_editor_theme)
+
+        self.chk_state_icons = QCheckBox(tx("Show card state symbols (‖ suspended, ● buried, ★ marked)"))
+        self.chk_state_icons.setToolTip(tx("Drawn before the first column. Takes effect for newly opened browsers."))
+        self.chk_state_icons.setChecked(self.cfg.get("browser_state_icons", True))
+        bl.addWidget(self.chk_state_icons)
+
+        bform = QFormLayout()
+        bform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        bform.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        bform.setContentsMargins(0, 4, 0, 0)
+        bl.addLayout(bform)
 
         # Row spacing option
-        spacing_row = QHBoxLayout()
-        spacing_row.addWidget(QLabel("Row Spacing:"))
         self.browser_spacing_combo = QComboBox()
-        self.browser_spacing_combo.addItem("Comfortable", "comfortable")
-        self.browser_spacing_combo.addItem("Compact", "compact")
-        self.browser_spacing_combo.addItem("Tight", "tight")
+        self.browser_spacing_combo.addItem(tx("Comfortable"), "comfortable")
+        self.browser_spacing_combo.addItem(tx("Compact"), "compact")
+        self.browser_spacing_combo.addItem(tx("Tight"), "tight")
         current_spacing = self.cfg.get("browser_row_spacing", "comfortable")
         spacing_index = {"comfortable": 0, "compact": 1, "tight": 2}.get(current_spacing, 0)
         self.browser_spacing_combo.setCurrentIndex(spacing_index)
-        spacing_row.addWidget(self.browser_spacing_combo)
-        spacing_row.addStretch()
-        layout.addLayout(spacing_row)
+        bform.addRow(tx("Row spacing:"), self.browser_spacing_combo)
 
-        self.chk_state_icons = QCheckBox("Show card state symbols (‖ suspended, ● buried, ★ marked)")
-        self.chk_state_icons.setToolTip("Drawn before the first column. Takes effect for newly opened browsers.")
-        self.chk_state_icons.setChecked(self.cfg.get("browser_state_icons", True))
-        layout.addWidget(self.chk_state_icons)
-
-        tags_row = QHBoxLayout()
-        tags_row.addWidget(QLabel("Tags Column:"))
         self.browser_tags_combo = QComboBox()
-        self.browser_tags_combo.addItem("Full tags (A::B::C)", "full")
-        self.browser_tags_combo.addItem("Last part only (C)", "leaf")
-        self.browser_tags_combo.addItem("Arrows (A › B › C)", "arrows")
+        self.browser_tags_combo.addItem(tx("Full tags (A::B::C)"), "full")
+        self.browser_tags_combo.addItem(tx("Last part only (C)"), "leaf")
+        self.browser_tags_combo.addItem(tx("Arrows (A › B › C)"), "arrows")
         tags_index = self.browser_tags_combo.findData(self.cfg.get("browser_tag_display", "full"))
         self.browser_tags_combo.setCurrentIndex(max(tags_index, 0))
-        self.browser_tags_combo.setToolTip("Takes effect for newly opened browsers.")
-        tags_row.addWidget(self.browser_tags_combo)
-        tags_row.addStretch()
-        layout.addLayout(tags_row)
+        self.browser_tags_combo.setToolTip(tx("Takes effect for newly opened browsers."))
+        bform.addRow(tx("Tags column:"), self.browser_tags_combo)
 
-        layout.addSpacing(10)
+        # Elemental Browser (beta): a separate browser, see elemental_browser.py
+        beta_group = _group("Elemental Browser (beta)")
+        beta_layout = QVBoxLayout()
+        self.chk_beta_browser = QCheckBox(tx("Turn on Elemental Browser"))
+        self.chk_beta_browser.setChecked(self.cfg.get("beta_elemental_browser", False))
+        beta_layout.addWidget(self.chk_beta_browser)
+        self.chk_eb_toolbar = QCheckBox(tx("Show in the top bar"))
+        self.chk_eb_toolbar.setChecked(self.cfg.get("eb_toolbar", False))
+        self.chk_eb_toolbar.setEnabled(self.chk_beta_browser.isChecked())
+        self.chk_beta_browser.toggled.connect(self.chk_eb_toolbar.setEnabled)
+        if not touch.phone():       # there it takes Browse's place
+            beta_layout.addWidget(self.chk_eb_toolbar)
+        # Tag suggestions in the card panel (ai_tagger.py): on/off, and the parent tag they come from
+        self.chk_eb_tagger = QCheckBox(tx("Suggest tags"))
+        self.chk_eb_tagger.setChecked(elemental_browser.tagger_on(self.cfg))
+        beta_layout.addWidget(self.chk_eb_tagger)
+        tag_row = QWidget()
+        trl = QHBoxLayout(tag_row)
+        trl.setContentsMargins(28, 0, 0, 0)
+        trl.addWidget(QLabel(tx("Your tags:")))
+        cur_base = elemental_browser.tag_base_setting(self.cfg)
+
+        def parents():
+            try:
+                out = elemental_browser.tag_parents(mw.col) if mw.col else []
+            except Exception:
+                out = []
+            if cur_base and cur_base.lower() not in {x.lower() for x in out}:
+                out = [cur_base] + out
+            return out
+        self.eb_tag_base_combo = _LazyCombo(parents)     # goes through every tag: only once it's opened
+        self.eb_tag_base_combo.setEditable(True)
+        self.eb_tag_base_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.eb_tag_base_combo.setMinimumWidth(300)
+        self.eb_tag_base_combo.setCurrentText(cur_base)
+        if self.eb_tag_base_combo.lineEdit() is not None:
+            self.eb_tag_base_combo.lineEdit().setPlaceholderText(tx("Pick a tag"))
+        comp = self.eb_tag_base_combo.completer()
+        if comp is not None:
+            comp.setFilterMode(Qt.MatchFlag.MatchContains)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        trl.addWidget(self.eb_tag_base_combo)
+        trl.addStretch(1)
+        beta_layout.addWidget(tag_row)
+        tag_note = QLabel(tx("For adding your own tags to a deck, like your school's lectures. "
+                          "Learns from the ones you add. Needs AI search."))
+        tag_note.setWordWrap(True)
+        tag_note.setStyleSheet("color: gray; margin-left: 28px;")
+        beta_layout.addWidget(tag_note)
+
+        def tagger_enabled():
+            on = self.chk_beta_browser.isChecked()
+            self.chk_eb_tagger.setEnabled(on)
+            tag_row.setEnabled(on and self.chk_eb_tagger.isChecked())
+            tag_note.setEnabled(on and self.chk_eb_tagger.isChecked())
+        self.chk_beta_browser.toggled.connect(lambda _v: tagger_enabled())
+        self.chk_eb_tagger.toggled.connect(lambda _v: tagger_enabled())
+        tagger_enabled()
+        beta_note = QLabel(tx("Opens from Tools → Elemental Browser, or the top bar. Anki's browser stays the same."))
+        beta_note.setWordWrap(True)
+        beta_note.setStyleSheet("color: gray;")
+        beta_layout.addWidget(beta_note)
+        beta_group.setLayout(beta_layout)
+        layout.addWidget(beta_group)
+
+        # Tag colors (right-click a tag in the sidebar → Set Tag Color); see tag_colors.py
+        tag_group = _group("Tag colors")
+        tag_layout = QVBoxLayout()
+        self.chk_tag_sidebar = QCheckBox(tx("Color tags in the sidebar"))
+        self.chk_tag_sidebar.setChecked(self.cfg.get("tag_colors_sidebar", True))
+        tag_layout.addWidget(self.chk_tag_sidebar)
+        self.chk_tag_dots = QCheckBox(tx("Color dots in the card list"))
+        self.chk_tag_dots.setChecked(self.cfg.get("tag_colors_dots", True))
+        tag_layout.addWidget(self.chk_tag_dots)
+        self.chk_tag_inherit = QCheckBox(tx("Subtags use their parent's color"))
+        self.chk_tag_inherit.setChecked(self.cfg.get("tag_colors_inherit", True))
+        tag_layout.addWidget(self.chk_tag_inherit)
+        tag_group.setLayout(tag_layout)
+        layout.addWidget(tag_group)
 
         # Theme selection group
-        theme_group = QGroupBox("Theme")
+        theme_group = _group("Theme")
         theme_layout = QVBoxLayout()
 
         # Theme dropdown — lists theme families; each swaps between a dark and a
         # light variant automatically to match Anki's current mode.
         theme_row = QHBoxLayout()
-        theme_row.addWidget(QLabel("Theme:"))
+        theme_row.addWidget(QLabel(tx("Theme:")))
         self.browser_theme_combo = QComboBox()
         current_family = _theme_family_for_key(self.cfg.get("browser_color_theme", "default"))
         theme_index = 0
@@ -4563,39 +6961,38 @@ class HeatmapSettingsDialog(QDialog):
         # Preview: sample rows drawn the way the browser draws them
         self.browser_preview = _BrowserPreview()
         theme_layout.addWidget(self.browser_preview)
-        preview_note = QLabel("Clozes are colored by number. Suspended, buried and marked cards get a tint and a "
-                              "symbol, flags tint the whole row. Follows Anki's light/dark mode.")
+        preview_note = QLabel(tx("Clozes are colored by number. Suspended, buried and marked cards get a tint and a "
+                              "symbol, flags tint the whole row. Follows Anki's light/dark mode."))
         preview_note.setWordWrap(True)
         preview_note.setStyleSheet("color: gray;")
         theme_layout.addWidget(preview_note)
         for sig in (self.browser_spacing_combo.currentIndexChanged, self.chk_state_icons.toggled,
-                    self.browser_tags_combo.currentIndexChanged):
+                    self.browser_tags_combo.currentIndexChanged, self.chk_tag_dots.toggled):
             sig.connect(lambda *_a: self._update_theme_preview())
 
         theme_group.setLayout(theme_layout)
         layout.addWidget(theme_group)
 
-        # Custom colors checkbox
-        self.chk_custom_colors = QCheckBox("Use Custom Colors (override preset theme)")
+        # Custom colors: folded away under the theme, like the main Theme page's
+        self.chk_custom_colors = QCheckBox(tx("Use custom colors (override preset theme)"))
         self.chk_custom_colors.setChecked(self.cfg.get("browser_custom_colors", False))
-        layout.addWidget(self.chk_custom_colors)
-
-        # Custom colors group
-        custom_group = QGroupBox("Custom Card Colors")
+        custom_group = QWidget()
+        custom_group.setObjectName("hmCardBody")
         custom_layout = QVBoxLayout()
+        custom_layout.setContentsMargins(0, 0, 0, 0)
 
         # Initialize browser color inputs dict
         self.browser_color_inputs = {}
         self.browser_color_btns = {}
 
         # Card state colors
-        state_colors = QGroupBox("Card States")
+        state_colors = _group("Card states")
         state_layout = QGridLayout()
         state_color_defs = [
-            ("browser_bg_primary", "Background:", self.cfg.get("browser_bg_primary", "#1e1e1e")),
-            ("browser_bg_secondary", "Alt Row:", self.cfg.get("browser_bg_secondary", "#252525")),
-            ("browser_text_normal", "Text:", self.cfg.get("browser_text_normal", "#e0e0e0")),
-            ("browser_selection", "Selection:", self.cfg.get("browser_selection", "#8e44ad")),
+            ("browser_bg_primary", tx("Background:"), self.cfg.get("browser_bg_primary", "#1e1e1e")),
+            ("browser_bg_secondary", tx("Alt row:"), self.cfg.get("browser_bg_secondary", "#252525")),
+            ("browser_text_normal", tx("Text:"), self.cfg.get("browser_text_normal", "#e0e0e0")),
+            ("browser_selection", tx("Selection:"), self.cfg.get("browser_selection", "#8e44ad")),
         ]
         for row, (key, label, default) in enumerate(state_color_defs):
             state_layout.addWidget(QLabel(label), row, 0)
@@ -4616,15 +7013,15 @@ class HeatmapSettingsDialog(QDialog):
         custom_layout.addWidget(state_colors)
 
         # Suspended/Buried/Marked colors
-        special_colors = QGroupBox("Suspended / Buried / Marked")
+        special_colors = _group("Suspended / buried / marked")
         special_layout = QGridLayout()
         special_color_defs = [
-            ("browser_bg_suspended", "Suspended BG:", self.cfg.get("browser_bg_suspended", "#3a2f1a")),
-            ("browser_text_suspended", "Suspended Text:", self.cfg.get("browser_text_suspended", "#d4af37")),
-            ("browser_bg_buried", "Buried BG:", self.cfg.get("browser_bg_buried", "#1a2a3a")),
-            ("browser_text_buried", "Buried Text:", self.cfg.get("browser_text_buried", "#6c91b0")),
-            ("browser_bg_marked", "Marked BG:", self.cfg.get("browser_bg_marked", "#3a1a3a")),
-            ("browser_text_marked", "Marked Text:", self.cfg.get("browser_text_marked", "#c792ea")),
+            ("browser_bg_suspended", tx("Suspended BG:"), self.cfg.get("browser_bg_suspended", "#3a2f1a")),
+            ("browser_text_suspended", tx("Suspended text:"), self.cfg.get("browser_text_suspended", "#d4af37")),
+            ("browser_bg_buried", tx("Buried BG:"), self.cfg.get("browser_bg_buried", "#1a2a3a")),
+            ("browser_text_buried", tx("Buried text:"), self.cfg.get("browser_text_buried", "#6c91b0")),
+            ("browser_bg_marked", tx("Marked BG:"), self.cfg.get("browser_bg_marked", "#3a1a3a")),
+            ("browser_text_marked", tx("Marked text:"), self.cfg.get("browser_text_marked", "#c792ea")),
         ]
         for row, (key, label, default) in enumerate(special_color_defs):
             special_layout.addWidget(QLabel(label), row, 0)
@@ -4645,16 +7042,16 @@ class HeatmapSettingsDialog(QDialog):
         custom_layout.addWidget(special_colors)
 
         # Flag colors
-        flag_colors = QGroupBox("Flag Colors")
+        flag_colors = _group("Flag colors")
         flag_layout = QGridLayout()
         flag_color_defs = [
-            ("browser_flag_1", "Flag 1 (Red):", self.cfg.get("browser_flag_1", "#e25555")),
-            ("browser_flag_2", "Flag 2 (Orange):", self.cfg.get("browser_flag_2", "#ff9632")),
-            ("browser_flag_3", "Flag 3 (Green):", self.cfg.get("browser_flag_3", "#32cd32")),
-            ("browser_flag_4", "Flag 4 (Blue):", self.cfg.get("browser_flag_4", "#56b4e9")),
-            ("browser_flag_5", "Flag 5 (Pink):", self.cfg.get("browser_flag_5", "#ff82ab")),
-            ("browser_flag_6", "Flag 6 (Teal):", self.cfg.get("browser_flag_6", "#009688")),
-            ("browser_flag_7", "Flag 7 (Purple):", self.cfg.get("browser_flag_7", "#7c4dff")),
+            ("browser_flag_1", tx("Flag 1 (red):"), self.cfg.get("browser_flag_1", "#e25555")),
+            ("browser_flag_2", tx("Flag 2 (orange):"), self.cfg.get("browser_flag_2", "#ff9632")),
+            ("browser_flag_3", tx("Flag 3 (green):"), self.cfg.get("browser_flag_3", "#32cd32")),
+            ("browser_flag_4", tx("Flag 4 (blue):"), self.cfg.get("browser_flag_4", "#56b4e9")),
+            ("browser_flag_5", tx("Flag 5 (pink):"), self.cfg.get("browser_flag_5", "#ff82ab")),
+            ("browser_flag_6", tx("Flag 6 (teal):"), self.cfg.get("browser_flag_6", "#009688")),
+            ("browser_flag_7", tx("Flag 7 (purple):"), self.cfg.get("browser_flag_7", "#7c4dff")),
         ]
         for row, (key, label, default) in enumerate(flag_color_defs):
             flag_layout.addWidget(QLabel(label), row, 0)
@@ -4675,7 +7072,29 @@ class HeatmapSettingsDialog(QDialog):
         custom_layout.addWidget(flag_colors)
 
         custom_group.setLayout(custom_layout)
-        layout.addWidget(custom_group)
+        fold_btn = QToolButton()
+        fold_btn.setObjectName("hmFold")
+        fold_btn.setCheckable(True)
+        fold_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        fold_btn.setArrowType(Qt.ArrowType.RightArrow)
+        fold_btn.setText(tx("Customize colors"))
+        fold_body = QWidget()
+        fold_body.setObjectName("hmCardBody")
+        fbl = QVBoxLayout(fold_body)
+        fbl.setContentsMargins(0, 0, 0, 0)
+        fbl.addWidget(self.chk_custom_colors)
+        fbl.addWidget(custom_group)
+        fold_body.setVisible(self.chk_custom_colors.isChecked())
+        if self.chk_custom_colors.isChecked():
+            fold_btn.setChecked(True)
+            fold_btn.setArrowType(Qt.ArrowType.DownArrow)
+
+        def _fold(on):
+            fold_body.setVisible(on)
+            fold_btn.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+        fold_btn.toggled.connect(_fold)
+        theme_layout.addWidget(fold_btn)
+        theme_layout.addWidget(fold_body)
 
         # Enable/disable based on checkboxes
         self.chk_browser_theme.toggled.connect(theme_group.setEnabled)
@@ -4777,7 +7196,8 @@ class HeatmapSettingsDialog(QDialog):
 
         if hasattr(self, "browser_preview"):
             self.browser_preview.apply(colors, self.browser_spacing_combo.currentData(),
-                                       self.chk_state_icons.isChecked(), self.browser_tags_combo.currentData())
+                                       self.chk_state_icons.isChecked(), self.browser_tags_combo.currentData(),
+                                       self.chk_tag_dots.isChecked())
 
     def _set_all_deck_checks(self, checked):
         """Set all deck checkboxes to checked or unchecked."""
@@ -4792,10 +7212,11 @@ class HeatmapSettingsDialog(QDialog):
     def save(self):
         try:
             self._do_save()
+            touch.forget_decks()
         except Exception as e:
             traceback.print_exc()
-            showInfo(f"Elemental could not save settings:\n\n{e}\n\n"
-                     "Your other settings were not changed. Please report this on AnkiWeb.")
+            showInfo(tx("Elemental could not save settings:") + f"\n\n{e}\n\n"
+                     + tx("Your other settings were not changed. Please report this on AnkiWeb."))
 
     def _do_save(self):
         ag = []
@@ -4826,16 +7247,45 @@ class HeatmapSettingsDialog(QDialog):
         self.cfg['cell_shape'] = self.cell_shape_combo.currentData()
         self.cfg['heatmap_width'] = self.heatmap_width_slider.value()
         self.cfg['animations'] = self.animations_combo.currentData()
+        self.cfg['card_milestones'] = self.chk_card_milestones.isChecked()
+        self.cfg['deck_progress'] = self.chk_deck_progress.isChecked()
+        self.cfg['milestone_steps'] = self.milestone_pills.values()
+        self.cfg['deck_progress_steps'] = self.progress_pills.values()
+        self.cfg['best_day_notify'] = self.chk_best_notify.isChecked()
+        self.cfg['best_day_mark'] = self.chk_best_mark.isChecked()
+        self.cfg['session_wrap'] = self.chk_session_wrap.isChecked()
+        self.cfg['streak_marks'] = self.chk_streak_marks.isChecked()
         # never set and left as it was: stays automatic (on only without the graphics chip)
+        if touch.phone():
+            self.cfg["touch_taps"] = self.chk_touch_taps.isChecked()
+            self.cfg["touch_full"] = self.chk_touch_full.isChecked()
+            self.cfg["touch_swipe"] = self.chk_touch_swipe.isChecked()
+            self.cfg["touch_sync"] = self.chk_touch_sync.isChecked()
+            self.cfg["touch_color"] = self.chk_touch_color.isChecked()
+            self.cfg["touch_pics"] = self.chk_touch_pics.isChecked()
         lp = self.chk_low_power.isChecked()
         self.cfg['low_power'] = None if self._low_power_auto is not None and lp == self._low_power_auto else lp
         self.cfg['enable_browser_theme'] = self.chk_browser_theme.isChecked()
+        self.cfg['beta_elemental_browser'] = self.chk_beta_browser.isChecked()
+        self.cfg['eb_toolbar'] = self.chk_eb_toolbar.isChecked()
+        self.cfg['eb_tagger'] = self.chk_eb_tagger.isChecked()
+        self.cfg['eb_tag_base'] = re.sub(r"\s+", "_", self.eb_tag_base_combo.currentText().strip()).strip(":")
         self.cfg['enable_editor_theme'] = self.chk_editor_theme.isChecked()
         self.cfg['browser_color_theme'] = self.browser_theme_combo.currentData()
         self.cfg['browser_row_spacing'] = self.browser_spacing_combo.currentData()
         self.cfg['browser_state_icons'] = self.chk_state_icons.isChecked()
         self.cfg['browser_tag_display'] = self.browser_tags_combo.currentData()
         self.cfg['browser_custom_colors'] = self.chk_custom_colors.isChecked()
+        self.cfg['tag_colors_sidebar'] = self.chk_tag_sidebar.isChecked()
+        self.cfg['tag_colors_dots'] = self.chk_tag_dots.isChecked()
+        self.cfg['tag_colors_inherit'] = self.chk_tag_inherit.isChecked()
+        if hasattr(self, "ak_size"):
+            px = self.ak_size.value()
+            self.cfg['anking_text_size'] = 0 if px == getattr(self, "_ak_own_size", 36) else px
+            w = self.ak_column.value()
+            self.cfg['anking_column'] = 0 if w == getattr(self, "_ak_own_column", 760) else w
+        # colors set from the sidebar while this window was open: keep them
+        self.cfg['tag_colors'] = (config_file.read(__name__) or {}).get('tag_colors', self.cfg.get('tag_colors', {}))
 
         # Save custom browser colors
         for key, inp in self.browser_color_inputs.items():
@@ -4846,6 +7296,14 @@ class HeatmapSettingsDialog(QDialog):
         self.cfg['modern_deck_theme'] = self.chk_modern.isChecked()
         self.cfg['enable_deck_glass'] = self.chk_deck_glass.isChecked()
         self.cfg['show_deck_ratio'] = self.chk_ratio.isChecked()
+        self.cfg['home_layout'] = "aether" if self.home_layout_combo.currentIndex() == 1 else "classic"
+        self.cfg['language'] = self.language_combo.currentData() or ""
+        share = tuple(c.isChecked() for c in (self.chk_sync_records, self.chk_sync_settings, self.chk_sync_theme))
+        if share != self._sync_was:         # (left alone otherwise: they may be on in another Anki profile)
+            self.cfg.update(zip(("sync_records", "sync_settings", "sync_theme"), share), sync_profile=mw.pm.name)
+        self.cfg['home_greeting'] = self.chk_home_greet.isChecked()
+        self.cfg['greeting_name'] = " ".join(self.greet_name.text().split())
+        self.cfg['greeting_line'] = self.chk_greet_line.isChecked()
         self.cfg['deck_count_pills'] = self.chk_count_pills.isChecked()
         self.cfg['home_always_dark'] = self.chk_home_dark.isChecked()
         self.cfg['deck_list_width'] = self.deck_width_slider.value()
@@ -4853,20 +7311,20 @@ class HeatmapSettingsDialog(QDialog):
 
         self.cfg['display_mode'] = self.mode_combo.currentData()
         self.cfg['avg_period'] = self.avg_combo.currentData()
+        d = self.avg_start.date()
+        self.cfg['avg_start'] = date(d.year(), d.month(), d.day()).isoformat()
         self.cfg['glass_opacity'] = self.opacity_slider.value() / 100.0
+        self.cfg['glass_blur'] = self.blur_slider.value()
 
         # Intensity settings - convert slider back to exponent
         # Slider: 30-100, where higher = more visible low activity
         # Exponent: 1.0-0.3, where lower = more visible low activity
-        intensity_val = self.intensity_slider.value()
-        self.cfg['cell_intensity_curve'] = round(1.1 - (intensity_val / 100.0), 2)
-        self.cfg['cell_min_opacity'] = self.min_opacity_slider.value() / 100.0
-        self.cfg['color_gradient_mode'] = self.gradient_mode_combo.currentData()
-        self.cfg['shade_dark_factor'] = self.shade_slider.value() / 100.0
+        self.cfg['color_gradient_mode'] = 'glow'
+        self.cfg['glow_inverted'] = self.chk_glow_invert.isChecked()
         self.cfg['glow_contrast'] = self.glow_slider.value() / 100.0
-        self.cfg['color_scale_max'] = self.color_scale_max_spin.value()
 
         self.cfg['weeks_ahead'] = self.weeks_ahead_spin.value()
+        self.cfg['week_start'] = self.week_start_combo.currentData() or "sun"
         self.cfg['separate_months'] = self.chk_sep_months.isChecked()
         self.cfg['forecast_shading'] = self.chk_forecast_shading.isChecked()
 
@@ -4883,11 +7341,22 @@ class HeatmapSettingsDialog(QDialog):
             if QColor.isValidColor(color):
                 self.cfg[key] = color
         self.cfg['heatmap_theme'] = self._theme_key    # write_config keeps My colors while a theme is chosen
+        rot = (self._rot_mode_val, self.rot_days.value(), self._rot_pool_val,
+               tuple(self._rot_chosen), self._theme_key)
+        self.cfg['theme_rotation'], self.cfg['theme_rotation_days'], self.cfg['theme_rotation_pool'] = rot[:3]
+        self.cfg['theme_rotation_themes'] = list(self._rot_chosen) + self._rot_away
+        if rot[0] != "off" and rot != self._rot_start:
+            theme_rotation.restart(self.cfg)     # count from the theme chosen now
+            self._rot_start = rot
 
         # Save custom heatmap mode settings
         self.cfg['show_mode_time']           = self.chk_show_time_mode.isChecked()
         self.cfg['show_mode_newcards']       = self.chk_show_nc_mode.isChecked()
         self.cfg['show_mode_focus']          = self.chk_show_focus_mode.isChecked()
+        self.cfg['show_mode_retention']      = self.chk_show_ret_mode.isChecked()
+        self.cfg['show_mode_speed']          = self.chk_show_speed_mode.isChecked()
+        self.cfg['show_mode_journal']        = self.chk_show_journal_mode.isChecked()
+        self.cfg['journal_deck']             = int(self.journal_deck_combo.currentData() or 0)
         self.cfg['color_scale_max_time']     = self.time_scale_spin.value()
         self.cfg['color_scale_max_newcards'] = self.nc_scale_spin.value()
 
@@ -4912,7 +7381,8 @@ class HeatmapSettingsDialog(QDialog):
         self.cfg['retention_scope_decks'] = scoped_decks
 
         # Save FSRS simulation settings
-        self.cfg['fsrs_simulation_enabled'] = self.chk_fsrs_enabled.isChecked()
+        if getattr(self, "_fsrs_available", False):       # FSRS off in Anki: keep what was chosen
+            self.cfg['fsrs_simulation_enabled'] = self.fc_mode_combo.currentData() == "fsrs"
         self.cfg['fsrs_simulation_days'] = self.fsrs_days_spin.value()
         self.cfg['fsrs_simulation_retention'] = self.fsrs_ret_slider.value() / 100.0
         self.cfg['fsrs_simulation_max_reviews'] = self.fsrs_max_rev_spin.value()
@@ -4945,10 +7415,12 @@ class HeatmapSettingsDialog(QDialog):
         self.cfg['time_overview'] = self.chk_time_overview.isChecked()
         self.cfg['time_desk_time'] = self.chk_time_desk.isChecked()
         if (bool(self.cfg.get('focus_away_is_lookup', False)) != self.chk_away_lookup.isChecked()
-                or bool(self.cfg.get('focus_reading_counts', False)) != self.chk_reading_counts.isChecked()):
+                or bool(self.cfg.get('focus_reading_counts', False)) != self.chk_reading_counts.isChecked()
+                or bool(self.cfg.get('focus_scroll_left_out', True)) != self.chk_scroll_out.isChecked()):
             time_left.refit()       # past days' focus scores use these too
         self.cfg['focus_away_is_lookup'] = self.chk_away_lookup.isChecked()
         self.cfg['focus_reading_counts'] = self.chk_reading_counts.isChecked()
+        self.cfg['focus_scroll_left_out'] = self.chk_scroll_out.isChecked()
         self.cfg['focus_lookup_key'] = self.focus_lookup_key.keySequence().toString()
         self.cfg['time_show_as'] = self.time_show_as.currentData()
         self.cfg['day_topic_tag'] = self.day_topic_tag.currentText().strip().strip(":")
@@ -4963,6 +7435,7 @@ class HeatmapSettingsDialog(QDialog):
         self.cfg['review_pill_target'] = self.rp_target.value()
         self.cfg['review_pill_window'] = self.rp_window.currentData()
         self.cfg['review_pill_focus_cue'] = self.chk_rp_focus.isChecked()
+        self.cfg['review_pill_progress'] = self.chk_rp_progress.isChecked()
         ring = self.rp_ring.currentData()
         self.cfg['review_pill_focus_ring'] = ring != "off"
         if ring != "off":
@@ -4979,6 +7452,10 @@ class HeatmapSettingsDialog(QDialog):
         self.cfg['pomo_pause_away'] = self.chk_rp_pomo_pause.isChecked()
         self.cfg['pomo_drift_break'] = self.chk_rp_pomo_drift.isChecked()
         self.cfg['pomo_notify'] = self.chk_rp_pomo_notify.isChecked()
+        self.cfg['pomo_chime'] = self.chk_rp_pomo_chime.isChecked()
+        self.cfg['pomo_chime_volume'] = self.rp_chime_vol.value()
+        for kind, pick in self.rp_chime_pick.items():
+            self.cfg[f'pomo_chime_{kind}'] = pick.currentData()
 
         # Background photo
         self.cfg['background_enabled'] = self.chk_bg_enabled.isChecked()
@@ -4993,512 +7470,29 @@ class HeatmapSettingsDialog(QDialog):
         if self.cfg['background_enabled'] and self.cfg['background_source'] == "mine" and not background.photos():
             other = background.other_addon()
             if other and other["photos"] and askUser(
-                    f"Your background folder is empty. Copy the {len(other['photos'])} photos "
-                    f"from {other['name']}?", parent=self):
+                    tx("Your background folder is empty. Copy the {n} photos from {name}?", n=len(other["photos"]), name=other["name"]), parent=self):
                 background.copy_from_other()
 
         # Stats bar settings
         self.cfg['show_stats_bar'] = self.chk_show_stats_bar.isChecked()
         self.cfg['streak_display'] = self.streak_combo.currentData()
 
+        before = get_config()
+        photo_packs.remember(before, self.cfg)
+        new_look = background.look(before) != background.look(self.cfg)
         write_config(self.cfg)
+        if share != self._sync_was:
+            device_sync.switched()
+        tag_colors.settings_changed()   # open browsers redraw with the new tag color choices
+        elemental_browser.update_menu()  # Tools → Elemental Browser shows only while it's on
         self.accept()
+        if new_look:
+            transitions.cover()         # another theme or photo: fade to it
         mw.reset()
+        if new_look:
+            background.redraw_now()
         background._redraw_toolbar()    # mw.reset() leaves the top bar as it was
-
-class HeatmapNoteDialog(QDialog):
-    """Exams and a note for one day, styled like the settings window."""
-
-    def __init__(self, date_str, current_note="", exam_data=None, parent=None):
-        super().__init__(parent)
-        self.setObjectName("hmSettings")
-        self.date_str = date_str
-        self.note_text = current_note
-        try:
-            d = datetime.datetime.strptime(date_str, "%Y-%m-%d")
-            self.nice_date = f"{d.strftime('%A, %B')} {d.day}" + ("" if d.year == date.today().year else f", {d.year}")
-        except ValueError:
-            self.nice_date = date_str
-        self.setWindowTitle(self.nice_date)
-        self.setMinimumWidth(420)
-
-        # Convert old single-exam format to list format
-        if exam_data is None:
-            self.exams = []
-        elif isinstance(exam_data, list):
-            self.exams = exam_data.copy()
-        else:
-            # Old format: single dict
-            self.exams = [exam_data]
-
-        self.exam_widgets = []
-        self.night = _is_dark_mode()
-        self.pal = _settings_palette(self.night)
-        self.setStyleSheet(_settings_css(self.night) + """
-QLabel#hmSection {{ font-weight: 600; color: {text}; padding-top: 12px; }}
-QDialog#hmSettings QLineEdit#hmField {{ padding: 4px 9px; min-height: 22px; border-radius: 7px;
-    border: 1px solid {border}; background: {win}; color: {text}; }}
-QDialog#hmSettings QPlainTextEdit#hmNote {{ background: {card}; border: 1px solid {border}; border-radius: 10px;
-    padding: 6px 8px; color: {text}; }}
-QDialog#hmSettings QLineEdit#hmField:focus, QDialog#hmSettings QPlainTextEdit#hmNote:focus {{ border-color: {accent}; }}
-QToolButton#hmAdd {{ border: none; color: {accent}; font-weight: 600; padding: 2px 0px; }}
-QToolButton#hmRemove {{ border: none; color: {sub}; padding: 2px 2px; }}
-QToolButton#hmRemove:hover {{ color: {text}; }}
-""".format(**self.pal))
-        self.setup_ui()
-
-    def setup_ui(self):
-        body = QWidget()
-        body.setObjectName("hmPageBody")
-        v = QVBoxLayout(body)
-        v.setContentsMargins(22, 18, 22, 18)
-        v.setSpacing(6)
-        title = QLabel(self.nice_date)
-        title.setObjectName("hmPageTitle")
-        v.addWidget(title)
-        sub = QLabel("Mark an exam or write a note for this day.")
-        sub.setObjectName("hmPageSub")
-        v.addWidget(sub)
-
-        def section(text):
-            lbl = QLabel(text)
-            lbl.setObjectName("hmSection")
-            return lbl
-
-        # Exams: a card with one row per exam and the add button under them
-        v.addWidget(section("Exams and deadlines"))
-        card = QFrame()
-        card.setObjectName("hmCard")
-        eg = QVBoxLayout(card)
-        eg.setContentsMargins(12, 10, 12, 10)
-        eg.setSpacing(8)
-        self.exams_container = QWidget()
-        self.exams_layout = QVBoxLayout(self.exams_container)
-        self.exams_layout.setContentsMargins(0, 0, 0, 0)
-        self.exams_layout.setSpacing(8)
-        eg.addWidget(self.exams_container)
-        add_btn = QToolButton()
-        add_btn.setObjectName("hmAdd")
-        add_btn.setText("+ Add exam")
-        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        add_btn.clicked.connect(lambda: self.add_exam_row("", "#e74c3c", focus=True))
-        eg.addWidget(add_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        v.addWidget(card)
-        for exam in self.exams:
-            self.add_exam_row(exam.get("label", "Exam"), exam.get("color", "#e74c3c"))
-        self.exams_container.setVisible(bool(self.exam_widgets))
-
-        # Note: the text box is the card
-        v.addWidget(section("Note"))
-        self.text_edit = QPlainTextEdit()
-        self.text_edit.setObjectName("hmNote")
-        self.text_edit.setAttribute(Qt.WidgetAttribute.WA_MacShowFocusRect, False)   # the border shows focus
-        self.text_edit.setPlaceholderText("What happened this day?")
-        self.text_edit.setPlainText(self.note_text)
-        self.text_edit.setFixedHeight(96)
-        v.addWidget(self.text_edit)
-        v.addStretch()
-
-        footer = QWidget()
-        footer.setObjectName("hmFooter")
-        fl = QHBoxLayout(footer)
-        fl.setContentsMargins(16, 10, 16, 10)
-        fl.addStretch()
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        fl.addWidget(btns)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(body, 1)
-        layout.addWidget(footer)
-
-    def _swatch_css(self, color):
-        return (f"QPushButton {{ background-color: {color}; border: 2px solid {self.pal['card']}; border-radius: 11px; }}"
-                f"QPushButton:hover {{ border-color: {self.pal['border']}; }}")
-
-    def add_exam_row(self, label="", color="#e74c3c", focus=False):
-        row = QWidget()
-        row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(0, 0, 0, 0)
-        row_layout.setSpacing(8)
-
-        color_btn = QPushButton()
-        color_btn.setFixedSize(22, 22)
-        color_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        color_btn.setToolTip("Color")
-        color_btn.setStyleSheet(self._swatch_css(color))
-        row_layout.addWidget(color_btn)
-
-        lbl_input = QLineEdit()
-        lbl_input.setObjectName("hmField")
-        lbl_input.setAttribute(Qt.WidgetAttribute.WA_MacShowFocusRect, False)
-        lbl_input.setPlaceholderText("Exam name")
-        lbl_input.setText(label)
-        row_layout.addWidget(lbl_input, 1)
-
-        del_btn = QToolButton()
-        del_btn.setObjectName("hmRemove")
-        del_btn.setText("Remove")
-        del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        row_layout.addWidget(del_btn)
-
-        widget_data = {"row": row, "label": lbl_input, "color": color, "color_btn": color_btn}
-
-        def pick_color(checked=False, wd=widget_data):
-            c = QColorDialog.getColor(QColor(wd["color"]), self)
-            if c.isValid():
-                wd["color"] = c.name()
-                wd["color_btn"].setStyleSheet(self._swatch_css(c.name()))
-        color_btn.clicked.connect(pick_color)
-
-        self.exam_widgets.append(widget_data)
-        self.exams_layout.addWidget(row)
-        self.exams_container.setVisible(True)
-        if focus:
-            lbl_input.setFocus()
-
-        def remove_row(checked=False, wd=widget_data):
-            self.exam_widgets.remove(wd)
-            wd["row"].deleteLater()
-            self.exams_container.setVisible(bool(self.exam_widgets))
-        del_btn.clicked.connect(remove_row)
-
-    def get_text(self):
-        return self.text_edit.toPlainText().strip()
-
-    def get_exam_result(self):
-        result = []
-        for wd in self.exam_widgets:
-            label = wd["label"].text().strip()
-            color = wd["color"]
-            if label:  # Only include if label is not empty
-                if not QColor.isValidColor(color):
-                    color = "#e74c3c"
-                result.append({"label": label, "color": color})
-        return result if result else None
-
-class BacktestDialog(QDialog):
-    """
-    Validates the FSRS new-card predictor against your actual historical review data.
-
-    Columns:
-      New Cards  – cards you introduced that day (first-ever review in revlog)
-      Predicted  – reviews FSRS expects from those cards on this day
-      + Baseline – predicted + estimated daily existing-card workload
-      Actual     – all reviews you actually did (new + existing cards)
-      Diff       – Actual minus (Predicted + Baseline)
-
-    "Calibrate from History" fits the two unknowns (stability scale, baseline)
-    to minimise Diff.  "Save Calibration" applies them to future forecasts.
-    """
-
-    WINDOWS = [("30 days", 30), ("60 days", 60), ("90 days", 90), ("180 days", 180)]
-    COLS    = ["Date", "New Cards", "Predicted", "+ Baseline", "Actual", "Diff"]
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("FSRS Forecast Validation")
-        self.setMinimumSize(820, 560)
-        self._calib = None   # holds last calibration result
-        self._data  = None   # holds last backtest data
-
-        # Theme colours
-        try:
-            from aqt.theme import theme_manager
-            night = theme_manager.get_night_mode()
-        except Exception:
-            night = False
-
-        if night:
-            self._bg        = "#1e1e2e"
-            self._alt_bg    = "#262636"
-            self._text      = "#cdd6f4"
-            self._header_bg = "#313244"
-            self._border    = "#45475a"
-            self._hi_bg     = "#1e3a5f"   # new-card row highlight (dark blue)
-            self._hi_text   = "#89b4fa"
-            self._good      = "#a6e3a1"
-            self._bad       = "#f38ba8"
-        else:
-            self._bg        = "#ffffff"
-            self._alt_bg    = "#f4f4f8"
-            self._text      = "#1a1a2e"
-            self._header_bg = "#e0e0f0"
-            self._border    = "#c0c0d0"
-            self._hi_bg     = "#dbeeff"   # new-card row highlight (light blue)
-            self._hi_text   = "#1a5fa0"
-            self._good      = "#2d7a4f"
-            self._bad       = "#b00020"
-
-        self._apply_theme()
-        self._build_ui()
-
-    def _apply_theme(self):
-        self.setStyleSheet(f"""
-            QDialog, QWidget {{
-                background: {self._bg};
-                color: {self._text};
-                font-size: 12px;
-            }}
-            QLabel {{ color: {self._text}; }}
-            QPushButton {{
-                background: {self._header_bg};
-                color: {self._text};
-                border: 1px solid {self._border};
-                border-radius: 4px;
-                padding: 4px 10px;
-            }}
-            QPushButton:hover {{ background: {self._border}; }}
-            QComboBox {{
-                background: {self._alt_bg};
-                color: {self._text};
-                border: 1px solid {self._border};
-                border-radius: 4px;
-                padding: 2px 6px;
-            }}
-            QTableWidget {{
-                background: {self._bg};
-                color: {self._text};
-                gridline-color: {self._border};
-                border: 1px solid {self._border};
-                alternate-background-color: {self._alt_bg};
-            }}
-            QHeaderView::section {{
-                background: {self._header_bg};
-                color: {self._text};
-                border: 1px solid {self._border};
-                padding: 4px;
-                font-weight: bold;
-            }}
-            QTableWidget::item:selected {{
-                background: {self._hi_bg};
-                color: {self._hi_text};
-            }}
-        """)
-
-    def _build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(8)
-
-        # ── Controls row ──────────────────────────────────────────────────────
-        ctrl = QHBoxLayout()
-        ctrl.addWidget(QLabel("Window:"))
-        self._window_combo = QComboBox()
-        for label, days in self.WINDOWS:
-            self._window_combo.addItem(label, days)
-        self._window_combo.setCurrentIndex(2)
-        ctrl.addWidget(self._window_combo)
-        ctrl.addSpacing(12)
-
-        self._run_btn = QPushButton("Run Validation")
-        self._run_btn.clicked.connect(self._run)
-        ctrl.addWidget(self._run_btn)
-
-        self._calib_btn = QPushButton("Calibrate from History")
-        self._calib_btn.setToolTip(
-            "Fit baseline + stability-scale to your actual review data, "
-            "then fill the '+ Baseline' column.")
-        self._calib_btn.clicked.connect(self._calibrate)
-        self._calib_btn.setEnabled(False)
-        ctrl.addWidget(self._calib_btn)
-
-        self._save_btn = QPushButton("Save Calibration")
-        self._save_btn.setToolTip(
-            "Write the calibrated values to config so future forecasts use them.")
-        self._save_btn.clicked.connect(self._save_calibration)
-        self._save_btn.setEnabled(False)
-        ctrl.addWidget(self._save_btn)
-
-        ctrl.addStretch()
-        root.addLayout(ctrl)
-
-        # ── Stats / calibration bar ───────────────────────────────────────────
-        self._stats_lbl = QLabel("Run validation to see results.")
-        self._stats_lbl.setWordWrap(True)
-        self._stats_lbl.setStyleSheet(
-            f"color:{self._text}; padding:6px; border:1px solid {self._border};"
-            f"border-radius:4px; background:{self._alt_bg};")
-        root.addWidget(self._stats_lbl)
-
-        # ── Legend ────────────────────────────────────────────────────────────
-        legend = QLabel(
-            f"<span style='background:{self._hi_bg};color:{self._hi_text};"
-            f"padding:1px 6px;border-radius:3px;'>■ New cards introduced</span>"
-            f"&nbsp;&nbsp;"
-            f"<i style='color:{self._text};font-size:11px;'>"
-            f"Predicted = new-card reviews only.&nbsp; "
-            f"+ Baseline adds estimated existing-deck workload after calibration.&nbsp; "
-            f"Actual = all reviews (new + existing).</i>"
-        )
-        legend.setWordWrap(True)
-        root.addWidget(legend)
-
-        # ── Table ─────────────────────────────────────────────────────────────
-        self._table = QTableWidget(0, len(self.COLS))
-        self._table.setHorizontalHeaderLabels(self.COLS)
-        self._table.horizontalHeader().setStretchLastSection(True)
-        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._table.setAlternatingRowColors(True)
-        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._table.verticalHeader().setVisible(False)
-        self._table.setShowGrid(True)
-        for col, w in enumerate([90, 80, 78, 82, 72, 60]):
-            self._table.setColumnWidth(col, w)
-        root.addWidget(self._table)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
-        btn_row.addWidget(close_btn)
-        root.addLayout(btn_row)
-
-    # ── Run ───────────────────────────────────────────────────────────────────
-
-    def _run(self):
-        self._run_btn.setEnabled(False)
-        self._stats_lbl.setText("Running…")
-        QApplication.processEvents()
-        try:
-            days_back = self._window_combo.currentData()
-            eng = FastEngine()
-            self._data = eng.get_backtest_data(days_back=days_back)
-            self._calib = None
-            self._populate()
-            self._calib_btn.setEnabled(True)
-        except Exception as exc:
-            import traceback
-            self._stats_lbl.setText(
-                f"<span style='color:{self._bad};'>Error: {exc}</span>")
-            traceback.print_exc()
-        finally:
-            self._run_btn.setEnabled(True)
-
-    # ── Calibrate ─────────────────────────────────────────────────────────────
-
-    def _calibrate(self):
-        if self._data is None:
-            return
-        self._calib_btn.setEnabled(False)
-        self._stats_lbl.setText("Calibrating…")
-        QApplication.processEvents()
-        try:
-            days_back = self._window_combo.currentData()
-            eng = FastEngine()
-            self._calib = eng._compute_calibration(days_back=days_back)
-            self._populate()
-            self._save_btn.setEnabled(True)
-        except Exception as exc:
-            import traceback
-            self._stats_lbl.setText(
-                f"<span style='color:{self._bad};'>Calibration error: {exc}</span>")
-            traceback.print_exc()
-        finally:
-            self._calib_btn.setEnabled(True)
-
-    def _save_calibration(self):
-        if self._calib is None:
-            return
-        cfg = get_config()
-        cfg['backtest_stability_scale']    = self._calib['stability_scale']
-        cfg['backtest_existing_baseline']  = self._calib['baseline_per_day']
-        write_config(cfg)
-        self._stats_lbl.setText(
-            self._stats_lbl.text() +
-            f"<br><b style='color:{self._good};'>Calibration saved.</b> "
-            f"Future forecasts will use scale = {self._calib['stability_scale']:.3f}, "
-            f"baseline = {self._calib['baseline_per_day']:.1f} reviews/day.")
-        self._save_btn.setEnabled(False)
-
-    # ── Populate table ────────────────────────────────────────────────────────
-
-    def _populate(self):
-        data      = self._data
-        dates     = data['dates']
-        new_cards = data['new_cards']
-        predicted = data['predicted']
-        actual    = data['actual']
-
-        baseline  = self._calib['baseline_per_day'] if self._calib else 0.0
-        scale     = self._calib['stability_scale']  if self._calib else 1.0
-
-        rows = [(d, new_cards.get(d, 0), predicted.get(d, 0), actual.get(d, 0))
-                for d in dates
-                if new_cards.get(d, 0) or predicted.get(d, 0) or actual.get(d, 0)]
-
-        self._table.setRowCount(len(rows))
-        for r, (d, nc, raw_pred, act) in enumerate(rows):
-            pred     = int(round(raw_pred * scale))
-            adj_pred = int(round(pred + baseline))
-            diff     = act - adj_pred
-            is_new   = nc > 0
-            diff_str = (f"+{diff}" if diff >= 0 else str(diff))
-
-            vals = [d.strftime("%Y-%m-%d"), str(nc), str(pred),
-                    str(adj_pred) if self._calib else "—",
-                    str(act), diff_str if self._calib else "—"]
-
-            for c, v in enumerate(vals):
-                item = QTableWidgetItem(v)
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                # Row tint for days with new cards
-                if is_new:
-                    item.setForeground(QColor(self._hi_text))
-                    item.setBackground(QColor(self._hi_bg))
-                # Colour the Diff cell
-                if c == 5 and self._calib and v not in ("—", ""):
-                    try:
-                        dv = int(v.lstrip("+"))
-                        frac = abs(dv) / max(1, act)
-                        item.setForeground(
-                            QColor(self._bad if frac > 0.25 else self._good))
-                    except ValueError:
-                        pass
-                self._table.setItem(r, c, item)
-
-        # ── Stats bar ─────────────────────────────────────────────────────────
-        total_new  = sum(new_cards.values())
-        total_pred = sum(int(round(predicted.get(d, 0) * scale)) for d in dates)
-        total_act  = sum(actual.values())
-
-        # MAE and correlation using adjusted predictions on days where pred > 0
-        pred_days = [(int(round(predicted[d] * scale + baseline)), actual.get(d, 0))
-                     for d in predicted if predicted[d] > 0]
-
-        if pred_days:
-            mae = sum(abs(p - a) for p, a in pred_days) / len(pred_days)
-            ps  = [float(p) for p, _ in pred_days]
-            as_ = [float(a) for _, a in pred_days]
-            n   = len(ps)
-            mp, ma = sum(ps)/n, sum(as_)/n
-            num  = sum((p-mp)*(a-ma) for p, a in zip(ps, as_))
-            den  = (sum((p-mp)**2 for p in ps) * sum((a-ma)**2 for a in as_))**0.5
-            corr = num / den if den > 0 else 0.0
-
-            calib_info = ""
-            if self._calib:
-                calib_info = (
-                    f"&nbsp;|&nbsp; <b>Scale:</b> {scale:.3f} "
-                    f"&nbsp;|&nbsp; <b>Baseline:</b> {baseline:.1f} rev/day"
-                )
-            self._stats_lbl.setText(
-                f"<b>New cards:</b> {total_new}"
-                f"&nbsp;|&nbsp; <b>Predicted:</b> {total_pred}"
-                f"&nbsp;|&nbsp; <b>Actual:</b> {total_act}"
-                f"&nbsp;|&nbsp; <b>MAE:</b> {mae:.1f}"
-                f"&nbsp;|&nbsp; <b>r:</b> {corr:.3f}"
-                f"{calib_info}"
-            )
-        else:
-            self._stats_lbl.setText(
-                f"<b>New cards tracked:</b> {total_new} &nbsp;|&nbsp; "
-                f"<b>Total actual:</b> {total_act}<br>"
-                f"No predicted review days — introduce new cards or extend the window."
-            )
+        review_pill.refresh()
 
 def get_deck_and_children_ids(deck_id):
     """Get a deck ID and all its children deck IDs for hierarchical filtering."""
@@ -5525,6 +7519,13 @@ def _cards_due(col, deck_ids, today_int, now_int):
     lrn = col.db.scalar(f"SELECT count() FROM cards WHERE ((queue = 1 AND due <= {now_int}) "
                         f"OR (queue = 3 AND due <= {today_int})) {deck_filter}")
     return rev + lrn
+
+
+def _ret_rule(exclude_new):
+    """The retention rule in cache keys: "graduated" (only cards that have graduated
+    count), or False (all but each card's first answer). Not True, the key the old
+    first-day rule's saved totals carry, so those are worked out again."""
+    return "graduated" if exclude_new else False
 
 
 def _merge_day_rows(rows):
@@ -5554,11 +7555,29 @@ class FastEngine:
         self._forecast_key = None
         # {date_str: (low, high)} around the FSRS forecast when the band is on
         self.fsrs_band = {}
+        # what adding your usual batch of new cards adds to a day, for the day tooltip
+        self.new_hint = None
         # {date_str: (review, learn, relearn)} reviews by kind, for the day tooltip
         self.kinds = {}
         # Set by the background job: a read-only sqlite connection of its own for
         # the long history statements (see _hist_all).
         self._hist_db = None
+
+    @staticmethod
+    def simple_forecast(col, today, deck_ids):
+        """{day: cards due}. One row per due day (not per card), and the scheduler's day asked
+        once: each sched.today is a call into Anki."""
+        out = {}
+        sched_today = col.sched.today
+        deck_filter = f"AND did IN ({','.join(map(str, deck_ids))})" if deck_ids else ""
+        for due, n in col.db.all(f"SELECT due, count() FROM cards WHERE queue IN (2,3) "
+                                 f"AND due >= {sched_today} {deck_filter} GROUP BY due"):
+            try:
+                day = (today + timedelta(days=due - sched_today)).isoformat()
+                out[day] = out.get(day, 0) + n
+            except Exception:
+                pass
+        return out
 
     def _hist_all(self, sql):
         """col.db.all() for the full-history aggregation. In the background job it
@@ -5580,11 +7599,11 @@ class FastEngine:
         return self.col.db.all(sql)
     
     def get_start_date(self):
-        """The first day (a Sunday) of the heatmap as it opens: 53 weeks, ending
+        """The first day (a Sunday, or a Monday) of the heatmap as it opens: 53 weeks, ending
         weeks_ahead weeks after this one. Older weeks load as you scroll back."""
         today = date.today()
-        this_sunday = today - timedelta(days=(today.weekday() + 1) % 7)
-        return this_sunday - timedelta(weeks=52 - _weeks_ahead(self.cfg))
+        this_week = today - timedelta(days=(today.weekday() - _week_first(self.cfg)) % 7)
+        return this_week - timedelta(weeks=52 - _weeks_ahead(self.cfg))
 
     def _aggregate_revlog(self, deck_ids, rollover_ms, exclude_new, exclude_idle, idle_threshold_ms, id_hi=None, id_lo=None):
         """Per-day revlog aggregates, computed fully in SQL.
@@ -5595,8 +7614,8 @@ class FastEngine:
           - a card's "first review" is its earliest type<4 row within the same
             deck filter (the old seen_cards logic)
           - retention counts reviews/relearns/filtered plus non-first learning
-            reviews; exclude_new additionally drops all reviews of a new card
-            on the day it was introduced
+            reviews; exclude_new counts only cards that have graduated: no
+            learning-step answers (type 0) at all, whatever day they fall on
 
         id_hi: when set, only rows with id < id_hi are considered (both the
         aggregated rows and the first-review lookup). This yields the immutable
@@ -5626,49 +7645,6 @@ class FastEngine:
         else:
             deck_join = deck_where = first_join = first_where = ""
 
-        if exclude_new:
-            # Retention here also drops every review of a new card on its
-            # introduction day, which needs each card's first-review day+type.
-            # Compute those ONCE per card in the join subquery (fst) rather than
-            # strftime-ing the first-review date on every one of the ~270k revlog
-            # rows, and derive the row's own day once in the inner SELECT so the
-            # outer aggregate compares plain strings. Semantically identical to
-            # the old double-strftime double-join query, ~2x faster.
-            first_day_expr = f"strftime('%Y-%m-%d', (f.fid - {rollover_ms}) / 1000, 'unixepoch', 'localtime')"
-            first_sub = f"""
-                SELECT f.cid AS cid, f.fid AS fid, fr.type AS ftype,
-                       {first_day_expr} AS fday
-                FROM (
-                    SELECT fr2.cid AS cid, MIN(fr2.id) AS fid
-                    FROM revlog fr2 {first_join}
-                    WHERE fr2.type < 4 {first_where} {fr2_hi} {fr2_lo}
-                    GROUP BY fr2.cid
-                ) f
-                JOIN revlog fr ON fr.id = f.fid
-            """
-            ret_cond = ("NOT (ftype = 0 AND day = fday) AND (rtype > 0 OR rid != fid)")
-            idle_sub = "time <= {}".format(idle_threshold_ms) if exclude_idle else "1"
-            return self._hist_all(f"""
-                SELECT day, COUNT(*), SUM(time),
-                    SUM(CASE WHEN rid = fid AND rtype = 0 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN {ret_cond} THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN {ret_cond} AND ease > 1 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN {idle_sub} THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN {idle_sub} THEN time ELSE 0 END),
-                    SUM(CASE WHEN rtype = 0 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN rtype = 2 THEN 1 ELSE 0 END)
-                FROM (
-                    SELECT {day_expr} AS day, r.time AS time, r.ease AS ease,
-                           r.type AS rtype, r.id AS rid,
-                           fst.fid AS fid, fst.ftype AS ftype, fst.fday AS fday
-                    FROM revlog r
-                    JOIN ({first_sub}) fst ON r.cid = fst.cid
-                    {deck_join}
-                    WHERE r.type < 4 {deck_where} {r_hi} {r_lo}
-                ) sub
-                GROUP BY day
-            """)
-
         # Default path: a review is excluded from retention only when it is a
         # card's first-ever review in learning mode. Those rows are exactly the
         # "new card" rows, so retention = totals minus new-card rows — no big
@@ -5682,7 +7658,8 @@ class FastEngine:
                 SUM(CASE WHEN {idle_cond} THEN 1 ELSE 0 END),
                 SUM(CASE WHEN {idle_cond} THEN r.time ELSE 0 END),
                 SUM(CASE WHEN r.type = 0 THEN 1 ELSE 0 END),
-                SUM(CASE WHEN r.type = 2 THEN 1 ELSE 0 END)
+                SUM(CASE WHEN r.type = 2 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN r.type = 0 AND r.ease > 1 THEN 1 ELSE 0 END)
             FROM revlog r {deck_join}
             WHERE r.type < 4 {deck_where} {r_hi} {r_lo}
             GROUP BY day
@@ -5707,10 +7684,14 @@ class FastEngine:
         """)
         new_by_day = {d: (n, p) for (d, n, p) in new_rows}
         rows = []
-        for (d_str, revs, t_sum, pass_cnt, ni_revs, ni_time, n_learn, n_relearn) in totals:
+        for (d_str, revs, t_sum, pass_cnt, ni_revs, ni_time, n_learn, n_relearn, learn_pass) in totals:
             n_new, new_pass = new_by_day.get(d_str, (0, 0))
+            if exclude_new:     # graduated cards only: leave out every learning-step answer
+                ret_total, ret_pass = revs - n_learn, pass_cnt - learn_pass
+            else:               # leave out each card's first answer
+                ret_total, ret_pass = revs - n_new, pass_cnt - new_pass
             rows.append((d_str, revs, t_sum, n_new,
-                         revs - n_new, pass_cnt - new_pass, ni_revs, ni_time, n_learn, n_relearn))
+                         ret_total, ret_pass, ni_revs, ni_time, n_learn, n_relearn))
         return rows
 
     def _aggregate_today(self, deck_ids, rollover_ms, exclude_new, exclude_idle, idle_threshold_ms, id_lo):
@@ -5769,9 +7750,9 @@ class FastEngine:
             is_first_ever = introduced_today and rid == f_rid
             if is_first_ever and rtype == 0:
                 a[2] += 1  # new card introduced
-            # Retention: same rule as the original per-row loop
-            is_new_same_day = exclude_new and introduced_today and f_rtype == 0
-            if (not is_new_same_day) and (rtype > 0 or not is_first_ever):
+            # Retention: each card's first answer left out, or with exclude_new every
+            # learning-step answer (only cards that have graduated count)
+            if (rtype > 0) if exclude_new else (rtype > 0 or not is_first_ever):
                 a[3] += 1
                 if ease > 1:
                     a[4] += 1
@@ -5804,7 +7785,7 @@ class FastEngine:
         if rows is not None:
             return rows
         col_path = self.col.path
-        base = [sorted(int(d) for d in deck_ids) if deck_ids else None, bool(exclude_new),
+        base = [sorted(int(d) for d in deck_ids) if deck_ids else None, _ret_rule(exclude_new),
                 bool(exclude_idle), int(idle_ms), int(rollover_ms)]
         rows = startup_cache.history_exact(col_path, base, today_start_ms, hist_fp)
         if rows is None and compute:
@@ -5862,7 +7843,7 @@ class FastEngine:
         if retention_deck_ids and not (deck_ids and sorted(deck_ids) == sorted(retention_deck_ids)):
             scopes.append(retention_deck_ids)
         for dids in scopes:
-            key = (tuple(dids) if dids else None, bool(exclude_new), bool(exclude_idle), idle_ms,
+            key = (tuple(dids) if dids else None, _ret_rule(exclude_new), bool(exclude_idle), idle_ms,
                    rollover_ms, today_str, fp)
             self._history_rows(key, dids, rollover_ms, exclude_new, exclude_idle, idle_ms, today_start_ms, fp)
 
@@ -5886,7 +7867,7 @@ class FastEngine:
             or (0, 0))
         hist_key = (
             tuple(deck_ids) if deck_ids else None,
-            bool(exclude_new), bool(exclude_idle), idle_threshold_ms,
+            _ret_rule(exclude_new), bool(exclude_idle), idle_threshold_ms,
             rollover_ms, today_str, hist_fp,
         )
         hist_rows = self._history_rows(hist_key, deck_ids, rollover_ms, exclude_new, exclude_idle,
@@ -6075,21 +8056,7 @@ class FastEngine:
                 # fall back to the simple due-count forecast below.
                 fsrs_enabled = False
         if not fsrs_enabled:
-            # Use simple forecast - count cards by due date
-            # One row per due day (not per card), and the scheduler's day asked once:
-            # each sched.today is a call into Anki, and this ran once per card.
-            forecast = {}
-            sched_today = self.col.sched.today
-            deck_filter = f"AND did IN ({','.join(map(str, deck_ids))})" if deck_ids else ""
-            rows = self.col.db.all(f"SELECT due, count() FROM cards WHERE queue IN (2,3) "
-                                   f"AND due >= {sched_today} {deck_filter} GROUP BY due")
-            base_dt = datetime.datetime.strptime(today_str, "%Y-%m-%d").date()
-            for due_val, n in rows:
-                try:
-                    f_str = (base_dt + timedelta(days=due_val - sched_today)).strftime("%Y-%m-%d")
-                    forecast[f_str] = forecast.get(f_str, 0) + n
-                except Exception:
-                    pass
+            forecast = self.simple_forecast(self.col, datetime.date.fromisoformat(today_str), deck_ids)
 
         today_rate = round((today_pass_retention/today_revs_retention)*100, 1) if today_revs_retention > 0 else 0.0
         avg_time = round((today_time_ms_filtered/today_time_revs)/1000, 1) if today_time_revs > 0 else 0
@@ -6106,6 +8073,8 @@ class FastEngine:
             period_start = today_date - timedelta(days=30)
         elif avg_period == "year":
             period_start = today_date - timedelta(days=365)
+        elif avg_period == "custom":
+            period_start = _avg_start(self.cfg, today_date)
         else:  # "all"
             period_start = start_date
 
@@ -6165,7 +8134,13 @@ class FastEngine:
         versions where the protobuf API differs).
         """
         try:
-            return self._get_fsrs_forecast_inner(deck_ids)
+            out = self._get_fsrs_forecast_inner(deck_ids)
+            if out is not None:
+                try:
+                    self.new_hint = self._new_card_hint(deck_ids)
+                except Exception:
+                    _log_exc()
+            return out
         except Exception:
             _log_exc()      # the caller falls back to the plain due-count forecast
             # Remember the failure like a result, so it isn't retried (seconds of
@@ -6173,6 +8148,40 @@ class FastEngine:
             if self._forecast_key is not None:
                 _FSRS_FORECAST_CACHE[self._forecast_key] = (time.time(), None, {})
             return None
+
+    def _new_card_hint(self, deck_ids=None):
+        """{"batch", "day", "next"}: your usual batch of new cards (the median of your new-card
+        days in the last 4 weeks) and the answers it adds on the day you add it and the day
+        after (learning steps, from your own recent new cards). The forecast doesn't guess
+        which days you'll add a batch (you add them in irregular batches, so a guess made the
+        daily forecast worse); the day tooltip shows this instead. None when the forecast
+        already plans new cards, or you haven't added any lately. Worked out once a day."""
+        try:
+            if int(self.cfg.get("fsrs_simulation_new_cards", 0) or 0) > 0:
+                return None
+            steps = int(self.cfg.get("fsrs_learning_steps", 2))
+        except (TypeError, ValueError):
+            steps = 2
+        today = datetime.datetime.fromtimestamp(time.time() - self.rollover * 3600).date()
+        dids = forecast_band.scope_dids(self.col, deck_ids)
+        key = (today, tuple(dids) if dids else None, steps)
+        if key in _NEW_HINT_CACHE:
+            return _NEW_HINT_CACHE[key]
+        if self.cache_only:
+            return None
+        by_day = forecast_band.new_cards_by_day(self.col, dids, today, self.rollover, forecast_band.MATCH_WEEKS * 7)
+        batches = sorted(v for v in by_day.values() if v > 0)
+        hint = None
+        if batches:
+            mid = len(batches) // 2
+            batch = int(round(batches[mid] if len(batches) % 2 else (batches[mid - 1] + batches[mid]) / 2))
+            prof = forecast_band.learning_profile(self.col, dids, today, self.rollover, steps)
+            if batch > 0:
+                hint = {"batch": batch, "day": int(round(batch * prof[0])),
+                        "next": int(round(batch * (prof[1] if len(prof) > 1 else 0)))}
+        _NEW_HINT_CACHE.clear()
+        _NEW_HINT_CACHE[key] = hint
+        return hint
 
     def _get_fsrs_forecast_inner(self, deck_ids=None):
         import anki.errors
@@ -6440,175 +8449,6 @@ class FastEngine:
             band[date_str] = (max(0, int(round(values[d] - k * lo))), int(round(values[d] + k * hi)))
         return band
 
-    def get_backtest_data(self, days_back=90, deck_ids=None):
-        """
-        Backtest the FSRS new-card predictor against historical revlog data.
-
-        Identifies cards introduced during the window (first-ever revlog entry in range),
-        runs _simulate_new_card_reviews_dated with those actual introduction dates, then
-        compares the predicted review counts against the real daily totals from revlog.
-
-        Returns a dict with keys:
-            dates            – sorted list of datetime.date objects covering the window
-            new_cards        – {date: count}  actual new cards introduced
-            predicted        – {date: count}  predicted reviews (new cards only)
-            actual           – {date: count}  actual total reviews (all card types)
-        """
-        rollover = self.col.conf.get('rollover', 4)
-        anki_today = datetime.datetime.fromtimestamp(time.time() - rollover * 3600).date()
-        start_date = anki_today - timedelta(days=days_back)
-
-        # ms timestamps for SQL
-        start_ts = int(time.mktime(datetime.datetime.combine(
-            start_date, datetime.time(rollover, 0)).timetuple()) * 1000)
-        end_ts   = int(time.mktime(datetime.datetime.combine(
-            anki_today, datetime.time(rollover, 0)).timetuple()) * 1000)
-
-        deck_join   = "JOIN cards c ON r.cid = c.id" if deck_ids else ""
-        deck_filter = f"AND c.did IN ({','.join(map(str, deck_ids))})" if deck_ids else ""
-
-        # First-ever revlog entry per card that falls inside the window
-        # (cards whose very first review happened during this period = newly introduced)
-        rows = self.col.db.all(f"""
-            SELECT x.cid, x.first_ts FROM (
-                SELECT r.cid, MIN(r.id) AS first_ts
-                FROM revlog r {deck_join}
-                WHERE 1=1 {deck_filter}
-                GROUP BY r.cid
-            ) x WHERE x.first_ts >= {start_ts} AND x.first_ts < {end_ts}
-        """)
-        new_cards_by_date = {}
-        for _cid, first_ts in rows:
-            d = datetime.datetime.fromtimestamp(
-                first_ts / 1000 - rollover * 3600).date()
-            new_cards_by_date[d] = new_cards_by_date.get(d, 0) + 1
-
-        # Actual reviews per day (all types)
-        rev_rows = self.col.db.all(f"""
-            SELECT r.id FROM revlog r {deck_join}
-            WHERE r.id >= {start_ts} AND r.id < {end_ts} {deck_filter}
-        """)
-        actual_by_date = {}
-        for (ts,) in rev_rows:
-            d = datetime.datetime.fromtimestamp(
-                ts / 1000 - rollover * 3600).date()
-            actual_by_date[d] = actual_by_date.get(d, 0) + 1
-
-        # Run FSRS simulation with actual new-card introduction dates
-        first_deck = deck_ids[0] if deck_ids else None
-        params = _get_fsrs_params(first_deck)
-        if params is None:
-            params = {'weights': FSRS_DEFAULT_WEIGHTS, 'desired_retention': 0.9,
-                      'decay': -0.5, 'factor': 0.9 ** (1 / -0.5) - 1}
-
-        target_ret = self.cfg.get('fsrs_simulation_retention', 0.9)
-        params = dict(params)
-        params['desired_retention'] = target_ret
-
-        predicted_by_date = _simulate_new_card_reviews_dated(
-            new_cards_by_date, anki_today, params, start_date)
-
-        dates = [start_date + timedelta(days=i) for i in range(days_back)]
-        return {
-            'dates':      dates,
-            'new_cards':  new_cards_by_date,
-            'predicted':  predicted_by_date,
-            'actual':     actual_by_date,
-        }
-
-    def _compute_calibration(self, days_back=90, deck_ids=None):
-        """
-        Fit two calibration parameters to historical review data:
-
-        stability_scale  – multiply FSRS initial stability by this to match real
-                           first-review intervals (< 1 → cards harder than expected,
-                           > 1 → cards easier / intervals longer).
-        baseline_per_day – average existing-deck reviews per day, estimated from
-                           the first round(s0) days of the window (before any
-                           new-window cards can return).
-
-        Algorithm
-        ---------
-        1. stability_scale: for every card introduced in the window that has ≥ 2
-           revlog entries, compare the actual gap between review 1 and review 2
-           to the FSRS-predicted first interval (≈ round(s0)).  The median ratio
-           is the scale factor.
-        2. baseline_per_day: average daily total reviews over the first s0 days,
-           when no new-window cards have yet come back.
-
-        Returns {'stability_scale': float, 'baseline_per_day': float}.
-        """
-        rollover = self.col.conf.get('rollover', 4)
-        anki_today = datetime.datetime.fromtimestamp(time.time() - rollover * 3600).date()
-        start_date  = anki_today - timedelta(days=days_back)
-        start_ts = int(time.mktime(datetime.datetime.combine(
-            start_date, datetime.time(rollover, 0)).timetuple()) * 1000)
-        end_ts = int(time.mktime(datetime.datetime.combine(
-            anki_today, datetime.time(rollover, 0)).timetuple()) * 1000)
-
-        deck_join   = "JOIN cards c ON r.cid = c.id" if deck_ids else ""
-        deck_filter = f"AND c.did IN ({','.join(map(str, deck_ids))})" if deck_ids else ""
-
-        params = _get_fsrs_params(deck_ids[0] if deck_ids else None)
-        weights = params['weights'] if params else FSRS_DEFAULT_WEIGHTS
-        s0 = weights[2] if len(weights) > 2 else 3.126
-        predicted_first_ivl = max(1.0, float(round(s0)))
-
-        # ── Baseline: avg daily reviews in the first s0 days ─────────────────
-        baseline_days = max(1, int(round(s0)))
-        baseline_end_ts = int(time.mktime(datetime.datetime.combine(
-            start_date + timedelta(days=baseline_days),
-            datetime.time(rollover, 0)).timetuple()) * 1000)
-        baseline_count = self.col.db.scalar(f"""
-            SELECT COUNT(*) FROM revlog r {deck_join}
-            WHERE r.id >= {start_ts} AND r.id < {baseline_end_ts} {deck_filter}
-        """) or 0
-        baseline_per_day = baseline_count / baseline_days
-
-        # ── Stability scale: actual vs predicted first review intervals ────────
-        # Get all revlog entries for cards first introduced in the window,
-        # ordered per card chronologically.
-        all_rows = self.col.db.all(f"""
-            SELECT r.cid, r.id
-            FROM revlog r {deck_join}
-            WHERE r.cid IN (
-                SELECT inner_cid FROM (
-                    SELECT r2.cid AS inner_cid, MIN(r2.id) AS first_ts
-                    FROM revlog r2
-                    WHERE r2.id >= {start_ts} {deck_filter.replace('AND c.', 'AND ')}
-                    GROUP BY r2.cid
-                ) WHERE first_ts >= {start_ts} AND first_ts < {end_ts}
-            ) AND r.id < {end_ts} {deck_filter}
-            ORDER BY r.cid, r.id
-        """)
-
-        # Group by card and compute interval between 1st and 2nd review
-        intervals = []
-        from itertools import groupby
-        for _cid, group in groupby(all_rows, key=lambda x: x[0]):
-            ts_list = [row[1] for row in group]
-            if len(ts_list) >= 2:
-                actual_days = (ts_list[1] - ts_list[0]) / 86_400_000.0
-                if actual_days > 0:
-                    intervals.append(actual_days)
-
-        if intervals:
-            intervals.sort()
-            # Median is more robust than mean against outliers (e.g. vacation gaps)
-            mid = len(intervals) // 2
-            median_interval = (intervals[mid] if len(intervals) % 2
-                               else (intervals[mid-1] + intervals[mid]) / 2)
-            stability_scale = median_interval / predicted_first_ivl
-            # Clamp to avoid wild values
-            stability_scale = max(0.3, min(3.0, stability_scale))
-        else:
-            stability_scale = 1.0
-
-        return {
-            'stability_scale':   round(stability_scale, 4),
-            'baseline_per_day':  round(baseline_per_day, 2),
-        }
-
     @staticmethod
     def _band_path(lo, hi, color, mx, x_offset, x_span, h, pad=5):
         """A soft filled area between lo and hi on the graph's scale (the confidence band)."""
@@ -6645,7 +8485,7 @@ class FastEngine:
             raw_time.append(s)
             raw_ret.append(ret_pct)
             raw_time_studied.append(ts_mins)
-            hist_meta.append({"label": d.strftime("%b %d").upper(), "rev": r, "time": s, "ret": ret_pct, "fut": 0, "ts_mins": ts_mins})
+            hist_meta.append({"label": lang.cap_day(d), "rev": r, "time": s, "ret": ret_pct, "fut": 0, "ts_mins": ts_mins})
 
         # Backfill rolling averages into hist_meta (always computed so hover reflects plotted line)
         def _rolling(arr, period):
@@ -6669,7 +8509,7 @@ class FastEngine:
             f_s = f_d.strftime("%Y-%m-%d")
             f = forecast.get(f_s, 0)
             raw_fut.append(f)
-            fut_meta.append({"label": f_d.strftime("%b %d").upper(), "rev": 0, "time": 0, "ret": 0, "fut": f,
+            fut_meta.append({"label": lang.cap_day(f_d), "rev": 0, "time": 0, "ret": 0, "fut": f,
                              "rev_avg": 0, "time_avg": 0, "ret_avg": 0, "fut_avg": 0, "ts_mins": 0, "ts_avg": 0, "exams": []})
             if f_s in self.fsrs_band:
                 fut_meta[-1]["fut_lo"], fut_meta[-1]["fut_hi"] = self.fsrs_band[f_s]
@@ -6790,9 +8630,9 @@ class FastEngine:
                         sum(raw_rev[max(0, i - window + 1):i + 1]) / len(raw_rev[max(0, i - window + 1):i + 1])
                         for i in range(len(raw_rev))
                     ]
-                    rev_label = f"REVIEWS ({window}d avg)"
+                    rev_label = tx("REVIEWS ({n}d avg)", n=window)
                 else:
-                    rev_label = "REVIEWS"
+                    rev_label = tx("REVIEWS|graph")
                 svg_layers += get_path(_rev_plot, False, True, line_color=rev_color,
                                        shared_max=shared_max, x_offset=0.0, x_span=x_mid)
                 legend_items.append(f'<span style="color:{rev_color}">■ {rev_label}</span>')
@@ -6803,11 +8643,10 @@ class FastEngine:
             if self.cfg.get('forecast_rolling_avg', False):
                 fw = self.cfg.get('forecast_rolling_avg_period', 7)
                 fut_draw = [sum(raw_fut[max(0,i-fw+1):i+1])/len(raw_fut[max(0,i-fw+1):i+1]) for i in range(len(raw_fut))]
-                fut_base = "FSRS FORECAST" if fsrs_active else "FORECAST"
-                fut_label = f"{fut_base} ({fw}d avg)"
+                fut_label = tx("FSRS FORECAST ({n}d avg)", n=fw) if fsrs_active else tx("DUE ({n}d avg)", n=fw)
             else:
                 fut_draw = raw_fut
-                fut_label = "FSRS FORECAST" if fsrs_active else "FORECAST"
+                fut_label = tx("FSRS FORECAST") if fsrs_active else tx("DUE|graph")
             # Bridge: use the last plotted reviews value so the forecast begins exactly
             # where the reviews line ends — continuous even when rolling avg is on.
             bridge = _rev_plot[-1] if _rev_plot else 0
@@ -6829,10 +8668,10 @@ class FastEngine:
                 if self.cfg.get('time_rolling_avg', False):
                     tw = self.cfg.get('time_rolling_avg_period', 7)
                     time_data = [sum(raw_time[max(0,i-tw+1):i+1])/len(raw_time[max(0,i-tw+1):i+1]) for i in range(len(raw_time))]
-                    time_lbl = f"TIME/CARD ({tw}d avg)"
+                    time_lbl = tx("TIME/CARD ({n}d avg)", n=tw)
                 else:
                     time_data = raw_time
-                    time_lbl = "TIME/CARD"
+                    time_lbl = tx("TIME/CARD|graph")
                 svg_layers += get_path(time_data, True, False, line_color=time_color,
                                        x_offset=0.0, x_span=x_mid)
                 legend_items.append(f'<span style="color:{time_color}">■ {time_lbl}</span>')
@@ -6842,10 +8681,10 @@ class FastEngine:
                 if self.cfg.get('time_studied_rolling_avg', False):
                     tsw = self.cfg.get('time_studied_rolling_avg_period', 7)
                     ts_data = [sum(raw_time_studied[max(0,i-tsw+1):i+1])/len(raw_time_studied[max(0,i-tsw+1):i+1]) for i in range(len(raw_time_studied))]
-                    ts_lbl = f"TIME STUDIED ({tsw}d avg)"
+                    ts_lbl = tx("TIME STUDIED ({n}d avg)", n=tsw)
                 else:
                     ts_data = raw_time_studied
-                    ts_lbl = "TIME STUDIED"
+                    ts_lbl = tx("TIME STUDIED|graph")
                 svg_layers += get_path(ts_data, False, True, line_color=ts_color,
                                        x_offset=0.0, x_span=x_mid)
                 legend_items.append(f'<span style="color:{ts_color}">■ {ts_lbl}</span>')
@@ -6855,10 +8694,10 @@ class FastEngine:
                 if self.cfg.get('ret_rolling_avg', False):
                     rw = self.cfg.get('ret_rolling_avg_period', 7)
                     ret_data = [sum(raw_ret[max(0,i-rw+1):i+1])/len(raw_ret[max(0,i-rw+1):i+1]) for i in range(len(raw_ret))]
-                    ret_lbl = f"RETENTION ({rw}d avg)"
+                    ret_lbl = tx("RETENTION ({n}d avg)", n=rw)
                 else:
                     ret_data = raw_ret
-                    ret_lbl = "RETENTION"
+                    ret_lbl = tx("RETENTION|graph")
                 svg_layers += get_path(ret_data, False, False, is_retention=True,
                                        line_color=ret_color, x_offset=0.0, x_span=x_mid)
                 legend_items.append(f'<span style="color:{ret_color}">■ {ret_lbl}</span>')
@@ -6876,10 +8715,10 @@ class FastEngine:
                         sum(raw_rev[max(0, i - window + 1):i + 1]) / len(raw_rev[max(0, i - window + 1):i + 1])
                         for i in range(len(raw_rev))
                     ]
-                    rev_label = f"REVIEWS ({window}d avg)"
+                    rev_label = tx("REVIEWS ({n}d avg)", n=window)
                 else:
                     rev_data = raw_rev
-                    rev_label = "REVIEWS"
+                    rev_label = tx("REVIEWS|graph")
                 svg_layers += get_path(rev_data, False, True, line_color=rev_color)
                 legend_items.append(f'<span style="color:{rev_color}">■ {rev_label}</span>')
             if "time_card" in active:
@@ -6887,10 +8726,10 @@ class FastEngine:
                 if self.cfg.get('time_rolling_avg', False):
                     tw = self.cfg.get('time_rolling_avg_period', 7)
                     time_data = [sum(raw_time[max(0,i-tw+1):i+1])/len(raw_time[max(0,i-tw+1):i+1]) for i in range(len(raw_time))]
-                    time_lbl = f"TIME/CARD ({tw}d avg)"
+                    time_lbl = tx("TIME/CARD ({n}d avg)", n=tw)
                 else:
                     time_data = raw_time
-                    time_lbl = "TIME/CARD"
+                    time_lbl = tx("TIME/CARD|graph")
                 svg_layers += get_path(time_data, True, False, line_color=time_color)
                 legend_items.append(f'<span style="color:{time_color}">■ {time_lbl}</span>')
             if "time_studied" in active:
@@ -6898,10 +8737,10 @@ class FastEngine:
                 if self.cfg.get('time_studied_rolling_avg', False):
                     tsw = self.cfg.get('time_studied_rolling_avg_period', 7)
                     ts_data = [sum(raw_time_studied[max(0,i-tsw+1):i+1])/len(raw_time_studied[max(0,i-tsw+1):i+1]) for i in range(len(raw_time_studied))]
-                    ts_lbl = f"TIME STUDIED ({tsw}d avg)"
+                    ts_lbl = tx("TIME STUDIED ({n}d avg)", n=tsw)
                 else:
                     ts_data = raw_time_studied
-                    ts_lbl = "TIME STUDIED"
+                    ts_lbl = tx("TIME STUDIED|graph")
                 svg_layers += get_path(ts_data, False, True, line_color=ts_color)
                 legend_items.append(f'<span style="color:{ts_color}">■ {ts_lbl}</span>')
             if "retention" in active:
@@ -6909,14 +8748,14 @@ class FastEngine:
                 if self.cfg.get('ret_rolling_avg', False):
                     rw = self.cfg.get('ret_rolling_avg_period', 7)
                     ret_data = [sum(raw_ret[max(0,i-rw+1):i+1])/len(raw_ret[max(0,i-rw+1):i+1]) for i in range(len(raw_ret))]
-                    ret_lbl = f"RETENTION ({rw}d avg)"
+                    ret_lbl = tx("RETENTION ({n}d avg)", n=rw)
                 else:
                     ret_data = raw_ret
-                    ret_lbl = "RETENTION"
+                    ret_lbl = tx("RETENTION|graph")
                 svg_layers += get_path(ret_data, False, False, is_retention=True, line_color=ret_color)
                 legend_items.append(f'<span style="color:{ret_color}">■ {ret_lbl}</span>')
 
-        return svg_layers, meta_data, " &nbsp;&nbsp; ".join(legend_items), is_extended
+        return svg_layers, meta_data, "".join(legend_items), is_extended      # spaced by .spark-header's gap
 
 def hex_to_rgb(hex_color):
     hex_color = hex_color.lstrip('#')
@@ -7057,14 +8896,25 @@ def _exam_countdown(exam_days, today_str, ahead_days=14):
     days = (exam_day.date() - today).days
     if days > ahead_days:
         return ""
-    names = " and ".join(_html.escape(e.get("label", "Exam")) for e in exam_days[day_s])
-    when = "today" if days == 0 else "tomorrow" if days == 1 else f"in {days} days"
-    page = (f'<div class="hm-cal"><div class="hm-cal-m">{exam_day.strftime("%b").upper()}</div>'
+    names = f" {tx('and')} ".join(_html.escape(e.get("label", "Exam")) for e in exam_days[day_s])
+    when = tx("today") if days == 0 else tx("tomorrow") if days == 1 else tx("in {n} days", n=days)
+    new = ""
+    if days and any(e.get("link") for e in exam_days[day_s]):      # with a plan (exam_window): today's new cards
+        try:
+            left, done = exam_plan.left_today(mw.col, exam_days[day_s], today, exam_day.date())
+            if left:
+                words = (txn(left, "{n} more new card today", "{n} more new cards today") if done else
+                         txn(left, "{n} new card today", "{n} new cards today"))
+                new = f'<span class="hm-exam-p">{words}</span>'
+        except Exception:
+            _log_exc()
+    page = (f'<div class="hm-cal"><div class="hm-cal-m">{lang.cap_month(exam_day)}</div>'
             f'<div class="hm-cal-d">{exam_day.day}</div></div>')
-    return f'{page}<b class="hm-exam-n">{names}</b><span class="hm-exam-w">{when}</span>'
+    return f'{page}<b class="hm-exam-n">{names}</b><span class="hm-exam-w">{when}</span>{new}'
 
 
 _home_facts = {}        # numbers from the last deck-list heatmap, for the notices (render())
+_last_forecast = ("", {})       # (today, {day: cards due}) of the last heatmap drawn, for the exam window
 
 
 def _streak_runs(hist):
@@ -7094,6 +8944,9 @@ _EXAM_CSS = """
 .glass-deck-container .hm-notes { margin: 10px auto 2px; }
 .hm-note { display: flex; align-items: center; justify-content: center; gap: 7px; font-size: 12.5px; }
 .hm-note-ic { display: flex; }
+.hm-note-a { text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.hm-note-x { opacity: .6; font-size: 15px; line-height: 1; cursor: pointer; padding: 0 4px; }
+.hm-note-x:hover { opacity: 1; }
 .hm-note-ic.amber { color: #d08a1e; }
 .hm-note-ic.flame { color: #e0772e; }
 .hm-note-ic.gold { color: #e2b03f; }
@@ -7107,14 +8960,20 @@ _EXAM_CSS = """
 .hm-cal-m { background: #e5484d; color: #fff; font-size: 6.5px; font-weight: 700; letter-spacing: .6px; line-height: 9px; }
 .hm-cal-d { color: #111; font-size: 12px; font-weight: 700; line-height: 15px; }
 .hm-exam-n { font-size: 12.5px; font-weight: 600; color: var(--txt); }
-.hm-exam-w { font-size: 12px; color: var(--sub); }
+.hm-exam-w { font-size: 12px; }
+.hm-exam-p { border-left: 1px solid var(--border); padding-left: 8px; margin-left: 1px; font-weight: 500; }
+.hm-note-pill .hm-exam-p { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* With the Today pill: one pill that rolls between the finish time and the exam */
 .hm-car { display: flex; flex-direction: column; align-items: center; }
-.hm-car-win { position: relative; height: 32px; overflow: hidden; }
+/* The sides are stacked in one grid cell, so the window is always as wide as the widest
+   side, whenever and however its text changes (an update, the time rolling, a font arriving
+   late), with nothing to measure. The column can shrink to the box on a phone. */
+.hm-car-win { position: relative; height: 32px; overflow: hidden; display: grid; grid-template-columns: minmax(0, auto); }
 /* Each side stays on its own layer, resting at blur(0) rather than none: otherwise the
    browser moves it onto a layer as a slide starts and back off as it ends, and its text
    is drawn differently on and off a layer, so it flashes as it arrives and dims as it settles. */
-.hm-car-s { position: absolute; left: 0; right: 0; top: 3px; display: flex; justify-content: center;
+.hm-car-s { grid-area: 1 / 1; align-self: start; min-width: 0; margin-top: 3px; padding: 0 3px;
+  display: flex; justify-content: center;
   transform: translateY(0); opacity: 1; filter: blur(0);
   will-change: transform, opacity, filter; backface-visibility: hidden;
   transition: transform .55s cubic-bezier(.3,.7,.3,1), opacity .55s ease, filter .55s ease; }
@@ -7128,16 +8987,26 @@ _EXAM_CSS = """
 .hm-note-pill .hm-cal, .hm-note .hm-cal { width: 18px; border-radius: 3.5px; }
 .hm-note-pill .hm-cal-m, .hm-note .hm-cal-m { font-size: 5px; letter-spacing: .4px; line-height: 6.5px; }
 .hm-note-pill .hm-cal-d, .hm-note .hm-cal-d { font-size: 9.5px; line-height: 11.5px; }
-.hm-note-pill .hm-exam-w, .hm-note-w { font-weight: 500; opacity: .6; }
+.hm-exam-w, .hm-note-w { font-weight: 500; opacity: .8; }
 .hm-note-pill .hm-exam-n { font-size: inherit; }
+/* Never wider than the deck list's box (a phone): a pill shrinks, its icon and label stay
+   whole and the faded detail after them is cut short with an ellipsis */
+.hm-notes, .hm-car, .hm-car-win { max-width: 100%; }
+.hm-note { flex-wrap: wrap; text-align: center; }
+.hm-car-s .rt-pill { max-width: 100%; min-width: 0; }
+.hm-note-pill > span { min-width: 0; overflow: hidden; }
+.hm-note-pill > span > * { flex: none; }
+.hm-note-pill .hm-note-w, .hm-note-pill .hm-exam-w { flex: 0 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.hm-car-s .rt-pill > span:not(:only-child) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 """
 
 
 def _fmt_mins(ms):
     m = ms / 60000
     if m >= 60:
-        return f"{int(m // 60)}h {int(m % 60)}m"
-    return f"{int(m)}m" if m >= 1 else "<1m"
+        return tx("{h}h {m}m", h=int(m // 60), m=int(m % 60))
+    return tx("{m}m", m=int(m)) if m >= 1 else "<" + tx("{m}m", m=1)
 
 
 def _rgb(hex_color):
@@ -7164,7 +9033,7 @@ def _toward_white(hex_color, t):
 
 
 # Review / learn / relearn segments: the heatmap color, then lighter tints of it.
-_KIND_TINTS = ((0.0, "review"), (0.45, "learn"), (0.78, "relearn"))
+_KIND_TINTS = ((0.0, tx("review|kind of answer")), (0.45, tx("learn|kind of answer")), (0.78, tx("relearn|kind of answer")))
 
 
 # A small four-point star, for a milestone day's line in its tooltip
@@ -7179,20 +9048,23 @@ _TIP_ICONS = {"up": icon("up", "1em", 2.2), "down": icon("down", "1em", 2.2), "f
 
 
 def _tip_attr(tip: str) -> str:
-    """A tooltip as a data-tooltip value: its icons as ⟦name⟧ marks (the page puts them
-    back on hover), and escaped only as much as a quoted attribute needs (& and ")."""
+    """A tooltip as a data-hm-tip value: its icons as ⟦name⟧ marks (the page puts them
+    back on hover), and escaped only as much as a quoted attribute needs (& and ").
+    Not "data-tooltip": themes and other add-ons style that name (content: attr(data-tooltip)),
+    which printed our tooltip's HTML as raw text over the deck list."""
     for k, v in _TIP_ICONS.items():
         if v in tip:
             tip = tip.replace(v, f"\u27e6{k}\u27e7")
     return tip.replace("&", "&amp;").replace('"', "&quot;")
 
 
-def _day_tip(day, count, ms, spd, new, ret, focus, fut, band, is_today, avg, kinds, color, note, exams, mile=None):
+def _day_tip(day, count, ms, spd, new, ret, focus, fut, band, is_today, avg, kinds, color, note, exams, mile=None,
+             done=None, hint=None, due=False):
     """A heatmap day's tooltip: the date and time spent, reviews with a chip against your
     average, a bar split into review / learn / relearn, retention, focus, speed and new
     cards, then the forecast, your note and exams."""
     esc = _html.escape
-    head = f"{day.strftime('%a, %b')} {day.day}"
+    head = lang.short_day(day, weekday=True)
     out = [f'<div class="tt-h"><b>{head}</b>' + (f'<span>{_fmt_mins(ms)}</span>' if ms else "") + "</div>"]
     if count:
         vs = ""
@@ -7202,29 +9074,35 @@ def _day_tip(day, count, ms, spd, new, ret, focus, fut, band, is_today, avg, kin
                 up = d > 0
                 bg = _rgba(color, 0.3) if up else "rgba(255,255,255,0.1)"
                 vs = (f'<span class="tt-chip{"" if up else " tt-low"}" style="background:{bg}">'
-                      f'{icon("up" if up else "down", "1em", 2.2)}{abs(d)}% {"above" if up else "below"} avg</span>')
-        out.append(f'<div class="tt-r"><span>{count:,} reviews</span>{vs}</div>')
+                      f'{icon("up" if up else "down", "1em", 2.2)}{tx("{n}% above avg", n=abs(d)) if up else tx("{n}% below avg", n=abs(d))}</span>')
+        out.append(f'<div class="tt-r"><span>{txn(count, "{n} reviews", "{n} reviews")}</span>{vs}</div>')
         parts = [(n, _toward_white(color, t), label) for n, (t, label) in zip(kinds or (), _KIND_TINTS) if n > 0]
         if len(parts) > 1:
             out.append('<div class="tt-split">' + "".join(
                 f'<i style="flex:{n};background:{c}"></i>' for n, c, _ in parts) + "</div>")
             out.append('<div class="tt-key">' + "".join(
-                f'<span><i style="background:{c}"></i>{n:,} {label}</span>' for n, c, label in parts) + "</div>")
-        cells = [f"Retention {ret:.0f}%" if ret is not None else None,
-                 f"Focus {round(100 * focus)}%" if focus is not None else None,
-                 f"{spd} s a card" if spd else None,
-                 f"{new} new" if new else None]
+                f'<span><i style="background:{c}"></i>{num(n)} {label}</span>' for n, c, label in parts) + "</div>")
+        cells = [tx("Retention {n}%", n=f"{ret:.0f}") if ret is not None else None,
+                 tx("Focus {n}%", n=round(100 * focus)) if focus is not None else None,
+                 tx("{n} s a card", n=lang.dec(spd)) if spd else None,
+                 txn(new, "{n} new", "{n} new") if new else None]
         cells = [c for c in cells if c]
         out.append('<div class="tt-g">' + "".join(f"<span>{c}</span>" for c in cells) + "</div>")
     elif not fut:
-        out.append('<div class="tt-m">No reviews</div>')
+        out.append(f'<div class="tt-m">{tx("No reviews")}</div>')
     if fut:
         rng = f" ({band[0]}–{band[1]})" if band else ""
-        out.append(f'<div class="tt-r tt-m"><span>{fut:,} {"left" if is_today else "forecast"}{rng}</span></div>')
+        out.append(f'<div class="tt-r tt-m"><span>{tx("{n} left", n=num(fut)) if is_today else tx("{n} due", n=num(fut)) if due else tx("{n} forecast", n=num(fut))}{rng}</span></div>')
+        if hint and hint.get("day"):
+            nxt = " · " + tx("+{n} next day", n=num(hint["next"])) if hint.get("next", 0) >= 5 else ""
+            out.append(f'<div class="tt-m">{tx("+{n} if you add {new} new", n=num(hint["day"]), new=num(hint["batch"]))}{nxt}</div>')
     if mile:
         out.append(f'<div class="tt-ex"><span style="color:#e2b03f">{_STAR_SVG}</span>{esc(mile)}</div>')
     if note:
         out.append(f'<div class="tt-note">{esc(note)}</div>')
+    if done:
+        out.append('<div class="tt-done">' + "".join(f'<div>✓ {esc(t)}</div>' for t in done[:8])
+                   + (f'<div class="tt-m">{tx("+{n} more", n=len(done) - 8)}</div>' if len(done) > 8 else "") + '</div>')
     for ex in exams:
         out.append(f'<div class="tt-ex"><span style="color:{esc(ex.get("color", "#e74c3c"))}">{icon("flag")}</span>'
                    f'{esc(ex.get("label", "Exam"))}</div>')
@@ -7244,10 +9122,118 @@ def _cell_shape(cfg):
     return "square" if r <= 0 else "rounded"
 
 
+def _avg_start(cfg, today) -> date:
+    """AVG's first day with avg_period "custom": the date you picked (never after today),
+    else a year back."""
+    try:
+        d = date.fromisoformat(str(cfg.get("avg_start") or ""))
+    except ValueError:
+        d = None
+    return min(d, today) if d else today - timedelta(days=365)
+
+
+def _avg_title(cfg, today) -> str:
+    """What the AVG number averages over, for its tooltip."""
+    p = cfg.get("avg_period", "year")
+    if p == "custom":
+        d = _avg_start(cfg, today)
+        return tx("Reviews a day since {date}", date=lang.short_day(d, year=True))
+    return {"week": tx("Reviews a day, past week"), "month": tx("Reviews a day, past month"),
+            "all": tx("Reviews a day, all time")}.get(p, "Reviews a day, past year")
+
+
+def _narrow_css(hud_width: int) -> str:
+    """Narrow screens (a phone, e.g. Anki on iOS through Kioku, or a slim window): the card
+    and deck list give up their fixed widths and fit the screen, and below 520px the stats
+    row, view buttons, legend and deck list tighten so nothing runs off the edge. Placed
+    after the rules it loosens, so the same !important ones lose to it."""
+    return f"""
+        @media (max-width: {hud_width + 40}px) {{
+            .hud {{ width: auto !important; min-width: 0 !important; max-width: none !important;
+                    margin: 8px 6px !important; box-sizing: border-box; }}
+            .glass-deck-container {{ width: auto !important; min-width: 0 !important; margin: 12px 6px !important;
+                                     box-sizing: border-box; }}
+            .overview-glass-container {{ width: auto !important; min-width: 0 !important; max-width: none !important;
+                                         margin: 12px 6px !important; box-sizing: border-box; }}
+            /* Anki's overview is a table 400px wide (counts | Study Now): let it fit the box instead */
+            .overview-glass-container table {{ width: 100% !important; max-width: 100%; }}
+            /* Anki's own deck list CSS: name column at least 15em, counts 4em, 1rem table padding */
+            .glass-deck-container table {{ padding: 4px !important; }}
+            .glass-deck-container .decktd {{ min-width: 8em !important; max-width: none !important; }}
+        }}
+        @media (max-width: 600px) {{
+            /* Deck list, fixed layout: the header row sets the small columns' widths, spaced evenly
+               (New, Learn, Due, Ratio, then a slim gear column), and the name column gets the rest.
+               With auto layout WebKit (iOS, Kioku) handed the spare width to the Ratio column and
+               squeezed the names to a few letters. */
+            .glass-deck-container table {{ padding: 0 !important; table-layout: fixed !important; width: 100% !important; }}
+            .glass-deck-container th.count {{ width: 46px !important; }}
+            .glass-deck-container th.heatmap-ratio-header {{ width: 42px !important; }}
+            .glass-deck-container th.optscol {{ width: 22px !important; }}
+            .glass-deck-container td, .glass-deck-container th {{ padding-left: 2px !important; padding-right: 2px !important; }}
+            .glass-deck-container th:first-child, .glass-deck-container td:first-child {{ padding-left: 6px !important; }}
+            .glass-deck-container .count {{ min-width: 0 !important; }}
+            .glass-deck-container .decktd {{ min-width: 0 !important; max-width: none !important; overflow: hidden;
+                                             white-space: nowrap !important; }}
+            .glass-deck-container .decktd a.deck {{ max-width: calc(100% - 1.3em); overflow: hidden;
+                                                    text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }}
+            .glass-deck-container .decktd .rt-inline {{ overflow: hidden; text-overflow: ellipsis; }}
+        }}
+        @media (max-width: 520px) {{
+            .hud {{ padding: 12px 10px !important; border-radius: 14px; }}
+            .mid {{ height: auto; margin-bottom: 16px; }}
+            .stat-group {{ min-width: 0; }}
+            .stat-val {{ font-size: 18px; letter-spacing: -0.4px; }}
+            .divider {{ margin: 0 5px; }}
+            .spacer {{ min-width: 4px; }}
+            .toggle-wrapper {{ flex-wrap: wrap; row-gap: 6px; }}
+            .mode-toggle {{ max-width: 100%; overflow-x: auto; scrollbar-width: none; }}
+            .mode-toggle::-webkit-scrollbar {{ display: none; }}
+            .toggle-opt {{ padding: 0 8px; white-space: nowrap; }}
+            .h-divider {{ display: none; }}
+            .stats-link {{ margin-left: auto; }}
+            .spark-header {{ display: block; text-align: center; text-wrap: balance; white-space: normal;
+                             height: auto; min-height: 14px; line-height: 14px; }}
+            .spark-header > span {{ display: inline-block; white-space: nowrap; margin: 0 5px; }}
+            body {{ margin-left: 4px !important; margin-right: 4px !important; }}
+            .glass-deck-container {{ padding: 10px 6px !important; }}
+            .glass-deck-container th.count {{ width: 38px !important; }}
+            .glass-deck-container th.heatmap-ratio-header {{ width: 32px !important; }}
+            .glass-deck-container th.optscol {{ width: 18px !important; }}
+            .glass-deck-container th {{ font-size: 9px !important; letter-spacing: .5px; }}
+            .glass-deck-container a {{ font-size: 13px !important; }}
+            .stat-badge {{ width: 34px; font-size: 11px; padding: 2px 0; }}
+            .activity-ring-svg {{ width: 20px; height: 20px; }}
+            .overview-glass-container {{ padding: 14px 16px !important; }}
+            .overview-glass-container td {{ padding: 6px 8px !important; font-size: 14px !important; }}
+            .overview-glass-container td:last-child {{ font-size: 17px !important; }}
+        }}
+        @media (max-width: 360px) {{
+            .stat-val {{ font-size: 16px; }}
+            .divider {{ margin: 0 3px; }}
+        }}
+    """
+
+
+def _hz(px) -> str:
+    """A heatmap measure in px that grows with --hz (Aether at phone width; 1 elsewhere)."""
+    return f"calc({px}px * var(--hz, 1))"
+
+
+def _month_gap(cfg) -> int:
+    """Extra space between months with separate_months, in px (on top of the cell gap)."""
+    return max(2, round(cfg['cell_size'] * 0.3))
+
+
 def _cell_radius_css(cfg):
     # Percentages of the cell, so each shape looks the same at any cell size.
     # Square keeps a slight softening; rounded sits between it and the circle.
     return {"square": "12%", "rounded": "30%", "circle": "50%"}[_cell_shape(cfg)]
+
+
+def _week_first(cfg) -> int:
+    """The weekday (date.weekday(), 0 = Monday) the heatmap's weeks start on."""
+    return 0 if (cfg or {}).get("week_start") == "mon" else 6
 
 
 def _weeks_ahead(cfg) -> int:
@@ -7277,7 +9263,7 @@ def _older_register(start, end, hist, cells, labels, cell_w) -> str:
         first = date.fromisoformat(min(days))
     except ValueError:
         return ""
-    first -= timedelta(days=(first.weekday() + 1) % 7)       # its Sunday
+    first -= timedelta(days=(first.weekday() - start.weekday()) % 7)       # the start of its week
     if first >= start:
         return ""
     _older_seq += 1
@@ -7315,7 +9301,21 @@ def _rgba_css(hex_color, alpha: str) -> str:
 
 
 # Order of the per-view colors in each heatmap cell's data-bgs attribute.
-HEATMAP_MODES = ('volume', 'retention', 'score', 'time', 'new_cards', 'focus')
+HEATMAP_MODES = ('volume', 'retention', 'score', 'time', 'new_cards', 'focus', 'journal')
+VIEWS_MAX = 5           # views in the heatmap's toggle bar, Volume included
+_VIEW_FLAGS = (("retention", "show_mode_retention", tx("RETENTION|heatmap view")), ("score", "show_mode_speed", tx("SPEED|heatmap view")),
+               ("time", "show_mode_time", tx("TIME|heatmap view")), ("new_cards", "show_mode_newcards", tx("NEW|heatmap view")),
+               ("focus", "show_mode_focus", tx("FOCUS|heatmap view")), ("journal", "show_mode_journal", tx("JOURNAL|heatmap view")))
+
+
+def _enabled_views(cfg, focus_ok=True) -> list:
+    """The views in the toggle bar, in order: Volume, then the ones turned on (Focus only with
+    a focus score), at most VIEWS_MAX in all. Older configs could have more on: the first win."""
+    out = ["volume"]
+    for mode, key, _label in _VIEW_FLAGS:
+        if cfg.get(key, DEFAULT_CONFIG.get(key, True)) and (mode != "focus" or focus_ok):
+            out.append(mode)
+    return out[:VIEWS_MAX]
 
 def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=None,
                           cache_only=False, status=None):
@@ -7323,6 +9323,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     fills status with 'missing' / 'stale' so the caller can compute them later."""
     cfg = get_config()
     eng = FastEngine(cache_only=cache_only)
+    # Forecast off (the default): future days show the cards already scheduled for them
+    fc_due = not (cfg.get('fsrs_simulation_enabled', False) and _get_fsrs_params() is not None)
     
     active_graphs = cfg.get("active_graphs_v14", [])
     show_graph = cfg.get("show_graph", True)
@@ -7367,6 +9369,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 exam_days[ex_date] = [ex_data]
 
     hist, time_hist, time_revs_hist, new_cards_hist, retention, forecast, today_revs, today_rate, avg_time, total_mins, cards_due, daily_avg, streak, pct_week, pct_month, today_str, start_dt, deck_stats, avg_period = eng.get_data(deck_ids=deck_ids, retention_deck_ids=retention_deck_ids)
+    global _last_forecast
+    _last_forecast = (today_str, forecast or {})
     
     deck_stats_json = json.dumps(deck_stats)
     if status is not None:
@@ -7382,7 +9386,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         _still = brand.still_js(lowpower.motion(cfg))
         loadmark_html = (
             f'<div class="hm-loadmark" id="hm-loadmark">{brand.svg(base_c, _bnight, 16)}'
-            f'<span>Loading your history</span></div>'
+            f'<span>{tx("Loading your history")}</span></div>'
             f'<script>{brand.SCRIPT}(function(){{var m=document.getElementById("hm-loadmark");'
             f'if(!m)return;var still={_still};'
             f'setTimeout(function(){{m.classList.add("on")}},still?0:400);'
@@ -7392,7 +9396,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     except (TypeError, ValueError):
         _no_reviews = False
     empty_html = (f'<div class="hm-empty">{brand.svg(base_c, _bnight, 34)}'
-                  f'<div>Do a review and your first square lights up.</div></div>') if _no_reviews else ""
+                  f'<div>{tx("Do a review and your first square lights up.")}</div></div>') if _no_reviews else ""
     
     svg_paths, meta_data, legend_html, is_extended_forecast = eng.get_graph_points(hist, time_hist, time_revs_hist, retention, forecast, today_str)
 
@@ -7407,102 +9411,15 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         _me.setdefault('rev_avg', 0)
         _me['exams'] = [{'label': _ex.get('label', 'Exam'), 'color': _ex.get('color', '#e74c3c')} for _ex in _ex_list]
 
-    # Overlay exam markers on the graph SVG (viewBox 530x60, data area y=5..55, bottom strip y=55..60)
-    _svg_w = 530
-    _today_dt = datetime.datetime.strptime(today_str, "%Y-%m-%d").date()
+    _today_dt = _meta_today
 
-    if is_extended_forecast:
-        # 60-point window: positions 0-29 = past 30 days, positions 30-59 = future 30 days
-        _total_pts = 60
-        _step = _svg_w / (_total_pts - 1)
-        _exam_pts = []
-        for _i in range(30):
-            _d = _today_dt - timedelta(days=(29 - _i))
-            _d_s = _d.strftime("%Y-%m-%d")
-            if _d_s in exam_days:
-                _ex = exam_days[_d_s]
-                _color = _ex[0].get("color", "#e74c3c") if _ex else "#e74c3c"
-                _exam_pts.append((_i, _color))
-        for _j in range(1, 31):
-            _d = _today_dt + timedelta(days=_j)
-            _d_s = _d.strftime("%Y-%m-%d")
-            if _d_s in exam_days:
-                _ex = exam_days[_d_s]
-                _color = _ex[0].get("color", "#e74c3c") if _ex else "#e74c3c"
-                _exam_pts.append((29 + _j, _color))
-    else:
-        # 30-point window: positions 0-29 = past 30 days
-        _total_pts = 30
-        _step = _svg_w / (_total_pts - 1)
-        _exam_pts = []
-        for _i in range(30):
-            _d = _today_dt - timedelta(days=(29 - _i))
-            _d_s = _d.strftime("%Y-%m-%d")
-            if _d_s in exam_days:
-                _ex = exam_days[_d_s]
-                _color = _ex[0].get("color", "#e74c3c") if _ex else "#e74c3c"
-                _exam_pts.append((_i, _color))
+    # Exam days on the graph (graph_marks.py draws them)
+    exam_marks = bool(cfg.get('show_exam_markers', True)) and any(_me['exams'] for _me in meta_data)
 
-    _exam_groups = []
-    if _exam_pts:
-        _grp = [_exam_pts[0]]
-        for _pt in _exam_pts[1:]:
-            if _pt[0] == _grp[-1][0] + 1:
-                _grp.append(_pt)
-            else:
-                _exam_groups.append(_grp)
-                _grp = [_pt]
-        _exam_groups.append(_grp)
-
-    _exam_svg = ""
-    for _grp in _exam_groups:
-        _color = _grp[0][1]
-        if len(_grp) == 1:
-            # Single exam: tall vertical band + thin bottom accent line + circle "!" badge.
-            # ViewBox is 0 0 530 66. Graph data area y=5..55, badge area y=55..66.
-            _x = _grp[0][0] * _step
-            _band_w = 10
-            _bx = max(0.0, _x - _band_w / 2)
-            _exam_svg += (
-                # Tall semi-transparent band covering the graph area (y=1..53)
-                f'<rect x="{_bx:.1f}" y="1" width="{_band_w}" height="52"'
-                f' fill="{_color}" fill-opacity="0.18" rx="3"'
-                f' stroke="white" stroke-width="0.5" stroke-opacity="0.15"/>'
-                # Circle badge: cy=59.5, r=3.5 → top y=56, bottom y=63 — fits in viewBox 66
-                f'<circle cx="{_x:.1f}" cy="59.5" r="3.5"'
-                f' fill="{_color}" fill-opacity="0.7"'
-                f' stroke="white" stroke-width="0.8" stroke-opacity="0.8"/>'
-                f'<text x="{_x:.1f}" y="61.6" text-anchor="middle"'
-                f' font-size="5.5" font-weight="bold" fill="white" fill-opacity="0.95">!</text>'
-            )
-        else:
-            # Consecutive block: tall band + circle "!" at center.
-            _x1 = _grp[0][0] * _step
-            _x2 = _grp[-1][0] * _step
-            _bx1 = max(0.0, _x1 - _step * 0.4)
-            _bx2 = min(float(_svg_w), _x2 + _step * 0.4)
-            _bw = _bx2 - _bx1
-            _cx = (_bx1 + _bx2) / 2
-            _exam_svg += (
-                # Tall semi-transparent band covering the graph area (y=1..53)
-                f'<rect x="{_bx1:.1f}" y="1" width="{_bw:.1f}" height="52"'
-                f' fill="{_color}" fill-opacity="0.15" rx="3"'
-                f' stroke="white" stroke-width="0.5" stroke-opacity="0.15"/>'
-                # Circle badge: cy=59.5, r=3.5 → top y=56, bottom y=63 — fits in viewBox 66
-                f'<circle cx="{_cx:.1f}" cy="59.5" r="3.5"'
-                f' fill="{_color}" fill-opacity="0.7"'
-                f' stroke="white" stroke-width="0.8" stroke-opacity="0.8"/>'
-                f'<text x="{_cx:.1f}" y="61.6" text-anchor="middle"'
-                f' font-size="5.5" font-weight="bold" fill="white" fill-opacity="0.95">!</text>'
-            )
-
-    if cfg.get('show_exam_markers', True):
-        svg_paths += _exam_svg
-
-    # Total window is always 365 days from start; snap end to the Saturday of that week
+    # Total window is always 365 days from start; snap end to the last day of that week
     raw_end_dt = start_dt + timedelta(days=364)
-    days_to_sat = (5 - raw_end_dt.weekday()) % 7
-    end_dt = raw_end_dt + timedelta(days=days_to_sat)
+    days_to_end = (start_dt.weekday() + 6 - raw_end_dt.weekday()) % 7
+    end_dt = raw_end_dt + timedelta(days=days_to_end)
 
     cell_w = cfg['cell_size'] + cfg['cell_gap']
     total_days = (end_dt - start_dt).days + 1
@@ -7510,14 +9427,14 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     total_width_px = num_weeks * cell_w
     
     sep_months = bool(cfg.get("separate_months", False))
-    month_gap = max(4, round(cfg['cell_size'] * 0.6))     # between months, with separate_months
+    month_gap = _month_gap(cfg)     # between months, with separate_months
 
     def _month_name(day):
-        name = day.strftime("%b").upper()
+        name = lang.cap_month(day)
         return name + day.strftime(" ’%y") if day.month == 1 else name    # JAN ’26: years apart once you scroll back
 
     def _month_labels(a, b):
-        """Month labels for the weeks from a (a Sunday) to b, and the grid's width. With
+        """Month labels for the weeks from a (the first day of a week) to b, and the grid's width. With
         separate months, the week a month starts in is split in two columns, plus a gap
         (as _cells_between lays it out), and each name is centered over its month."""
         month_html = ""
@@ -7551,7 +9468,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 if not m_label and col_idx == 0:
                     m_label = _month_name(temp_curr)
                 if m_label and left_pos > last_label_end_pos + 10:
-                    month_html += f'<div style="position:absolute; left:{left_pos}px;">{m_label}</div>'
+                    month_html += f'<div style="position:absolute; left:calc({left_pos}px * var(--hz, 1));">{m_label}</div>'
                     last_label_end_pos = left_pos + (38 if "’" in m_label else 25)
             temp_curr += timedelta(days=7)
             col_idx += 1
@@ -7566,7 +9483,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
             else:
                 continue
             if left > last_label_end_pos + 6:
-                month_html += (f'<div style="position:absolute; left:{left}px; width:{w}px; '
+                month_html += (f'<div style="position:absolute; left:calc({left}px * var(--hz, 1)); width:calc({w}px * var(--hz, 1)); '
                                f'text-align:center; white-space:nowrap;">{name}</div>')
                 last_label_end_pos = left + w
         return month_html, x
@@ -7590,16 +9507,33 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 focus_days, focus_range = got
         except Exception:
             pass
-    if curr_mode == 'focus' and not focus_days:
+    views = _enabled_views(cfg, bool(focus_days))
+    if curr_mode not in views:       # turned off (or Focus without a score): back to Volume
         curr_mode = 'volume'
+    # Journal: your day note, what you did (daily_done) and the days you saw all your reviews
+    j_done = cfg.get('daily_done') or {}
+    j_color = cfg.get('journal_color') or DEFAULT_CONFIG['journal_color']
+    try:
+        _j_today = datetime.datetime.fromtimestamp(int(mw.col.sched.day_cutoff) - 86400).date()
+        journal.ensure(cfg, mw.col.conf.get('rollover', 4), _j_today,
+                       then=lambda: _refresh_heatmap_screen() if mw.state in ("deckBrowser", "overview") else None)
+    except Exception:
+        pass
+    j_auto = lambda ds: journal.auto_items(cfg, ds)
     # Every view's color is computed for every cell and stored on it (data-bgs,
     # in HEATMAP_MODES order), so switching views is a recolor in the page.
     intensity_curve = cfg.get('cell_intensity_curve', 0.7)
-    gradient_mode = cfg.get('color_gradient_mode', 'opacity')
+    gradient_mode = 'glow'      # the only mode now; the old opacity/shade ones were dropped
+    glow_flip = _glow_inverted(cfg)
     dark_factor = max(0.0, min(1.0, cfg.get('shade_dark_factor', 0.15)))
     min_opacity = cfg.get('cell_min_opacity', 0.05)
 
     glow_night = _is_dark_mode()
+    # Streak milestones (every 100th day of a streak, each full year): a gold hairline with a
+    # soft warm light around the day, the same days the tooltip gives its star. Still, no motion.
+    mark_miles = bool(cfg.get("streak_marks", True))
+    mile_gold, mile_light = (("#f0c35a", "rgba(240,195,90,.55)") if glow_night
+                             else ("#c48f17", "rgba(196,143,23,.45)"))
     glow_contrast = cfg.get('glow_contrast', themes.GLOW_CONTRAST)
     glow_rank = {}
     if gradient_mode == 'glow':
@@ -7613,11 +9547,24 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                      'time': themes.glow_ranker(shown(time_hist)),
                      'new_cards': themes.glow_ranker(shown(new_cards_hist))}
 
+    # Journal: a day is shaded by how much you wrote (words in its note and in the things
+    # you added), against your longer days on the heatmap (the 90th percentile, at least
+    # J_REF_MIN words, is the darkest). A square root, so short entries still show.
+    # Days with only Anki's own items (nothing written) get the faintest tint.
+    J_REF_MIN = 25
+    def j_words(ds):
+        txt = " ".join([notes.get(ds, "")] + [str(x) for x in (j_done.get(ds) or [])])
+        return len(re.findall(r"\w+", txt))
+    _j_lo = lo_s if gradient_mode == 'glow' else "0000"
+    _j_ws = sorted(w for w in (j_words(d) for d in set(notes) | set(j_done) if _j_lo <= d <= today_str) if w)
+    j_ref = max(J_REF_MIN, _j_ws[min(len(_j_ws) - 1, int(len(_j_ws) * 0.9))] if _j_ws else 0)
+
     def scaled_fill(color, ratio, view=None, value=0):
         """(hex, alpha) for a single-color gradient at ratio 0..1. Glow places the
         value by rank among that view's days instead (see themes.glow)."""
         if gradient_mode == 'glow' and view in glow_rank:
-            return themes.glow(color, glow_rank[view](value), glow_night, glow_contrast), 1.0
+            t = glow_rank[view](value)
+            return themes.glow(color, 1.0 - t if glow_flip else t, glow_night, glow_contrast), 1.0
         scaled = ratio ** intensity_curve
         if gradient_mode in ('shade', 'shade_inverted'):
             if gradient_mode == 'shade':
@@ -7629,18 +9576,29 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
     # Forecast days: shaded by predicted cards in their own color, on the same scale as
     # past days (glow: placed among the days shown). Off: one flat forecast color.
-    shade_fc = bool(cfg.get('forecast_shading', False))
+    shade_fc = fc_due or bool(cfg.get('forecast_shading', False))
     shade_c = cfg.get('forecast_shade_color') or DEFAULT_CONFIG['forecast_shade_color']
 
     # Before the history has loaded (the first draw), scale against the forecast itself.
     has_hist = any(v > 0 for v in hist.values())
     fc_max = max_rev if has_hist else max(list(forecast.values()) + [1])
 
+    # Cards due: the days ahead are shaded against each other (they're nearly always lighter
+    # than past days, so on the past's scale they'd all look the same)
+    fc_own = max(list(forecast.values()) + [1]) if fc_due else 0
+
     def forecast_fill(f):
         if not shade_fc:
             return cfg['forecast_color'], 0.5
+        if fc_own:
+            t = min(1.0, f / fc_own) ** 0.75
+            if gradient_mode == 'glow':
+                return themes.glow(shade_c, 1.0 - t if glow_flip else t, glow_night, glow_contrast), 1.0
+            return scaled_fill(shade_c, t)
         if gradient_mode == 'glow':
             t = glow_rank['volume'](f) if has_hist and 'volume' in glow_rank else min(1.0, f / fc_max)
+            if glow_flip:
+                t = 1.0 - t
             return themes.glow(shade_c, t, glow_night, glow_contrast), 1.0
         return scaled_fill(shade_c, min(1.0, f / max(fc_max, 1)))
 
@@ -7655,7 +9613,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     time_cell_color = cfg.get('custom_time_color', '#e67e22')
     nc_cell_color   = cfg.get('custom_newcards_color', '#27ae60')
 
-    # Days a streak reached 100 (or a multiple), a year or 500: a line in that day's tooltip
+    # Days a streak reached 100 (or a multiple), a year or 500: a line in that day's tooltip,
+    # and a warm gold glow on the cell (.hm-mile)
     try:
         mile_days = _milestone_days(hist)
     except Exception:
@@ -7671,7 +9630,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
             if sep_months:
                 # a month starts: blanks finish this week's column and start the next one at
                 # the 1st's weekday; that column (class m1) sits after the gap
-                wd = (curr.weekday() + 1) % 7
+                wd = (curr.weekday() - start_dt.weekday()) % 7
                 if curr.day == 1:
                     if wd:
                         cells_html += '<div class="hm-pad"></div>' * (7 - wd) + '<div class="hm-pad m1"></div>' * wd
@@ -7679,7 +9638,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 if m1_until is not None and curr <= m1_until:
                     m1 = " m1"
             mile = mile_days.get(d_s)
-            d_nice = curr.strftime("%b %d").upper()
+            d_nice = lang.cap_day(curr)
             count = hist.get(d_s, 0)
             is_today = (d_s == today_str)
             is_fut = curr > _today_dt
@@ -7708,8 +9667,10 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
             info_str = _day_tip(curr, count, t_val, spd, nc_val, ret_pct if ret_data[1] else None,
                                 focus_days[d_s][0] if d_s in focus_days else None, f_val,
-                                eng.fsrs_band.get(d_s), d_s == today_str, daily_avg, eng.kinds.get(d_s), base_c,
-                                notes.get(d_s, "").strip(), exam_list, mile)
+                                None if fc_due else eng.fsrs_band.get(d_s), d_s == today_str, daily_avg,
+                                eng.kinds.get(d_s), base_c, notes.get(d_s, "").strip(), exam_list, mile,
+                                done=j_auto(d_s) + list(j_done.get(d_s) or []),
+                                hint=None if fc_due else getattr(eng, "new_hint", None), due=fc_due)
 
             is_future_exam = is_exam and (is_fut or is_today)
 
@@ -7724,16 +9685,16 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
             time_c = cfg.get('graph_time_color', '#e67e22')
             ret_c = cfg.get('graph_retention_color', '#f1c40f')
             fut_c = cfg.get('graph_forecast_color', '#95a5a6')
-            legend_info = f"{d_nice} &nbsp;&nbsp; <span style='color:{rev_c}'>{count} REV</span>"
+            legend_info = f"<span>{d_nice}</span><span style='color:{rev_c}'>{count} {tx('REV')}</span>"
             if count > 0:
-                legend_info += f" &nbsp;&nbsp; <span style='color:{time_c}'>{spd} S/C</span>"
-                legend_info += f" &nbsp;&nbsp; <span style='color:{ret_c}'>{ret_pct}% RET</span>"
+                legend_info += f"<span style='color:{time_c}'>{lang.dec(spd)} {tx('S/C')}</span>"
+                legend_info += f"<span style='color:{ret_c}'>{lang.dec(ret_pct)}% {tx('RET')}</span>"
             if f_val > 0:
-                legend_info += f" &nbsp;&nbsp; <span style='color:{fut_c}'>{f_val} FUT</span>"
+                legend_info += f"<span style='color:{fut_c}'>{f_val} {tx('DUE|graph') if fc_due else tx('FUT')}</span>"
             for ex in exam_list:
                 ex_label = ex.get("label", "Exam")
                 ex_color = ex.get("color", "#e74c3c")
-                legend_info += f" &nbsp;&nbsp; <span style='color:{ex_color}'>{icon('flag')} {ex_label.upper()}</span>"
+                legend_info += f"<span style='color:{ex_color}'>{icon('flag')} {ex_label.upper()}</span>"
 
             safe_legend = legend_info.replace("'", "&#39;").replace('"', "&quot;")
             safe_tooltip = _tip_attr(info_str)
@@ -7745,7 +9706,13 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
             def mode_bg(mode):
                 """This cell's background (CSS color) in one heatmap view"""
                 m_hex, m_alpha = bg_hex, alpha
-                if mode == 'focus':
+                if mode == 'journal':
+                    if not is_fut:
+                        jw = j_words(d_s)
+                        if jw or j_auto(d_s):
+                            jt = max(0.15, min(1.0, (jw / j_ref) ** 0.5)) if jw else 0.0
+                            m_hex, m_alpha = themes.glow(j_color, jt, glow_night, glow_contrast), 1.0
+                elif mode == 'focus':
                     if not is_future_exam and d_s in focus_days:
                         m_hex, m_alpha = _focus_color(focus_days[d_s][0], focus_range), 1.0
                     elif not is_future_exam and fc_flat:
@@ -7769,7 +9736,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             m_hex, m_alpha = scaled_fill(base_c, count / max_rev, 'volume', count)
                     elif fc_flat:
                         m_hex, m_alpha = fc_fill if mode == 'volume' else fc_flat
-                if is_today and count == 0 and f_val == 0 and not is_exam:
+                if is_today and count == 0 and f_val == 0 and not is_exam and not (mode == 'journal' and m_hex != bg_hex):
                     return "transparent"
                 return _rgba_css(m_hex, f"{m_alpha:.2f}")
 
@@ -7782,7 +9749,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 outline = f"2px solid {today_c}"
 
             today_id = ' id="hm-today"' if is_today else ''
-            cells_html += f'<div{today_id} class="cell tooltip-target{m1}" style="background:{rgba_bg}; opacity:1.0; border:{border}; outline:{outline}; outline-offset:-1px;" onclick="pycmd((event.ctrlKey || event.metaKey ? \'heatmap:browse:\' : \'heatmap:note:\') + \'{d_s}\')" data-tooltip="{safe_tooltip}" data-legend="{safe_legend}" data-bgs="{bgs_attr}">{inner_content}</div>'
+            cells_html += f'<div{today_id} class="cell{m1}{" hm-mile" if mile and mark_miles and not is_fut else ""}" style="background:{rgba_bg}; opacity:1.0; border:{border}; outline:{outline}; outline-offset:-1px;" onclick="pycmd((event.ctrlKey || event.metaKey ? \'heatmap:browse:\' : \'heatmap:note:\') + \'{d_s}\')" data-hm-tip="{safe_tooltip}" data-hm-legend="{safe_legend}" data-bgs="{bgs_attr}">{inner_content}</div>'
             curr += timedelta(days=1)
         return cells_html
 
@@ -7790,11 +9757,11 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     older_token = _older_register(start_dt, end_dt, hist, _cells_between, _month_labels, cell_w)
 
     if total_mins >= 60:
-        display_time = f"{total_mins/60:.1f}"
-        time_unit = "h"
+        display_time = lang.dec(f"{total_mins/60:.1f}")
+        time_unit = tx("h|hours")
     else:
         display_time = str(total_mins)
-        time_unit = "m"
+        time_unit = tx("m|minutes")
 
     workload = today_revs + cards_due
     ratio = today_revs / max(1, workload)
@@ -7814,50 +9781,41 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     streak_mode = cfg.get("streak_display", "streak")
     if streak_mode == "pct_week":
         streak_val = f"{pct_week}<span style=\"font-size:10px\">%</span>"
-        streak_label = "7D ACT"
+        streak_label = tx("7D ACT")
     elif streak_mode == "pct_month":
         streak_val = f"{pct_month}<span style=\"font-size:10px\">%</span>"
-        streak_label = "30D ACT"
+        streak_label = tx("30D ACT")
     else:
         streak_val = str(streak)
-        streak_label = "STREAK"
+        streak_label = tx("STREAK")
 
     # Stats bar visibility
     stats_bar_display = "" if cfg.get("show_stats_bar", True) else "display:none"
 
-    meta_json = json.dumps(meta_data)
+    meta_json = json.dumps(meta_data).replace('</', '<\\/')
 
-    vol_class  = "active" if curr_mode == "volume"     else ""
-    ret_class  = "active" if curr_mode == "retention"  else ""
-    scr_class  = "active" if curr_mode == "score"      else ""
-    time_class = "active" if curr_mode == "time"       else ""
-    nc_class   = "active" if curr_mode == "new_cards"  else ""
-    focus_class = "active" if curr_mode == "focus"     else ""
-    show_time_btn = cfg.get("show_mode_time",     True)
-    show_nc_btn   = cfg.get("show_mode_newcards", True)
-    time_btn_html = f'<div class="toggle-opt {time_class}" data-mode="time" onclick="hmSetMode(\'time\')">TIME</div>' \
-                    if show_time_btn else ""
-    nc_btn_html   = f'<div class="toggle-opt {nc_class}" data-mode="new_cards" onclick="hmSetMode(\'new_cards\')">NEW</div>' \
-                    if show_nc_btn else ""
-    focus_btn_html = f'<div class="toggle-opt {focus_class}" data-mode="focus" onclick="hmSetMode(\'focus\')">FOCUS</div>' \
-                    if focus_days else ""
-    stats_link_html = ('<div class="stats-link" onclick="pycmd(\'heatmap:stats\')" title="Your stats over weeks and months"'
-                       ' onmouseenter="window.hmLogoTurn&&hmLogoTurn(this.querySelector(\'svg\'),' + _html.escape(brand.still_js(lowpower.motion(cfg))) + ')">'
-                       + brand.svg(base_c, _bnight, 12, 'hm-stats-logo') + 'STATS</div>'
+    labels = {"volume": tx("VOLUME"), **{m: lab for m, _k, lab in _VIEW_FLAGS}}
+    view_btns_html = "".join(
+        f'<div class="toggle-opt {"active" if m == curr_mode else ""}" data-mode="{m}" '
+        f'onclick="hmSetMode(\'{m}\')">{labels[m]}</div>' for m in views)
+    stats_link_html = ('<div class="stats-link" onclick="pycmd(\'heatmap:stats\')" title="' + _html.escape(tx("Your stats over weeks and months")) + tx('"'
+                       ' onmouseenter="window.hmLogoTurn&&hmLogoTurn(this.querySelector(\'svg\'),') + _html.escape(brand.still_js(lowpower.motion(cfg))) + ')">'
+                       + brand.svg(base_c, _bnight, 12, 'hm-stats-logo') + tx("STATS") + '</div>'
                        + '<script>' + brand.TURN_SCRIPT + '</script>'
                        if stats_view.available() else "")
     graph_display_style = "display: block;" if show_graph else "display: none;"
     if is_extended_forecast:
-        graph_x_labels = '<div>30 DAYS AGO</div><div>TODAY</div><div>30 DAYS FROM NOW</div>'
+        graph_x_labels = f'<div>{tx("30 DAYS AGO")}</div><div>{tx("TODAY")}</div><div>{tx("30 DAYS FROM NOW")}</div>'
     else:
-        graph_x_labels = '<div>30 DAYS AGO</div><div>TODAY</div>'
+        graph_x_labels = f'<div>{tx("30 DAYS AGO")}</div><div>{tx("TODAY")}</div>'
 
+    _letters = tx("M T W T F S S|the heatmap's rows").split()
     mono_js = "true" if monochrome else "false"
     
     if enable_glass:
         base_glass = f"""
             background: linear-gradient(135deg, rgba(255,255,255,{opacity}) 0%, rgba(255,255,255,{max(0, opacity-0.2)}) 100%);
-            backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+            {lowpower.blur_css(lowpower.glass_blur(cfg))}
             border: 1px solid rgba(255,255,255,0.18);
             box-shadow: 0 8px 32px 0 rgba(0,0,0,0.1), inset 0 0 0 1px rgba(255,255,255,0.05);
         """
@@ -8096,6 +10054,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         :root {{ --bg-empty: {cfg["empty_color"]}; --txt: #24292e; --sub: #95a5a6; --border: #dfe6e9; }}
         .night_mode {{ --bg-empty: {cfg["empty_color_night"]}; --txt: #ecf0f1; --sub: #7f8c8d; --border: #34495e; }}
         
+        #heatmap-root {{ --hz-phone: {max(1, min(1.4, 14 / max(1, cfg['cell_size']))):.3f}; }}     /* phone width in Aether: bigger squares */
         #heatmap-root {{ width: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; cursor: default; }}
         #heatmap-root, .leaderboard-wrapper, .ankileaderboard {{ display: block !important; }}
         
@@ -8155,19 +10114,20 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         .hm-loadmark.on {{ opacity: .9; }}
         .hm-empty {{ position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; pointer-events: none; }}
         .hm-empty > div {{ font-size: 12px; font-weight: 600; color: var(--sub); background: rgba(127,127,127,.14); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); padding: 3px 10px; border-radius: 8px; }}
-        .day-labels {{ display: grid; grid-template-rows: repeat(7, {cfg['cell_size']}px); gap: {cfg['cell_gap']}px; padding-top: 21px; }}
-        .day-labels div {{ font-size: 9px; line-height: {cfg['cell_size']}px; color: var(--sub); width: 12px; text-align: center; font-weight: 600; text-shadow: none; }}
+        .day-labels {{ display: grid; grid-template-rows: repeat(7, {_hz(cfg['cell_size'])}); gap: {_hz(cfg['cell_gap'])}; padding-top: 21px; }}
+        .day-labels div {{ font-size: 9px; line-height: {_hz(cfg['cell_size'])}; color: var(--sub); width: 12px; text-align: center; font-weight: 600; text-shadow: none; }}
         
         .scroll-wrapper {{ overflow: hidden; flex-grow: 1; position: relative; }}
         .scroll {{ overflow-x: auto; padding: 4px; }}
         .scroll::-webkit-scrollbar {{ height: 0px; }}
         .grid {{ display: grid; grid-auto-flow: column; }}
         
-        .cell {{ width: {cfg['cell_size']}px; height: {cfg['cell_size']}px; border-radius: {_cell_radius_css(cfg)}; box-sizing: border-box; }}
-        .hm-pad {{ width: {cfg['cell_size']}px; height: {cfg['cell_size']}px; }}
-        .grid .m1 {{ margin-left: {max(4, round(cfg['cell_size'] * 0.6))}px; }}
+        .cell {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; border-radius: {_cell_radius_css(cfg)}; box-sizing: border-box; }}
+        .hm-pad {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; }}
+        .grid .m1 {{ margin-left: {_hz(_month_gap(cfg))}; }}
         #heatmap-root.hm-fade .cell {{ transition: background-color .2s ease; }}
         .cell:hover {{ transform: scale(1.2); transition: 0.1s; z-index: 10; }}
+        .cell.hm-mile {{ border-color: {mile_gold} !important; box-shadow: 0 0 3px 1px {mile_light}; position: relative; z-index: 1; }}
         
         #heatmap-tooltip {{
             position: fixed; 
@@ -8207,14 +10167,20 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         #heatmap-tooltip .tt-g {{ display: grid; grid-template-columns: 1fr auto; gap: 1px 14px; color: rgba(255,255,255,0.6); }}
         #heatmap-tooltip .tt-g span:nth-child(even) {{ text-align: right; }}
         #heatmap-tooltip .tt-note {{ margin-top: 7px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.12); white-space: pre-wrap; }}
+        #heatmap-tooltip .tt-done {{ margin-top: 6px; padding-top: 5px; border-top: 1px solid rgba(255,255,255,0.12); line-height: 1.5; }}
         #heatmap-tooltip .tt-ex {{ margin-top: 5px; display: flex; align-items: center; gap: 6px; font-weight: 700; }}
 
         .spark-wrapper {{ width: 100%; }}
-        .spark-header {{ display: flex; justify-content: center; height: 14px; font-size: 9px; font-weight: 700; color: var(--sub); letter-spacing: 0.5px; margin-bottom: 2px; text-shadow: {shadow_style}; }}
+        .spark-header {{ display: flex; justify-content: center; column-gap: 12px; white-space: nowrap; height: 14px; font-size: 9px; font-weight: 700; color: var(--sub); letter-spacing: 0.5px; margin-bottom: 2px; text-shadow: {shadow_style}; }}
         .night_mode .spark-header {{ text-shadow: {night_shadow_style}; }}
         
         .svg-container {{ position: relative; width: 100%; height: 60px; }}
+        /* where pointing at the graph works: the lines, and the exam names and dates around them */
+        #heatmap-touch {{ position: absolute; z-index: 1; left: 0; right: 0; top: -8px; bottom: -22px; cursor: crosshair; touch-action: pan-y; }}
+        .gx-on #heatmap-touch {{ top: -32px; }}
         .graph-labels {{ display: flex; justify-content: space-between; font-size: 8px; color: var(--sub); font-weight: 700; margin-top: 4px; padding: 0 2px; opacity: 0.6; text-shadow: none; }}
+        {graph_marks.CSS}
+        {_narrow_css(hud_width)}
     </style>
     """
     
@@ -8252,32 +10218,27 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         <div class="{hud_class}">
             <div class="top">
                 {loadmark_html}
-                <div class="sets" onclick="pycmd('heatmap:settings')" title="Settings">{icon('settings', '14px', 1.8)}</div>
+                <div class="sets" onclick="pycmd('heatmap:settings')" title="{tx("Settings")}">{icon('settings', '14px', 1.8)}</div>
             </div>
             <div class="mid" style="{stats_bar_display}">
-                <div class="stat-group"><div class="stat-val" style="color:{base_text_color}">{cards_due}</div><div class="stat-lbl">DUE</div></div>
+                <div class="stat-group"><div class="stat-val" style="color:{base_text_color}">{cards_due}</div><div class="stat-lbl">{tx("DUE|stats bar")}</div></div>
                 <div class="divider"></div>
-                <div class="stat-group"><div class="stat-val" style="color:{c_today}">{today_revs}</div><div class="stat-lbl">DONE</div></div>
+                <div class="stat-group sg-main"><div class="stat-val" style="color:{c_today}">{today_revs}</div><div class="stat-lbl">{tx("DONE|stats bar")}</div></div>
                 <div class="divider"></div>
-                <div class="stat-group"><div class="stat-val" style="color:{c_time}">{avg_time}<span style="font-size:10px">s</span></div><div class="stat-lbl">SPEED</div></div>
+                <div class="stat-group"><div class="stat-val" style="color:{c_time}">{lang.dec(avg_time)}<span style="font-size:10px">{tx("s|seconds")}</span></div><div class="stat-lbl">{tx("SPEED|stats bar")}</div></div>
                 <div class="divider"></div>
-                <div class="stat-group"><div class="stat-val">{display_time}<span style="font-size:10px">{time_unit}</span></div><div class="stat-lbl">TIME</div></div>
+                <div class="stat-group sg-main"><div class="stat-val">{display_time}<span style="font-size:10px">{time_unit}</span></div><div class="stat-lbl">{tx("TIME|stats bar")}</div></div>
                 <div class="divider"></div>
-                <div class="stat-group"><div class="stat-val" style="color:{c_qual}">{today_rate}<span style="font-size:10px">%</span></div><div class="stat-lbl">RET</div></div>
+                <div class="stat-group sg-main"><div class="stat-val" style="color:{c_qual}">{lang.dec(today_rate)}<span style="font-size:10px">%</span></div><div class="stat-lbl">{tx("RET|stats bar")}</div></div>
                 <div class="spacer"></div>
-                <div class="stat-group"><div class="stat-val">{daily_avg}</div><div class="stat-lbl">AVG</div></div>
+                <div class="stat-group" title="{_avg_title(cfg, date.fromisoformat(today_str))}"><div class="stat-val">{daily_avg}</div><div class="stat-lbl">{tx("AVG|stats bar")}</div></div>
                 <div class="divider"></div>
-                <div class="stat-group"><div class="stat-val"{' id="hm-streak"' if streak_mode not in ("pct_week", "pct_month") else ""}>{streak_val}</div><div class="stat-lbl">{streak_label}</div></div>
+                <div class="stat-group sg-main"><div class="stat-val"{' id="hm-streak"' if streak_mode not in ("pct_week", "pct_month") else ""}>{streak_val}</div><div class="stat-lbl">{streak_label}</div></div>
             </div>
 
             <div class="toggle-wrapper">
                 <div class="mode-toggle">
-                    <div class="toggle-opt {vol_class}" data-mode="volume" onclick="hmSetMode('volume')">VOLUME</div>
-                    <div class="toggle-opt {ret_class}" data-mode="retention" onclick="hmSetMode('retention')">RETENTION</div>
-                    <div class="toggle-opt {scr_class}" data-mode="score" onclick="hmSetMode('score')">SPEED</div>
-                    {time_btn_html}
-                    {nc_btn_html}
-                    {focus_btn_html}
+                    {view_btns_html}
                 </div>
                 <div class="h-divider"></div>
                 {stats_link_html}
@@ -8285,13 +10246,13 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
             
             <div class="graph-container">
                 {empty_html}
-                <div class="day-labels"><div>S</div><div>M</div><div>T</div><div>W</div><div>T</div><div>F</div><div>S</div></div>
+                <div class="day-labels">{''.join('<div>' + c + '</div>' for c in (_letters if _week_first(cfg) == 0 else _letters[-1:] + _letters[:-1]))}</div>
                 <div class="scroll-wrapper">
                     <div class="scroll" id="heatmap-scroll">
-                        <div id="hm-months" style="width: {total_width_px}px; position:relative; height:15px; margin-bottom:2px; font-size:9px; font-weight:700; color:#95a5a6; display:flex;">
+                        <div id="hm-months" style="width: {_hz(total_width_px)}; position:relative; height:15px; margin-bottom:2px; font-size:9px; font-weight:700; color:#95a5a6; display:flex;">
                             {month_html}
                         </div>
-                        <div class="grid" style="width: max-content; grid-template-rows:repeat(7,{cfg["cell_size"]}px); gap:{cfg["cell_gap"]}px">
+                        <div class="grid" style="width: max-content; grid-template-rows:repeat(7,{_hz(cfg["cell_size"])}); gap:{_hz(cfg["cell_gap"])}">
                             {cells_html}
                         </div>
                     </div>
@@ -8299,8 +10260,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
             </div>
 
             <div class="spark-wrapper" style="{graph_display_style}">
-                <div id="heatmap-legend" class="spark-header">{legend_html}</div>
-                <div class="svg-container" id="heatmap-graph-container">
+                <div class="svg-container{' gx-on' if exam_marks else ''}" id="heatmap-graph-container">
                     <svg width="100%" height="100%" preserveAspectRatio="none" viewBox="0 0 530 66">
                         <defs>
                             <linearGradient id="grad" x1="0%" y1="0%" x2="0%" y2="100%">
@@ -8310,12 +10270,15 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         </defs>
                         {svg_paths}
                     </svg>
-                    <div id="heatmap-touch" style="position:absolute; top:0; left:0; width:100%; height:100%; cursor:crosshair;"></div>
+                    {graph_marks.HTML if exam_marks else ''}
+                    <div id="heatmap-touch"></div>
                 </div>
                 <div class="graph-labels">{graph_x_labels}</div>
+                <div id="heatmap-legend" class="spark-header gx-under">{legend_html}</div>
             </div>
         </div>
 
+        <script>{lang.js(graph_marks.JS) if exam_marks else ''}</script>
         <script>
             (function() {{
                 window.initHeatmap = function() {{
@@ -8331,8 +10294,9 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                     const timeColor = "{cfg.get('graph_time_color', '#e67e22')}";
                     const tsColor = "{cfg.get('graph_time_studied_color', '#3498db')}";
                     const retColor = "{cfg.get('graph_retention_color', '#f1c40f')}";
-                    const futColor = "{cfg.get('fsrs_prediction_color', '#9b59b6') if cfg.get('fsrs_simulation_enabled', False) else cfg.get('graph_forecast_color', '#95a5a6')}";
-                    const futLabel = "{'FSRS' if cfg.get('fsrs_simulation_enabled', False) else 'FUT'}";
+                    const futColor = "{cfg.get('graph_forecast_color', '#95a5a6') if fc_due else cfg.get('fsrs_prediction_color', '#9b59b6')}";
+                    const futLabel = "{tx('DUE|graph') if fc_due else tx('FSRS')}";
+                    const dec = v => String(v).replace('.', '{"," if lang.dec(0.5) == "0,5" else "."}');
                     const defaultHTML = legend ? legend.innerHTML : "";
                     const isMono = {mono_js};
                     const revRolling  = {'true' if cfg.get('reviews_rolling_avg',  False) else 'false'};
@@ -8351,7 +10315,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                     const showRatio = {str(show_ratio).lower()};
 
                     function showTooltip(evt, el) {{
-                        let text = el.getAttribute('data-tooltip');
+                        let text = el.getAttribute('data-hm-tip');
                         if(!text || !tooltip) return;
                         // icons travel as short marks (see _tip_attr); put them back
                         if (text.indexOf('\u27e6') >= 0) {{
@@ -8362,9 +10326,11 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         tooltip.style.display = 'block';
                         
                         let x = evt.clientX - (tooltip.offsetWidth / 2);
-                        if (x < 10) x = 10;
+                        x = Math.max(10, Math.min(x, document.documentElement.clientWidth - tooltip.offsetWidth - 10));
+                        let y = evt.clientY - tooltip.offsetHeight - 15;
+                        if (y < 5) y = evt.clientY + 18;
                         tooltip.style.left = x + 'px';
-                        tooltip.style.top = (evt.clientY - tooltip.offsetHeight - 15) + 'px';
+                        tooltip.style.top = y + 'px';
                     }}
 
                     if (scrollBox) {{
@@ -8372,7 +10338,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             const cell = e.target.closest('.cell');
                             if (cell) {{
                                 showTooltip(e, cell);
-                                const lg = cell.getAttribute('data-legend');
+                                const lg = cell.getAttribute('data-hm-legend');
                                 if (lg && legend) legend.innerHTML = lg;
                             }}
                         }};
@@ -8382,11 +10348,14 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         }};
                     }}
 
+                    const exams = window.hmExams ? hmExams(document.getElementById('heatmap-graph-container'), meta, 29) : null;
                     if (touch && legend) {{
                         touch.onmousemove = function(e) {{
                             const rect = touch.getBoundingClientRect();
                             const x = e.clientX - rect.left;
-                            const idx = Math.floor((x / rect.width) * meta.length);
+                            const exam = exams ? exams.at(x) : -1;
+                            if (exams) exams.show(exam);
+                            const idx = exam >= 0 ? exam : Math.floor((x / rect.width) * meta.length);
                             if (idx >= 0 && idx < meta.length) {{
                                 const d = meta[idx];
                                 
@@ -8402,15 +10371,15 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                                 const showRev = activeGraphs.includes("reviews") && (d.rev > 0 || (revRolling && d.rev_avg > 0 && d.fut === 0));
                                 if (showRev) {{
                                     const revVal    = (revRolling && d.rev_avg > 0) ? d.rev_avg : d.rev;
-                                    const revSuffix = " REV";
-                                    html += ` &nbsp;&nbsp; <span style="color:${{c_rev}}">${{revVal}}${{revSuffix}}</span>`;
+                                    const revSuffix = " {tx("REV")}";
+                                    html += `<span style="color:${{c_rev}}">${{dec(revVal)}}${{revSuffix}}</span>`;
                                 }}
 
                                 // Time per card
                                 const timeVal = (timeRolling && d.time_avg > 0) ? d.time_avg : d.time;
                                 if (activeGraphs.includes("time_card") && timeVal > 0) {{
-                                    const timeSuffix = " S/C";
-                                    html += ` &nbsp;&nbsp; <span style="color:${{c_time}}">${{timeVal}}${{timeSuffix}}</span>`;
+                                    const timeSuffix = " {tx("S/C")}";
+                                    html += `<span style="color:${{c_time}}">${{dec(timeVal)}}${{timeSuffix}}</span>`;
                                 }}
 
                                 // Time studied
@@ -8420,21 +10389,21 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                                     if (tsRaw >= 60) {{
                                         const tsH = Math.floor(tsRaw / 60);
                                         const tsM = Math.round(tsRaw % 60);
-                                        tsFmt = tsH + ` h ` + tsM + ` m`;
+                                        tsFmt = tsH + ` {tx('h|hours')} ` + tsM + ` {tx('m|minutes')}`;
                                     }} else if (tsRaw >= 1) {{
-                                        tsFmt = Math.round(tsRaw) + ` m`;
+                                        tsFmt = Math.round(tsRaw) + ` {tx('m|minutes')}`;
                                     }} else {{
-                                        tsFmt = `< 1 m`;
+                                        tsFmt = `< 1 {tx('m|minutes')}`;
                                     }}
                                     const tsSuffix = ``;
-                                    html += ` &nbsp;&nbsp; <span style="color:${{c_ts}}">${{tsFmt}}${{tsSuffix}}</span>`;
+                                    html += `<span style="color:${{c_ts}}">${{tsFmt}}${{tsSuffix}}</span>`;
                                 }}
 
                                 // Retention
                                 if (activeGraphs.includes("retention") && d.rev > 0) {{
                                     const retVal    = (retRolling && d.ret_avg > 0) ? d.ret_avg : d.ret;
-                                    const retSuffix = "% RET";
-                                    html += ` &nbsp;&nbsp; <span style="color:${{c_ret}}">${{retVal}}${{retSuffix}}</span>`;
+                                    const retSuffix = "% {tx("RET")}";
+                                    html += `<span style="color:${{c_ret}}">${{dec(retVal)}}${{retSuffix}}</span>`;
                                 }}
 
                                 // Forecast
@@ -8442,18 +10411,25 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                                     const futVal    = (futRolling && d.fut_avg > 0) ? d.fut_avg : d.fut;
                                     const futSuffix = ` ${{futLabel}}`;
                                     const futRange  = (!futRolling && d.fut_hi !== undefined) ? ` (${{d.fut_lo}}–${{d.fut_hi}})` : "";
-                                    html += ` &nbsp;&nbsp; <span style="color:${{c_fut}}">${{futVal}}${{futSuffix}}${{futRange}}</span>`;
+                                    html += `<span style="color:${{c_fut}}">${{dec(futVal)}}${{futSuffix}}${{futRange}}</span>`;
                                 }}
-                                if (d.exams && d.exams.length > 0) {{
+                                if (!exams && d.exams && d.exams.length > 0) {{
                                     for (const ex of d.exams) {{
-                                        html += ` &nbsp;&nbsp; <span style="color:${{ex.color}}">{icon('flag')} ${{ex.label.toUpperCase()}}</span>`;
+                                        html += `<span style="color:${{ex.color}}">{icon('flag')} ${{ex.label.toUpperCase()}}</span>`;
                                     }}
                                 }}
 
                                 legend.innerHTML = html;
                             }}
                         }};
-                        touch.onmouseleave = function() {{ legend.innerHTML = defaultHTML; }};
+                        const clear = function() {{ legend.innerHTML = defaultHTML; if (exams) exams.show(-1); }};
+                        touch.onmouseleave = clear;
+                        // A finger sends no mouse moves: follow it along the graph (up and down still
+                        // scrolls the page). The last day stays up until the next touch elsewhere.
+                        touch.onpointerdown = touch.onpointermove = function(e) {{ if (e.pointerType !== 'mouse') touch.onmousemove(e); }};
+                        document.addEventListener('pointerdown', function(e) {{
+                            if (e.pointerType !== 'mouse' && !touch.contains(e.target)) clear();
+                        }});
                     }}
 
                     function applyDeckGlass() {{
@@ -8476,7 +10452,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             if (headerRow) {{
                                 if (!headerRow.querySelector('.heatmap-ratio-header')) {{
                                     const th = document.createElement('th');
-                                    th.innerText = 'RATIO'; 
+                                    th.innerText = '{tx("Ratio").upper()}';
                                     th.className = 'heatmap-ratio-header';
                                     headerRow.insertBefore(th, headerRow.lastElementChild);
                                 }}
@@ -8508,6 +10484,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             const row = rows[i];
                             const cells = row.getElementsByTagName('td');
                             if (cells.length < 5) continue;
+                            const nameLink = row.querySelector('a.deck');   // narrow screens cut long names short
+                            if (nameLink && !nameLink.title) nameLink.title = nameLink.textContent.trim();
 
                             const did = row.id.replace('deck-', '');
                             const known = knownCounts[did];
@@ -8537,10 +10515,13 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             const stats = fullDeckStats[did];
                             if (!stats) continue;
 
-                            const n = stats.n || 0;
-                            const l = stats.l || 0;
-                            const d = stats.d || 0;
                             const done = stats.done || 0;
+                            // Nothing left today by Anki's own counts (its limits included):
+                            // a full ring if cards were done, no ring if none were.
+                            const clear = !!known && !(known[0] + known[1] + known[2]);
+                            const n = clear ? 0 : stats.n || 0;
+                            const l = clear ? 0 : stats.l || 0;
+                            const d = clear ? 0 : stats.d || 0;
                             const total = n + l + d + done;
                             
                             let ringTd = row.querySelector('.heatmap-ring-cell');
@@ -8552,7 +10533,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             
                             const RING = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"';
                             const ringSvg = (n, l, d, done) => {{
-                                if (total <= 0) return `<svg class="activity-ring-svg" viewBox="0 0 36 36"><path class="ring-bg" ${{RING}} /></svg>`;
+                                if (total <= 0) return '<svg class="activity-ring-svg" viewBox="0 0 36 36"></svg>';    // keeps the row's height
                                 const n_pct = (n / total) * 100;
                                 const l_pct = (l / total) * 100;
                                 const d_pct = (d / total) * 100;
@@ -8602,7 +10583,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         const ov = document.getElementById('overview');
                         if(!ov) return;
                         ov.childNodes.forEach(n => {{
-                            if(n.textContent && n.textContent.includes('Studied') && n.textContent.includes('cards')) {{
+                            if(n.textContent && (n.id === 'studiedToday' || n.textContent.includes('Studied') && n.textContent.includes('cards'))) {{
                                 if(n.nodeType === 3) n.textContent = '';
                                 else n.style.display = 'none';
                             }}
@@ -8616,7 +10597,18 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         // Apply glass styling to overview content
                         applyOverviewGlass();
                     }}
-                    setTimeout(() => {{ if(scrollBox) scrollBox.scrollLeft = scrollBox.scrollWidth; }}, 50);
+                    // Opens at the newest weeks. On a narrow screen (a phone) the weeks ahead can fill the
+                    // whole box, so there today sits about two thirds across instead
+                    setTimeout(() => {{
+                        if (!scrollBox) return;
+                        let left = scrollBox.scrollWidth;
+                        const t = document.getElementById('hm-today'), w = scrollBox.clientWidth;
+                        if (t && window.matchMedia && matchMedia('(max-width: 520px)').matches) {{
+                            const x = t.getBoundingClientRect().left - scrollBox.getBoundingClientRect().left + scrollBox.scrollLeft;
+                            if (scrollBox.scrollWidth - x > w * 0.4) left = x - w * 0.65;
+                        }}
+                        scrollBox.scrollLeft = left;
+                    }}, 50);
 
                     // Older weeks load as you scroll back near the left edge (heatmap:older)
                     if (scrollBox && "{older_token}" && !scrollBox.hmOlderOn) {{
@@ -8643,7 +10635,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             }}
                             const before = scrollBox.scrollWidth, left = scrollBox.scrollLeft;
                             grid.prepend(t.content);
-                            if (months) {{ months.innerHTML = labels; months.style.width = width + 'px'; }}
+                            if (months) {{ months.innerHTML = labels; months.style.width = 'calc(' + width + 'px * var(--hz, 1))'; }}
                             scrollBox.scrollLeft = lastLeft = left + (scrollBox.scrollWidth - before);
                             finished = !!last;
                             busy = false;
@@ -8852,7 +10844,10 @@ time_left.deck_refresh = _request_deck_refresh
 
 def _refresh_overview():
     if mw.state == "overview":
-        mw.overview.refresh()
+        if _on_congrats(mw.overview.web):
+            _congrats_heatmap(mw.overview.web)     # redraw just the heatmap, not Anki's page
+        else:
+            mw.overview.refresh()
 
 
 BACKLOG_MIN = 20        # overdue cards before they count as a backlog worth a notice
@@ -8880,9 +10875,10 @@ def _deck_notices(cfg, today_pill=False):
             n = mw.col.db.scalar(f"SELECT count() FROM cards WHERE queue = 2 AND due < {mw.col.sched.today} {where}") or 0
             if n >= BACKLOG_MIN:
                 out.append(f'<span class="hm-note-ic amber">{icon("layers")}</span>'
-                           f'<span>{n:,} overdue</span><span class="hm-note-w">{"card" if n == 1 else "cards"}</span>')
+                           f'<span>{tx("{n} overdue", n=num(n))}</span><span class="hm-note-w">{txn(n, "card", "cards")}</span>')
         except Exception:
             _log_exc()
+    unsynced = False
     done = f.get("cards_due") == 0 and f.get("today_revs", 0) > 0
     nothing_now = f.get("cards_due") == 0
     if cfg.get("notice_learning", True) and nothing_now:
@@ -8895,16 +10891,16 @@ def _deck_notices(cfg, today_pill=False):
             if n:
                 t = datetime.datetime.fromtimestamp(last)
                 out.append(f'<span class="hm-note-ic blue">{icon("clock")}</span>'
-                           f'<span>{n:,} learning {"card" if n == 1 else "cards"}</span>'
-                           f'<span class="hm-note-w">back by {t.hour % 12 or 12}:{t.minute:02d} {"am" if t.hour < 12 else "pm"}</span>')
+                           f'<span>{txn(n, "{n} learning card", "{n} learning cards")}</span>'
+                           f'<span class="hm-note-w">{tx("back by {time}", time=lang.clock(t))}</span>')
         except Exception:
             _log_exc()
     if cfg.get("notice_tomorrow", True) and (evening or done) and f.get("tomorrow", 0) > 0:
         out.append(f'<span class="hm-note-ic gray">{icon("sunrise")}</span>'
-                   f'<span>Tomorrow</span><span class="hm-note-w">~{round(f["tomorrow"]):,} due</span>')
+                   f'<span>{tx("Tomorrow")}</span><span class="hm-note-w">{tx("~{n} due", n=num(round(f["tomorrow"])))}</span>')
     if cfg.get("notice_streak", True) and evening and not f.get("today_revs") and f.get("streak", 0) >= 3:
         out.append(f'<span class="hm-note-ic flame">{icon("flame")}</span>'
-                   f'<span>{f["streak"]}-day streak</span><span class="hm-note-w">no reviews yet today</span>')
+                   f'<span>{tx("{n}-day streak", n=f["streak"])}</span><span class="hm-note-w">{tx("no reviews yet today")}</span>')
     if cfg.get("notice_milestone", True) and f.get("today_revs") and moments.milestone(f.get("streak", 0)):
         # inserted first, so it lands just after the sync note and the finish time
         out.insert(0, f'<span class="hm-note-ic gold">{icon("flame")}</span>'
@@ -8917,16 +10913,19 @@ def _deck_notices(cfg, today_pill=False):
             n = mw.col.db.scalar("SELECT count() FROM cards WHERE usn = -1") or 0 if ls else 0
             if n:
                 d = datetime.datetime.fromtimestamp(ls / 1000)
-                since = (f"{d.hour % 12 or 12}:{d.minute:02d} {'am' if d.hour < 12 else 'pm'}"
-                         if d.date() == now.date() else f"{d.strftime('%b')} {d.day}")
+                since = lang.clock(d) if d.date() == now.date() else lang.short_day(d)
+                unsynced = True
                 out.insert(0, f'<span class="hm-note-ic gray">{icon("cloud-off")}</span>'
-                              f'<span>Not synced since {since}</span>'
-                              f'<span class="hm-note-w">{n:,} {"card" if n == 1 else "cards"} unsynced</span>')
+                              f'<span>{tx("Not synced since {when}", when=since)}</span>'
+                              f'<span class="hm-note-w">{txn(n, "{n} card unsynced", "{n} cards unsynced")}</span>')
         except Exception:
             _log_exc()
     out += _week_notices(cfg, f)
+    ask = more.ask_line(cfg)
+    if ask:
+        out.append(ask)
     if today_pill and out:
-        synced = 1 if "Not synced" in out[0] else 0
+        synced = 1 if unsynced else 0
         out.insert(synced, TODAY_SLOT)
     pomo = _pomo_notice()
     if pomo:
@@ -8946,17 +10945,18 @@ def _pomo_notice():
         end = st["brk_end_ms"]
         left = max(0, end / 1000 - time.time())
         nxt = st["block"] % st["of"] + 1        # after the long break, block 1 of a new set
-        over = (f'<span class="hm-note-ic teal">{icon("play")}</span><span>Break over</span>'
-                f'<span class="hm-note-w">block {nxt} of {st["of"]}</span>')
-        return (f'<span class="hm-note-ic teal">{icon("coffee")}</span><span>Break</span>'
-                f'<span class="hm-note-w"><span class="hm-pomo-t" data-end="{end}" data-over="{_html.escape(over)}">'
-                f'{pomodoro.mmss(left)}</span> left · back at {pomodoro.clock(end / 1000)}</span>' + _POMO_JS)
+        over = (f'<span class="hm-note-ic teal">{icon("play")}</span><span>{tx("Break over")}</span>'
+                f'<span class="hm-note-w">{tx("block {n} of {of}", n=nxt, of=st["of"])}</span>')
+        return (f'<span class="hm-note-ic teal">{icon("coffee")}</span><span>{tx("Break")}</span>'
+                + '<span class="hm-note-w">' + tx("{time} left · back at {clock}", clock=pomodoro.clock(end / 1000),
+                    time=f'<span class="hm-pomo-t" data-end="{end}" data-over="{_html.escape(over)}">{pomodoro.mmss(left)}</span>')
+                + "</span>" + _POMO_JS)
     if ph == "over":
-        return (f'<span class="hm-note-ic teal">{icon("play")}</span><span>Break over</span>'
-                f'<span class="hm-note-w">block {st["next"]} of {st["of"]}</span>')
+        return (f'<span class="hm-note-ic teal">{icon("play")}</span><span>{tx("Break over")}</span>'
+                f'<span class="hm-note-w">{tx("block {n} of {of}", n=st["next"], of=st["of"])}</span>')
     if ph == "focus" and not st.get("running") and st.get("left", 0) > 0:
-        return (f'<span class="hm-note-ic teal">{icon("clock")}</span><span>Block {st["block"]} paused</span>'
-                f'<span class="hm-note-w">{pomodoro.mmss(st["left"])} left</span>')
+        return (f'<span class="hm-note-ic teal">{icon("clock")}</span><span>{tx("Block {n} paused", n=st["block"])}</span>'
+                f'<span class="hm-note-w">{tx("{time} left", time=pomodoro.mmss(st["left"]))}</span>')
     return None
 
 
@@ -8996,9 +10996,9 @@ def _week_notices(cfg, f):
         ok = sum(ret.get(day(d), [0, 0])[0] for d in days)
         seen = sum(ret.get(day(d), [0, 0])[1] for d in days)
         if n:
-            bits = [f"{n:,} reviews"] + ([f"{round(100 * ok / seen)}%"] if seen else [])
+            bits = [txn(n, "{n} reviews", "{n} reviews")] + ([f"{round(100 * ok / seen)}%"] if seen else [])
             out.append(f'<span class="hm-note-ic gray">{icon("calendar")}</span>'
-                       f'<span>Last week</span><span class="hm-note-w">{" · ".join(bits)}</span>')
+                       f'<span>{tx("Last week")}</span><span class="hm-note-w">{" · ".join(bits)}</span>')
     if cfg.get("notice_this_week", True) and today.weekday() >= 2:
         # through yesterday, so a day in progress doesn't count as a slow one
         this = sum(hist.get(day(monday + timedelta(days=i)), 0) for i in range(today.weekday()))
@@ -9006,7 +11006,7 @@ def _week_notices(cfg, f):
         if last >= 50 and abs(this - last) / last >= WEEK_CHANGE:
             pct = round(100 * (this - last) / last)
             out.append(f'<span class="hm-note-ic gray">{icon("up" if pct > 0 else "down")}</span>'
-                       f'<span>This week</span><span class="hm-note-w">{"+" if pct > 0 else "−"}{abs(pct)}% reviews vs last</span>')
+                       f'<span>{tx("This week")}</span><span class="hm-note-w">{tx("{n}% reviews vs last", n=("+" if pct > 0 else "−") + str(abs(pct)))}</span>')
     return out
 
 
@@ -9037,10 +11037,9 @@ _EXAM_JS = """<script>(function(){
       var p = document.createElement('span');
       p.className = 'rt-pill hm-note-pill';
       p.innerHTML = '<span>' + x.innerHTML + '</span>';
-      host.appendChild(p);                      // measured side by side, before they stack
       return p;
     });
-    var width = Math.max.apply(null, sides.map(function (p) { return p.offsetWidth; })) + 6;
+    // The window's width is CSS's (the sides share one grid cell), so it follows the text.
     if (t) e.remove();
     var car = document.createElement('div'), win = document.createElement('div'), dots = document.createElement('div');
     car.className = 'hm-car'; win.className = 'hm-car-win'; dots.className = 'hm-car-dots';
@@ -9054,7 +11053,6 @@ _EXAM_JS = """<script>(function(){
     var titles = sides.map(function (p) { return p === pill ? t.title : ''; });
     car.appendChild(win); car.appendChild(dots);
     host.innerHTML = ''; host.appendChild(car);
-    win.style.width = width + 'px';
     var cur = 0, hold = false;
     function show(i) {
       [].forEach.call(dots.children, function (d, k) { d.className = k === i ? 'on' : ''; });
@@ -9095,8 +11093,22 @@ def _row_enter_css(mode):
     return f"<style>{css}</style>" if mode == "on" else f"<style>@media (prefers-reduced-motion: no-preference) {{{css}}}</style>"
 
 
+def _note_journal_today(tree=None) -> None:
+    """Today's automatic Journal items from Anki's live counts (see journal.note_today)."""
+    try:
+        if mw.col is None:
+            return
+        if tree is None:
+            tree = mw.col.sched.deck_due_tree()
+        today = datetime.datetime.fromtimestamp(int(mw.col.sched.day_cutoff) - 86400).date()
+        journal.note_today(get_config(), tree, today, write_config)
+    except Exception:
+        _log_exc()
+
+
 def render(deck_browser, content):
     with _HomeDark():
+        _note_journal_today(getattr(getattr(deck_browser, "_render_data", None), "tree", None))
         _render(deck_browser, content)
 
 
@@ -9174,7 +11186,8 @@ def _render(deck_browser, content):
                 moments_css = moments.deck_browser(str(mw.col.sched.today), done, cfg.get('today_color', '#2ecc71'),
                                                    lowpower.motion(cfg),
                                                    streak=int(f.get("streak", 0) or 0) if rolls else 0,
-                                                   longest=_longest_streak(f.get("hist") or {}) if rolls else 0)
+                                                   longest=_longest_streak(f.get("hist") or {}) if rolls else 0,
+                                                   best=card_milestones.best_today(f) if card_milestones.best_mark_enabled(cfg) else None)
                 if lowpower.motion(cfg) != 'off':
                     moments_css += time_left.finish_roll()
                 else:
@@ -9191,26 +11204,146 @@ def _render(deck_browser, content):
 
         exam_html = ""
         notes = (_deck_notices(cfg, today_pill='id="rt-today"' in time_html)
-                 if "deckBrowser" not in _PLACEHOLDER else [])
+                 if "deckBrowser" not in _PLACEHOLDER and cfg.get("modern_deck_theme", True) else [])
         if notes:
             exam_html = (f'<style>{_EXAM_CSS}</style><div class="hm-notes" id="hm-notes">'
                          + "".join('<div class="hm-note" data-today></div>' if n == TODAY_SLOT else f'<div class="hm-note">{n}</div>'
                                    for n in notes) + "</div>" + _EXAM_JS)
 
-        content.stats = hide_studied_css + counts_js + moments_css + time_html + exam_html + heatmap_html + _AFTER_GLASS + existing
+        # Aether layout: a quieter style over the same deck list and heatmap, with a line on top
+        calm_html = ""
+        if calm_home.enabled(cfg):
+            try:
+                tree = deck_browser._render_data.tree
+                totals = _top_counts(tree)
+                left_n = sum(totals)
+                done_n = int((_home_facts or {}).get("today_revs", 0) or 0)
+                secs = time_left.last_today
+                if not secs and left_n:
+                    ms = mw.col.db.scalar("SELECT avg(time) FROM revlog WHERE id > ? AND time > 0",
+                                          (mw.col.sched.day_cutoff - 14 * 86400) * 1000)
+                    secs = left_n * ms / 1000 if ms else None
+                try:
+                    deck_name = mw.col.decks.current()["name"].split("::")[-1]
+                except Exception:
+                    deck_name = ""
+                icons = calm_home.greet_icons(elemental_browser.in_toolbar(), _bar_extras, touch.phone()) if _calm_fold_bar(cfg) else ""
+                try:
+                    hi = greetings.lines(cfg, left_n, done)
+                except Exception:
+                    hi = None
+                    traceback.print_exc()
+                calm_html = calm_home.html(cfg, left_n, done_n, secs, not time_left.show_left(), done, deck_name, icons, hi,
+                                           totals, *_cards_today())
+                global _aether_tour_next
+                if _aether_tour_next or cfg.get("aether_tour_pending"):
+                    _aether_tour_next = False
+                    calm_html += lang.page(calm_home.TOUR)
+            except Exception:
+                traceback.print_exc()
+
+        content.stats = hide_studied_css + counts_js + moments_css + time_html + exam_html + calm_html + heatmap_html + _AFTER_GLASS + existing
 
     except Exception as e:
         import traceback
         error_msg = f"<div style='color:red; padding:10px;'>HEATMAP ERROR: {str(e)}<br>{traceback.format_exc()}</div>"
         content.stats += error_msg
 
+_aether_tour_next = False     # "Show me around" in Settings: the next deck list opens the tour
+
+
+def _aether_tour_end(kind: str) -> None:
+    """The tour is over: shown for good; "classic" also switches the home screen back."""
+    cfg = get_config()
+    cfg["aether_tour_pending"] = False
+    if kind == "classic":
+        cfg["home_layout"] = "classic"
+    write_config(cfg)
+    if kind == "classic":
+        mw.toolbar.draw()
+        mw.deckBrowser.refresh()
+
+
 def on_msg(h, m, c):
     if m == "heatmap:settings": open_settings(); return True, None
+    if m in ("heatmap:atour:done", "heatmap:atour:classic"):
+        try:
+            _aether_tour_end(m.rsplit(":", 1)[1])
+        except Exception:
+            _log_exc()
+        return True, None
+    if m == "heatmap:study":     # Aether layout's Study button: the current deck, straight to its cards
+        try:
+            mw.col.startTimebox()
+            mw.moveToState("review")
+        except Exception:
+            mw.moveToState("overview")
+        return True, None
+    if m.startswith("heatmap:rvbase:"):     # the card's background colour, for the review bar
+        try:
+            _calm_rv_base(m.split(":", 2)[2])
+        except Exception:
+            _log_exc()
+        return True, None
+    if m.startswith("heatmap:thumb:"):     # the thumbs-up reminder: opened or closed
+        try:
+            more.thumbs_up(_thumb_done) if m.endswith(":up") else _thumb_done()
+            if mw.state == "deckBrowser":
+                mw.deckBrowser.refresh()
+        except Exception:
+            _log_exc()
+        return True, None
+    if m.startswith("heatmap:greet:"):     # a line came up under the greeting
+        greetings.popped(m[14:])
+        return True, None
+    if m.startswith("heatmap:tbnarrow:"):     # the window crossed phone width on the deck list
+        try:
+            if m.endswith("1") and mw.toolbar.web.height() < 5:
+                mw.toolbar.web.setFixedHeight(40)        # its page needs some height to follow the new width
+            QTimer.singleShot(60, _calm_toolbar_fit)
+        except Exception:
+            _log_exc()
+        return True, None
+    if m == "heatmap:tbfit":     # the top bar's transition ended: fit its height
+        _calm_toolbar_fit()
+        return True, None
+    if m.startswith("heatmap:tbx:"):     # another add-on's top bar button, copied beside the greeting
+        try:
+            mw.toolbar.web.eval(calm_home.press_extra_js(int(m.split(":", 2)[2])))
+        except Exception:
+            _log_exc()
+        return True, None
+    if m.startswith("heatmap:tb:"):      # Aether layout: the top bar's buttons, beside the greeting
+        k = m.split(":", 2)[2]
+        try:
+            if k == "elemental":
+                elemental_browser.show()
+            else:
+                name = {"add": "onAddCard", "browse": "onBrowse", "stats": "onStats",
+                        "sync": "on_sync_button_clicked"}.get(k)
+                act = getattr(mw, name, None) if name else None
+                if act:
+                    act()
+        except Exception:
+            _log_exc()
+        return True, None
+    if m.startswith("heatmap:wrap:"):
+        try:
+            session_wrap.on_msg(m)
+        except Exception:
+            _log_exc()
+        return True, None
     if m == "heatmap:rt:missing":
         review_pill.marker_missing()
         return True, None
     if m.startswith("heatmap:rt:shown:"):
         review_pill.card_shown(m[len("heatmap:rt:shown:"):])
+        return True, None
+    if m.startswith("heatmap:ls:"):      # Live Stats, level with the top bar
+        try:
+            review_pill.on_bar_message(m[len("heatmap:ls:"):])
+        except Exception:
+            _log_exc()
         return True, None
     if m.startswith("heatmap:ringlog:"):
         review_pill.on_ring_report(m[len("heatmap:ringlog:"):])
@@ -9274,9 +11407,9 @@ def _heatmap_scope():
     if mw.state == "overview":
         deck = mw.col.decks.current()
         deck_ids = get_deck_and_children_ids(deck['id']) if cfg.get('overview_filter_current_deck', True) else None
-        return deck_ids, (deck['name'] if deck_ids else "All decks")
+        return deck_ids, (deck['name'] if deck_ids else tx("All decks"))
     deck_ids = _main_heatmap_args(cfg)["deck_ids"]
-    return deck_ids, ("Selected decks" if deck_ids else "All decks")
+    return deck_ids, (tx("Selected decks") if deck_ids else tx("All decks"))
 
 
 def _open_day_view(date_str):
@@ -9310,8 +11443,10 @@ def _browse_day(date_str):
         deck_ids, _scope = _heatmap_scope()
         if deck_ids:
             query = f"did:{','.join(str(int(d)) for d in deck_ids)} {query}"
-        browser = aqt.dialogs.open("Browser", mw)
-        browser.search_for(query)
+        ids = mw.col.find_cards(query) if elemental_browser.enabled() else []
+        when = day_view.short_date(datetime.date.fromisoformat(date_str))
+        elemental_browser.open_cards(ids, tx("Due now") if n == 0 else tx("Due {date}", date=when) if n > 0 else tx("Studied on {date}", date=when),
+                                     query=query, ordered=False)
     except Exception:
         _log_exc()
 
@@ -9323,45 +11458,60 @@ def _open_stats():
         deck_ids, scope = _heatmap_scope()
     except Exception:
         _log_exc()
-        deck_ids, scope = None, "All decks"
+        deck_ids, scope = None, tx("All decks")
     stats_view.show(deck_ids, scope)
 
 
-def _edit_day_note(date_str):
-    """The note and exam dialog for one day; True when it saved."""
-    cfg = get_config()
-    notes = cfg.get('daily_notes', {})
-    raw_exams = cfg.get("exam_days", {})
-    if isinstance(raw_exams, list):
-        exams = {d: {"label": "Exam", "color": "#e74c3c"} for d in raw_exams}
-    else:
-        exams = raw_exams
-        
-    exam_data = exams.get(date_str)
-    current_note = notes.get(date_str, "")
-    
-    dlg = HeatmapNoteDialog(date_str, current_note, exam_data, mw)
-    
-    if dlg.exec():
-        new_text = dlg.get_text()
-        new_exam_data = dlg.get_exam_result()
-        
-        if new_text: notes[date_str] = new_text
-        elif date_str in notes: del notes[date_str]
-        cfg['daily_notes'] = notes
-        
-        if new_exam_data: exams[date_str] = new_exam_data
-        elif date_str in exams: del exams[date_str]
-        cfg['exam_days'] = exams
+def _due_by_day(days):
+    """Cards due on each of the next days, today first: the heatmap's own forecast, else
+    counted from the cards in its decks."""
+    today = day_view._today(day_view._rollover())
+    try:
+        day_s, forecast = _last_forecast
+        if not forecast or day_s != today.isoformat():
+            forecast = FastEngine.simple_forecast(mw.col, today, _heatmap_scope()[0])
+        return [int(forecast.get((today + timedelta(days=i)).isoformat(), 0)) for i in range(days)]
+    except Exception:
+        _log_exc()
+        return [0] * days
 
-        write_config(cfg, clear_caches=False)
-        _refresh_heatmap_screen()
-        return True
-    return False
+
+def _edit_day_note(date_str):
+    """The note and exam window for one day; True when it saved."""
+    cfg = get_config()
+    night = _is_dark_mode()
+    dlg = exam_window.ExamWindow(
+        date_str, cfg.get("daily_notes", {}).get(date_str, ""), exam_window.as_dict(cfg.get("exam_days", {})),
+        day_view._today(day_view._rollover()), _due_by_day, night, _settings_palette(night), _settings_css(night),
+        cfg.get("base_color", "#8e44ad"), mw)
+    if not dlg.exec():
+        return False
+    cfg = get_config()      # read again: something else may have saved while it was open
+    notes = cfg.get("daily_notes", {})
+    if dlg.note():
+        notes[date_str] = dlg.note()
+    else:
+        notes.pop(date_str, None)
+    cfg["daily_notes"] = notes
+    cfg["exam_days"] = dlg.result(cfg.get("exam_days", {}))
+    write_config(cfg, clear_caches=False)
+    _refresh_heatmap_screen()
+    if dlg.see:
+        elemental_browser.open_cards(*dlg.see)
+    return True
 
 gui_hooks.webview_did_receive_js_message.append(on_msg)
-day_view.setup(get_config, _edit_day_note)
-stats_view.setup(get_config)
+day_view.setup(get_config, _edit_day_note, write_config,
+               lambda: _refresh_heatmap_screen() if mw.state in ("deckBrowser", "overview") else None)
+stats_view.setup(get_config, write_config)
+from . import editor_compat
+editor_compat.install()
+from . import card_milestones
+card_milestones.setup(get_config, lambda: _home_facts)
+from . import session_wrap
+session_wrap.setup(get_config)
+from . import elemental_browser
+elemental_browser.setup(get_config, write_config, THEME_FAMILIES, BROWSER_THEMES)
 
 
 _settings_dialog = None
@@ -9389,16 +11539,17 @@ def open_settings():
 
 mw.addonManager.setConfigAction(__name__, open_settings)
 try:
-    _settings_action = QAction("Elemental Settings…", mw)
+    _settings_action = QAction(tx("Elemental Settings…"), mw)
     try:
         _settings_action.setIcon(brand.icon(get_config().get("base_color", "#8e44ad"), _is_dark_mode()))
     except Exception:
         pass
     qconnect(_settings_action.triggered, lambda: open_settings())
     mw.form.menuTools.addAction(_settings_action)
-    _stats_action = QAction("Your Stats…", mw)
+    _stats_action = QAction(tx("Your Stats…"), mw)
     qconnect(_stats_action.triggered, lambda: _open_stats())
     mw.form.menuTools.addAction(_stats_action)
+    elemental_browser.install_menu()
 except Exception:
     pass
 try: gui_hooks.deck_browser_will_render_content.remove(render)
@@ -9413,11 +11564,19 @@ gui_hooks.deck_browser_will_render_content.append(render)
 # answer or edit, the theme, the decks shown) or when it went from done to not done.
 _page_key = None        # _refresh_key() when the deck list on screen got its final numbers
 
-_QUIET_JS = """(function (d) {
+_QUIET_JS = lang.js("""(function (d) {
   window.hmDeckCounts = d.counts;
   if (typeof d.due === 'number') [].forEach.call(document.querySelectorAll('.stat-group'), function (g) {
     var l = g.querySelector('.stat-lbl'), v = g.querySelector('.stat-val');
-    if (l && v && l.textContent.trim() === 'DUE') v.textContent = d.due;
+    if (l && v && l.textContent.trim() === TX("DUE|stats bar")) v.textContent = d.due;
+  });
+  // Aether's line on top: all decks' total, and at phone width the three numbers
+  var tot = d.tot, b = document.querySelector('.calm-head .calm-study') && document.querySelector('.calm-head .w b');
+  if (tot && b) b.textContent = TX("{n} left today").replace('{n}', (tot[0] + tot[1] + tot[2]).toLocaleString(__NL__ || 'en-US'));
+  if (tot) [].forEach.call(document.querySelectorAll('.calm-ovh .ovn > div'), function (g, i) {
+    var v = g.querySelector('.ovv'); if (i > 2) return;
+    v.textContent = tot[i].toLocaleString(__NL__ || 'en-US'); g.className = tot[i] ? '' : 'dim';
+    v.style.color = tot[i] ? ['var(--cn)', 'var(--cl)', 'var(--cr)'][i] : '';
   });
   var kinds = [['badge-new', 'new-count'], ['badge-lrn', 'learn-count'], ['badge-due', 'review-count']];
   Object.keys(d.changed).forEach(function (did) {
@@ -9436,7 +11595,8 @@ _QUIET_JS = """(function (d) {
     var t = document.createElement('table'); t.innerHTML = '<tbody><tr>' + d.cells[did] + '</tr></tbody>';
     var td = t.querySelector('td'); if (td) old.replaceWith(td);
   });
-  // The Today pill may sit in the notices' carousel: change just its text, not the box.
+  // The Today pill may sit in the notices' carousel: change just its text, not the box
+  // (the carousel's width follows it by CSS).
   var t = document.getElementById('rt-today'), old = t && t.querySelector('.rt-pill:not(.hm-note-pill)');
   if (old && d.pill) {
     var w = document.createElement('div'); w.innerHTML = d.pill;
@@ -9444,11 +11604,15 @@ _QUIET_JS = """(function (d) {
     if (np) {
       old.className = np.className; old.innerHTML = np.innerHTML;
       if (t.title && nt.title) t.title = nt.title;
-      var win = t.querySelector('.hm-car-win');
-      if (win) win.style.width = Math.max(parseFloat(win.style.width) || 0, old.offsetWidth + 6) + 'px';
     }
   }
-})(%s);"""
+})(%s);""")
+
+
+def _top_counts(tree):
+    """[new, learn, due] over all decks."""
+    return [sum(c.new_count for c in tree.children), sum(c.learn_count for c in tree.children),
+            sum(c.review_count for c in tree.children)]
 
 
 def _tree_rows(tree):
@@ -9503,7 +11667,8 @@ def _quiet_refresh(full):
             except Exception:
                 _log_exc()
             mw.deckBrowser.web.eval(_QUIET_JS % json.dumps(
-                {"counts": counts, "changed": changed, "cells": cells, "pill": pill, "due": due}))
+                {"counts": counts, "changed": changed, "cells": cells, "pill": pill, "due": due,
+                 "tot": _top_counts(tree)}))
             _last_counts = counts
         except Exception:
             _log_exc()
@@ -9644,10 +11809,280 @@ except Exception: pass
 gui_hooks.webview_did_inject_style_into_page.append(_home_dark_congrats)
 
 
+_bar_has_others = False     # another add-on has panel content in the top bar's trays (then it stays on the deck list)
+_bar_extras = []            # other add-ons' top bar buttons, copied beside the greeting
+
+
+def _calm_fold_bar(cfg=None) -> bool:
+    """Aether: on the deck list, the top bar folds away and its buttons sit beside the greeting,
+    unless the greeting is off or another add-on has panel content in the bar's trays."""
+    cfg = cfg or get_config()
+    return calm_home.enabled(cfg) and bool(cfg.get("home_greeting", True)) and not _bar_has_others
+
+
+def _calm_bars(web_content, context):
+    """Aether layout: the top bar (icon and name) and the home screens' bottom bars restyled to
+    match the page."""
+    global _bar_has_others, _bar_extras
+    try:
+        cfg = get_config()
+        if not calm_home.enabled(cfg):
+            return
+        from aqt.deckbrowser import DeckBrowserBottomBar
+        from aqt.overview import OverviewBottomBar
+        from aqt.toolbar import TopToolbar
+        if isinstance(context, TopToolbar):
+            was = (_bar_has_others, _bar_extras)
+            web_content.body, _bar_extras = calm_home.bar_extras(web_content.body)
+            _bar_has_others = calm_home.bar_has_others(web_content.body)
+            if was != (_bar_has_others, _bar_extras) and mw.state == "deckBrowser":
+                QTimer.singleShot(0, mw.deckBrowser.refresh)     # the greeting's buttons follow
+            web_content.head += calm_home.TOOLBAR_CSS
+            gone = mw.state == "deckBrowser" and _calm_fold_bar(cfg)
+            web_content.body += "<script>%s</script>" % (calm_home.toolbar_state_js(mw.state, gone) + calm_home.TOOLBAR_JS
+                                                         + (calm_home.sync_spin_js(*_sync_turn) if _calm_turning() else ""))
+        elif isinstance(context, (DeckBrowserBottomBar, OverviewBottomBar)):
+            web_content.head += calm_home.BOTTOM_CSS
+        else:
+            from aqt.reviewer import ReviewerBottomBar
+            if isinstance(context, ReviewerBottomBar):
+                web_content.head += calm_home.REVIEW_BOTTOM_CSS + calm_home.review_bar_base_css(_rv_base)
+    except Exception:
+        _log_exc()
+
+
+# Space on the deck list or a deck's screen starts studying the current deck (as Study does).
+# Not while typing, on a focused button (it presses the button) or with the Aether tour open.
+SPACE_STUDY_JS = r"""<script>(function () {
+  if (window.hmSpaceStudy) return; window.hmSpaceStudy = 1;
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== ' ' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
+    var t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName))) return;
+    if (document.querySelector('.at-dim, .at-card')) return;
+    e.preventDefault();
+    pycmd('heatmap:study');
+  });
+})();</script>"""
+
+
+def _space_study(web_content, context):
+    try:
+        from aqt.deckbrowser import DeckBrowser
+        from aqt.overview import Overview
+        if isinstance(context, (DeckBrowser, Overview)):
+            web_content.body += SPACE_STUDY_JS
+    except Exception:
+        _log_exc()
+
+
+try: gui_hooks.webview_will_set_content.remove(_space_study)
+except Exception: pass
+gui_hooks.webview_will_set_content.append(_space_study)
+
+
+_rv_base = None     # the card's background colour, last seen (the review bar's base under the photo)
+
+
+def _calm_card_bg(web_content, context):
+    """Aether: the review bar's base follows the card's background, so the bar has no band.
+    A screen change waits for the first card's colour."""
+    try:
+        from aqt.reviewer import Reviewer
+        if isinstance(context, Reviewer) and calm_home.enabled(get_config()):
+            web_content.body += calm_home.CARD_BG_WATCH
+            if transitions.active():
+                transitions.hold("card colour")
+    except Exception:
+        _log_exc()
+
+
+def _calm_rv_base(color):
+    """The review page sent its card's background colour."""
+    global _rv_base
+    try:
+        if calm_home.enabled(get_config()) and calm_home.review_bar_base_css(color):
+            _rv_base = color
+            if mw.state == "review":
+                mw.bottomWeb.eval(calm_home.review_bar_base_js(color))
+    finally:
+        transitions.release("card colour")
+
+
+try: gui_hooks.webview_will_set_content.remove(_calm_card_bg)
+except Exception: pass
+gui_hooks.webview_will_set_content.append(_calm_card_bg)
+
+
+def _calm_toolbar_state(new_state, old_state):
+    """The top bar isn't redrawn with each screen: mark it, and fold it on the deck list."""
+    try:
+        notch.check(new_state)
+        if calm_home.enabled(get_config()):
+            gone = new_state == "deckBrowser" and _calm_fold_bar()
+            if transitions.active():
+                # crossfading: the bar changes at once and its new height is set under the picture
+                tb = mw.toolbar.web
+                tb.eval(calm_home.toolbar_state_js(new_state, gone, instant=True))
+                transitions.hold("toolbar")
+
+                def fit(h):
+                    try:
+                        if h is not None:
+                            tb._onHeight(int(h))
+                    finally:
+                        transitions.release("toolbar")
+                # as Anki's own fit: its page is stretched to the main view's height on resize
+                # (for its background image), so that stretch comes off before measuring
+                tb.eval('document.body.style.setProperty("min-height", "0px");')
+                tb.evalWithCallback("document.documentElement.offsetHeight", fit)
+                return
+            mw.toolbar.web.eval(calm_home.toolbar_state_js(new_state, gone, instant=touch.phone()))
+            mw.toolbar.web.adjustHeightToFit()
+            QTimer.singleShot(320, _calm_toolbar_fit)      # again once the bar's transition has ended
+    except Exception:
+        _log_exc()
+
+
+def _calm_toolbar_fit():
+    try:
+        mw.toolbar.web.adjustHeightToFit()
+    except Exception:
+        pass
+
+
+_sync_busy = {"press": False, "col": False, "media": False}
+_sync_turn = [0, 0]     # when the Sync icon started turning and when the sync ended (ms; 0: still syncing)
+
+
+def _calm_syncing() -> bool:
+    return any(_sync_busy.values())
+
+
+def _calm_turning() -> bool:
+    """Is the icon turning now, or finishing its last turn?"""
+    t0, off = _sync_turn
+    return bool(t0) and (not off or time.time() * 1000 < calm_home.spin_end(t0, off) + calm_home.SPIN_OUT)
+
+
+def _calm_sync_set(part, on):
+    """Sync turns from the press until the collection and media are both done (Anki's own spinner
+    only shows for the media step)."""
+    try:
+        was = _calm_syncing()
+        _sync_busy[part] = bool(on)
+        now = _calm_syncing()
+        if was == now:
+            return
+        ms = int(time.time() * 1000)
+        if now:
+            t0, off = _sync_turn
+            end = calm_home.spin_end(t0, off) if off else 0
+            # a second sync right after the first keeps the same turn going, or waits for it to end
+            _sync_turn[:] = [t0 if ms < end else max(ms, end + calm_home.SPIN_OUT) if ms < end + calm_home.SPIN_OUT else ms, 0]
+            mine = _sync_turn[0]
+
+            def give_up():      # a sync that never reports back stops turning after two minutes
+                if _sync_turn == [mine, 0]:
+                    for p in _sync_busy:
+                        _calm_sync_set(p, False)
+            QTimer.singleShot(120000, give_up)
+        else:
+            _sync_turn[1] = ms
+        if not calm_home.enabled(get_config()):
+            return
+        mw.toolbar.web.eval(calm_home.sync_spin_js(*_sync_turn))
+        if mw.state == "deckBrowser":
+            _calm_sync_page()
+    except Exception:
+        _log_exc()
+
+
+def _calm_sync_page():
+    mw.web.eval("window.hmCalmSyncActive && hmCalmSyncActive(%d, %d)" % tuple(_sync_turn))
+
+
+def _calm_sync_start():
+    _calm_sync_set("col", True)
+
+
+def _calm_sync_done():
+    _calm_sync_set("press", False)
+    _calm_sync_set("col", False)
+
+
+def _calm_sync_press(*args, **kwargs):
+    """Anki's _sync_collection_and_media, noting when it's called. AnkiHub wraps it to sync first
+    with its own window, for seconds, before Anki says that a sync will start."""
+    def ended(done):
+        def after(*a, **k):
+            _calm_sync_set("press", False)
+            return done(*a, **k)
+        return after
+    if callable(kwargs.get("after_sync")):
+        kwargs["after_sync"] = ended(kwargs["after_sync"])
+    elif args and callable(args[0]):
+        args = (ended(args[0]), *args[1:])
+    _calm_sync_set("press", True)
+    try:
+        return type(mw)._sync_collection_and_media(mw, *args, **kwargs)
+    except BaseException:
+        _calm_sync_set("press", False)
+        raise
+
+
+def _calm_media_sync(running):
+    _calm_sync_set("media", running)
+
+
+def _calm_sync_dot(deck_browser):
+    """The deck list's Sync button gets Anki's sync state (blue dot: changes; red: full sync)."""
+    try:
+        if not _calm_fold_bar():
+            return
+        from aqt.sync import get_sync_status
+
+        if _calm_turning():         # the deck list was redrawn mid-turn
+            _calm_sync_page()
+
+        def done(status):
+            try:
+                mw.web.eval("window.hmCalmSync && hmCalmSync(%d)" % int(status.required))
+            except Exception:
+                pass
+        get_sync_status(mw, done)
+    except Exception:
+        _log_exc()
+
+
+try: gui_hooks.deck_browser_did_render.remove(_calm_sync_dot)
+except Exception: pass
+gui_hooks.deck_browser_did_render.append(_calm_sync_dot)
+for _h, _f in ((gui_hooks.sync_will_start, _calm_sync_start), (gui_hooks.sync_did_finish, _calm_sync_done),
+               (gui_hooks.media_sync_did_start_or_stop, _calm_media_sync)):
+    try: _h.remove(_f)
+    except Exception: pass
+    _h.append(_f)
+# on the window itself, so it stays outside what other add-ons put around Anki's own, whenever they do
+if hasattr(type(mw), "_sync_collection_and_media"):
+    mw._sync_collection_and_media = _calm_sync_press
+
+
+try: gui_hooks.webview_will_set_content.remove(_calm_bars)
+except Exception: pass
+gui_hooks.webview_will_set_content.append(_calm_bars)
+try: gui_hooks.state_did_change.remove(_calm_toolbar_state)
+except Exception: pass
+gui_hooks.state_did_change.append(_calm_toolbar_state)
+notch.setup(get_config, lambda: _bar_has_others)
+touch.setup(get_config)
+
+
 def _note_return_home(new_state, old_state):
     # before the deck list draws, so that drawing knows it's a return (the graph draws on)
     if new_state == "deckBrowser" and old_state != "deckBrowser":
         moments.came_home()
+        greetings.came_home()
 
 
 try: gui_hooks.state_will_change.remove(_note_return_home)
@@ -9656,12 +12091,23 @@ gui_hooks.state_will_change.append(_note_return_home)
 
 def render_overview(overview, content):
     with _HomeDark():
+        _note_journal_today()
         _render_overview(overview, content)
 
 
 def _render_overview(overview, content):
     """Render heatmap on the overview screen (before studying a deck)."""
     cfg = get_config()
+
+    # Aether layout: the deck's name, one card (today's ring, the counts, Study), then the heatmap
+    if calm_home.enabled(cfg):
+        try:
+            card = _calm_overview_html(cfg, content.table or "")
+            content.table = (calm_home.layer(cfg) + card + lowpower.style(cfg) + session_wrap.html_for_screen(cfg)
+                             + (_deck_heatmap_html(cfg) if cfg.get('show_overview_heatmap', True) else ""))
+            return
+        except Exception:
+            _log_exc()      # fall back to the classic screen
 
     # Time left goes right under the counts table, above everything appended below.
     try:
@@ -9737,30 +12183,184 @@ def _render_overview(overview, content):
     if not cfg.get("deck_count_pills", True):     # Anki's own plain numbers: keep only the layout fixes
         pill_inject = pill_inject[:pill_inject.index("<script>")]
     content.table = (content.table or "") + pill_inject + lowpower.style(cfg)
+    # The session you just finished, above the heatmap
+    content.table += session_wrap.html_for_screen(cfg)
 
     if not cfg.get('show_overview_heatmap', True):
         return
+    # Append heatmap below the study button and card counts
+    content.table = (content.table or "") + _deck_heatmap_html(cfg)
 
+
+def _cards_today(ids: str = "") -> tuple:
+    """(done, waiting): cards answered today with no learning step left today, so they add up
+    with the cards left however many steps someone uses; and cards on a step too far ahead for
+    Anki to count as left yet (Preferences' learn ahead limit). ids: these decks only."""
+    where = f" AND did IN ({ids})" if ids else ""
+    day = int(mw.col.sched.day_cutoff)
+    done = mw.col.db.scalar("SELECT count() FROM cards WHERE id IN (SELECT cid FROM revlog WHERE id > ? AND type < 4) "
+                            "AND queue != 1" + where, (day - 86400) * 1000)
+    waiting = mw.col.db.scalar("SELECT count() FROM cards WHERE queue = 1 AND due > ? AND due < ?" + where,
+                               int(time.time()) + int(mw.col.get_config("collapseTime", 1200) or 0), day)
+    return int(done or 0), int(waiting or 0)
+
+
+def _calm_overview_html(cfg, table: str) -> str:
+    deck = mw.col.decks.current()
+    did = deck["id"]
+    counts = list(mw.col.sched.counts())
+    ids = ",".join(str(int(i)) for i in get_deck_and_children_ids(did))
+    done, waiting = _cards_today(ids)
+    total = int(mw.col.db.scalar(f"SELECT count() FROM cards WHERE did IN ({ids})") or 0)
+    left = sum(counts[:3])
+    secs = None
+    if left:
+        try:
+            est = time_left.estimate(did, counts) if time_left._conf().get("time_estimate_enabled") else None
+        except Exception:
+            est = None
+        if est:
+            secs = sum(est[k]["mean"] for k in ("reviews", "new") if est[k]["n"]) or None
+        if not secs:
+            ms = mw.col.db.scalar("SELECT avg(time) FROM revlog WHERE id > ? AND time > 0",
+                                  (mw.col.sched.day_cutoff - 14 * 86400) * 1000)
+            secs = left * ms / 1000 if ms else None
+    m = re.search(r"class=later-count[^>]*>\s*(\d+)", table)
+    return calm_home.overview_html(cfg, deck["name"], total, counts, done, secs, not time_left.show_left(),
+                                   int(m.group(1)) if m else None, waiting)
+
+
+def _deck_heatmap_html(cfg):
+    """The open deck's heatmap (with its subdecks, unless the overview shows all decks)."""
     try:
-        # Get current deck ID
         current_deck_id = mw.col.decks.current()['id']
-
-        # Determine deck filtering
         deck_ids = None
         if cfg.get('overview_filter_current_deck', True):
-            # Get all child deck IDs (for parent decks)
             deck_ids = get_deck_and_children_ids(current_deck_id)
-
-        # Generate heatmap HTML filtered to this deck (skip deck browser modifications)
-        heatmap_html = _heatmap_html(("overview", current_deck_id), _refresh_overview,
-                                     deck_ids=deck_ids, is_overview=True)
-
-        # Append heatmap below the study button and card counts
-        content.table = (content.table or "") + heatmap_html
+        return _heatmap_html(("overview", current_deck_id), _refresh_overview,
+                             deck_ids=deck_ids, is_overview=True)
     except Exception as e:
         import traceback
-        error_msg = f"<div style='color:red; padding:10px;'>HEATMAP ERROR: {str(e)}<br>{traceback.format_exc()}</div>"
-        content.table = (content.table or "") + error_msg
+        return f"<div style='color:red; padding:10px;'>HEATMAP ERROR: {str(e)}<br>{traceback.format_exc()}</div>"
+
+
+# ──────────────────────────────────────────────────────────────
+# Congratulations screen
+# ──────────────────────────────────────────────────────────────
+# Once a deck is finished, Anki shows its own "Congratulations" page instead of the
+# overview, so overview_will_render_content never runs. The deck's heatmap is added to
+# that page once it has loaded, under Anki's message.
+_CONGRATS_JS = r"""(function (html, own) {
+  var old = document.getElementById('hm-congrats'); if (old) old.remove();
+  var box = document.createElement('div'); box.id = 'hm-congrats';
+  box.innerHTML = html;
+  function mount(msg) {
+    // after the message's centered column, so it sits under the message, not beside it
+    var at = msg && (msg.closest('.col') || msg);
+    if (own) document.body.appendChild(box);
+    else if (at) at.parentNode.insertBefore(box, at.nextSibling);
+    else document.body.appendChild(box);
+    // Scripts added through innerHTML don't run: swap each for a fresh copy, in order.
+    [].forEach.call(box.querySelectorAll('script'), function (old) {
+      if (old.closest('.description')) return;      // a deck's own text: Anki doesn't run scripts in it either
+      var s = document.createElement('script');
+      [].forEach.call(old.attributes, function (a) { s.setAttribute(a.name, a.value); });
+      s.textContent = old.textContent;
+      old.parentNode.replaceChild(s, old);
+    });
+  }
+  if (own) { mount(null); return; }     // Aether: our own page, Anki's message is hidden
+  var msg = document.querySelector('.congrats');
+  if (msg) { mount(msg); return; }
+  // Anki fills in its message after asking for it: draw the heatmap once it's there,
+  // so it's laid out in its final place.
+  var done = false;
+  var mo = new MutationObserver(function () {
+    var m = document.querySelector('.congrats');
+    if (m && !done) { done = true; mo.disconnect(); mount(m); }
+  });
+  mo.observe(document.body, {childList: true, subtree: true});
+  setTimeout(function () { if (!done) { done = true; mo.disconnect(); mount(null); } }, 3000);
+})(%s, %s);"""
+
+# The congrats page carries Bootstrap's reset (border-box sizing, 1.5 line height, svg
+# middle-aligned), which squashes the view buttons. Undo just those inside the box, as the
+# overview page has them; :where() keeps it below the heatmap's own rules.
+_CONGRATS_CSS = """<style>
+#hm-congrats { width: 100%; margin: 24px auto 32px; line-height: normal; }
+:where(#hm-congrats), :where(#hm-congrats) *, :where(#hm-congrats) *::before,
+:where(#hm-congrats) *::after { box-sizing: content-box; }
+:where(#hm-congrats) img, :where(#hm-congrats) svg { vertical-align: baseline; }
+</style>"""
+
+
+def _on_congrats(web) -> bool:
+    try:
+        return os.path.basename(web.page().url().path()) in ("congrats", "congrats.html")
+    except Exception:
+        return False
+
+
+def _calm_finished_html(cfg) -> str:
+    """Aether's finished-deck card: today in this deck, and what Anki's page would have said."""
+    deck = mw.col.decks.current()
+    filtered = bool(deck.get("dyn"))
+    ids = get_deck_and_children_ids(deck["id"])
+    sql = ",".join(str(int(i)) for i in ids)
+    i = mw.col.sched.congratulations_info()
+    learn = int(i.learn_remaining) if 0 <= i.secs_until_next_learn < 86400 else 0
+    info = {"learn": learn, "learn_due": time.time() + i.secs_until_next_learn,
+            "learn_ahead": mw.col.get_config("collapseTime", 1200),
+            "new_limit": i.new_remaining, "review_limit": i.review_remaining,
+            "can_unbury": i.have_sched_buried or i.have_user_buried, "filtered": filtered, "desc": i.deck_description,
+            "buried": int(mw.col.db.scalar(f"SELECT count() FROM cards WHERE did IN ({sql}) AND queue IN (-2, -3)") or 0),
+            "tomorrow": None if filtered else int(mw.col.db.scalar(
+                f"SELECT count() FROM cards WHERE did IN ({sql}) AND queue IN (2, 3) AND due <= ?",
+                int(mw.col.sched.today) + 1) or 0)}
+    if not filtered:
+        info["done"], info["waiting"] = _cards_today(sql)
+    # a filtered deck's cards go back to their own decks once answered: use the session just done
+    w = session_wrap.current(cfg) if filtered else session_wrap.today(ids)
+    details = ""
+    if w and session_wrap.enabled(cfg):
+        details = session_wrap.details_html(w, _is_dark_mode(), cfg.get("base_color", "#8e44ad"),
+                                            bool(time_left._backdrop()), time_left._glass_opacity())
+    return calm_home.finished_html(deck["name"], w, info, details)
+
+
+def _congrats_heatmap(web):
+    """Anki's "Congratulations" page just loaded: add the deck's heatmap under it."""
+    try:
+        if web is not mw.web or mw.state != "overview" or not _on_congrats(web):
+            return
+        _note_journal_today()           # finishing a deck lands here: today may just have counted
+        with _HomeDark():
+            cfg = get_config()
+            wrap, own = "", False
+            if calm_home.enabled(cfg):
+                try:
+                    dark = _DARK_MARKS_JS % ("true" if _is_dark_mode() else "false")
+                    wrap = f"<script>{dark}</script>" + calm_home.layer(cfg) + _calm_finished_html(cfg)
+                    own = True
+                except Exception:
+                    _log_exc()      # fall back to Anki's own message
+            if not own:
+                wrap = session_wrap.html_for_screen(cfg)
+            if not cfg.get('show_overview_heatmap', True) and not wrap:
+                transitions.late_ready()
+                return
+            html = _CONGRATS_CSS + lowpower.style(cfg) + wrap + (
+                _deck_heatmap_html(cfg) if cfg.get('show_overview_heatmap', True) else "")
+            html += transitions.late_page("#hm-congrats" if own else "#hm-congrats, .congrats")
+        web.eval(_CONGRATS_JS % (json.dumps(html), "true" if own else "false"))
+    except Exception:
+        _log_exc()
+        transitions.late_ready()
+
+
+try: gui_hooks.webview_did_inject_style_into_page.remove(_congrats_heatmap)
+except Exception: pass
+gui_hooks.webview_did_inject_style_into_page.append(_congrats_heatmap)
 
 try: gui_hooks.overview_will_render_content.remove(render_overview)
 except: pass
@@ -9803,6 +12403,8 @@ PLAIN_COUNTS_CSS = """
         .badge-lrn { color: var(--state-learn, #dc2626); }
         .badge-due { color: var(--state-review, #16a34a); }
         .badge-dim { color: var(--fg-faint, #afafaf); opacity: 1; }
+        html body.calm .stat-badge.stat-badge.stat-badge { background: none !important; }
+        @media (max-width: 520px) { html body.calm .stat-badge.stat-badge.stat-badge { font-size: 15px !important; } }
 """
 
 
@@ -9814,7 +12416,7 @@ class ModernBrowserDelegate(QStyledItemDelegate):
 
         # Load color theme from config
         try:
-            config = mw.addonManager.getConfig(__name__)
+            config = config_file.read(__name__)
             use_custom = config.get("browser_custom_colors", False)
 
             if use_custom:
@@ -9846,7 +12448,7 @@ class ModernBrowserDelegate(QStyledItemDelegate):
             self.color_theme = BROWSER_THEMES["default"]
 
         try:
-            config = mw.addonManager.getConfig(__name__) or {}
+            config = config_file.read(__name__) or {}
         except Exception:
             config = {}
         self.show_state_icons = config.get("browser_state_icons", True)
@@ -9983,9 +12585,11 @@ class ModernBrowserDelegate(QStyledItemDelegate):
         rect.adjust(2, 1, -2, -1)
         painter.fillRect(rect, bg_color)
 
-        # Draw state icon in first column
+        # Draw state icon in first column. Its slot is kept on every row (symbol or not),
+        # so the text (and the tag dots) start in the same place down the column.
         icon_offset = 0
         if index.column() == 0 and self.show_state_icons:
+            icon_offset = 24
             icon_size = 14
             icon_x = rect.x() + 8
             icon_y = rect.y() + (rect.height() - icon_size) / 2
@@ -10029,6 +12633,12 @@ class ModernBrowserDelegate(QStyledItemDelegate):
                     # Fallback: draw a simple diamond
                     painter.drawEllipse(QPointF(cx, cy), 6, 6)
                 icon_offset = 24
+
+        # Tag color dots: tag_colors.py hands the first column's colors over (None = off)
+        dot_cols = index.data(tag_colors.ROLE)
+        if isinstance(dot_cols, list):
+            tag_colors.draw_dots(painter, rect.x() + 10 + icon_offset, rect, dot_cols, _is_dark_mode())
+            icon_offset += tag_colors.DOTS_W + 2
 
         # Process text with cloze styling
         text = index.data(Qt.ItemDataRole.DisplayRole)
@@ -10237,7 +12847,7 @@ class BrowserEnhancer:
             return
 
         try:
-            config = mw.addonManager.getConfig(__name__)
+            config = config_file.read(__name__)
             if not config.get('enable_browser_theme', True):
                 return
         except:
@@ -10320,7 +12930,7 @@ class BrowserEnhancer:
 
         # Get color theme from config
         try:
-            config = mw.addonManager.getConfig(__name__)
+            config = config_file.read(__name__)
             use_custom = config.get("browser_custom_colors", False)
 
             if use_custom:
@@ -10342,6 +12952,13 @@ class BrowserEnhancer:
         bg_secondary = color_theme.get("bg_secondary", "#252525")
         text_normal = color_theme.get("text_normal", "#e0e0e0")
         selection = color_theme.get("selection", theme_color)
+        # Scroll handles: mixed from the text color so they show on every theme
+        # (bg_secondary is often almost the background itself, e.g. Ayu Dark)
+        try:
+            scroll_handle = blend_colors(bg_primary, text_normal, 0.35)
+            scroll_hover = blend_colors(bg_primary, text_normal, 0.5)
+        except Exception:
+            scroll_handle, scroll_hover = bg_secondary, selection
 
         # Third-party toolbars (e.g. Fastbar) color their icons for Anki's own
         # light/dark mode, not for this addon's theme. If the chosen theme's
@@ -10511,13 +13128,13 @@ class BrowserEnhancer:
         }}
 
         QScrollBar::handle:vertical {{
-            background-color: {bg_secondary};
+            background-color: {scroll_handle};
             border-radius: 6px;
             min-height: 30px;
         }}
 
         QScrollBar::handle:vertical:hover {{
-            background-color: {selection};
+            background-color: {scroll_hover};
         }}
 
         QScrollBar:horizontal {{
@@ -10527,13 +13144,13 @@ class BrowserEnhancer:
         }}
 
         QScrollBar::handle:horizontal {{
-            background-color: {bg_secondary};
+            background-color: {scroll_handle};
             border-radius: 6px;
             min-width: 30px;
         }}
 
         QScrollBar::handle:horizontal:hover {{
-            background-color: {selection};
+            background-color: {scroll_hover};
         }}
 
         QScrollBar::add-line, QScrollBar::sub-line {{
@@ -10964,12 +13581,12 @@ class BrowserEnhancer:
                     width: 10px;
                 }}
                 QScrollBar::handle:vertical {{
-                    background-color: {bg_secondary};
+                    background-color: {scroll_handle};
                     border-radius: 5px;
                     min-height: 20px;
                 }}
                 QScrollBar::handle:vertical:hover {{
-                    background-color: {selection};
+                    background-color: {scroll_hover};
                 }}
                 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                     border: none;
@@ -11024,7 +13641,7 @@ class BrowserEnhancer:
         # Set row height based on spacing setting
         if hasattr(table_view, 'verticalHeader'):
             try:
-                config = mw.addonManager.getConfig(__name__)
+                config = config_file.read(__name__)
                 row_spacing = config.get("browser_row_spacing", "comfortable")
             except:
                 row_spacing = "comfortable"
@@ -11223,7 +13840,7 @@ class EditorEnhancer:
             border-left: 3px solid var(--hm-cloze) !important;
         }}
         .field-container.has-cloze .label-container::after {{
-            content: "CLOZE";
+            content: "{tx("CLOZE")}";
             font-size: 9px;
             font-weight: 800;
             letter-spacing: 1px;
@@ -11383,224 +14000,80 @@ except Exception:
 gui_hooks.theme_did_change.append(_on_theme_did_change)
 
 
-# ===== TAG COLOR MANAGER =====
-# Allows right-click coloring of tags in the browser sidebar
-
-TAG_COLOR_PRESETS = [
-    ("#e74c3c", "Red"),
-    ("#e67e22", "Orange"),
-    ("#f1c40f", "Yellow"),
-    ("#2ecc71", "Green"),
-    ("#1abc9c", "Teal"),
-    ("#3498db", "Blue"),
-    ("#9b59b6", "Purple"),
-    ("#e91e63", "Pink"),
-    ("#795548", "Brown"),
-    ("#607d8b", "Gray"),
-]
+# ===== ANKING TEXT SIZE =====
+# Settings → AnKing Cards → Text size / Column width: on desktop, cards with the Clean Reading
+# Theme get its --size / --column overridden as they show (review, preview, browser); the note type isn't changed.
+_ak_layout = None       # cached (text size, column width) settings (cleared by write_config)
 
 
-def _color_icon(color):
-    """Create a small color swatch icon"""
-    pixmap = QPixmap(16, 16)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(QColor(color))
-    painter.setPen(QColor("#555555"))
-    painter.drawRoundedRect(2, 2, 12, 12, 3, 3)
-    painter.end()
-    return QIcon(pixmap)
-
-
-def _on_browser_sidebar_context_menu(sidebar, menu, item, index):
-    """Add tag color options to the sidebar context menu"""
+def _anking_text_size(text, card, kind):
+    global _ak_layout
     try:
-        from aqt.browser.sidebar import SidebarItemType
-
-        # Only add menu for tags
-        if item.item_type != SidebarItemType.TAG:
-            return
-
-        tag_name = item.full_name
-
-        # Add separator before our options
-        menu.addSeparator()
-
-        # Add color submenu
-        color_menu = menu.addMenu("Set Tag Color")
-
-        # Add preset colors
-        for color, name in TAG_COLOR_PRESETS:
-            action = color_menu.addAction(_color_icon(color), name)
-            action.triggered.connect(
-                lambda checked, c=color, t=tag_name, s=sidebar: _set_tag_color(t, c, s)
-            )
-
-        # Add custom color option
-        color_menu.addSeparator()
-        custom_action = color_menu.addAction("Custom Color...")
-        custom_action.triggered.connect(
-            lambda checked, t=tag_name, s=sidebar: _pick_custom_color(t, s)
-        )
-
-        # Add clear color option if tag has a color
-        cfg = get_config()
-        tag_colors = cfg.get("tag_colors", {})
-        if tag_name in tag_colors:
-            clear_action = menu.addAction("Clear Tag Color")
-            clear_action.triggered.connect(
-                lambda checked, t=tag_name, s=sidebar: _clear_tag_color(t, s)
-            )
-
-    except (ImportError, AttributeError):
+        if _ak_layout is None:
+            c = config_file.read(__name__) or {}
+            _ak_layout = (int(c.get("anking_text_size", 0) or 0), int(c.get("anking_column", 0) or 0))
+        if any(_ak_layout) and anking_style.has_theme(card.note_type()["css"]):
+            return text + anking_style.layout_style(*_ak_layout)
+    except Exception:
         pass
+    return text
 
 
-def _set_tag_color(tag_name, color, sidebar):
-    """Set color for a tag"""
-    cfg = get_config()
-    tag_colors = cfg.get("tag_colors", {})
-    tag_colors[tag_name] = color
-    cfg["tag_colors"] = tag_colors
-    write_config(cfg)
-    sidebar.viewport().update()
+try:
+    gui_hooks.card_will_show.remove(_anking_text_size)
+except Exception:
+    pass
+gui_hooks.card_will_show.append(_anking_text_size)
 
 
-def _pick_custom_color(tag_name, sidebar):
-    """Open color picker for custom color"""
-    cfg = get_config()
-    tag_colors = cfg.get("tag_colors", {})
-    current = tag_colors.get(tag_name, "#8e44ad")
-
-    color = QColorDialog.getColor(QColor(current), sidebar, f"Color for tag: {tag_name}")
-    if color.isValid():
-        _set_tag_color(tag_name, color.name(), sidebar)
-
-
-def _clear_tag_color(tag_name, sidebar):
-    """Remove color from a tag"""
-    cfg = get_config()
-    tag_colors = cfg.get("tag_colors", {})
-    if tag_name in tag_colors:
-        del tag_colors[tag_name]
-        cfg["tag_colors"] = tag_colors
-        write_config(cfg)
-        sidebar.viewport().update()
+# AnKing cards' wide tables stay inside their box.
+def _anking_tables(text, card, kind):
+    try:
+        if anking_style.is_anking(card.note_type()):
+            return anking_style.fit_tables(text)
+    except Exception:
+        pass
+    return text
 
 
-class TagColorDelegate(QStyledItemDelegate):
-    """Custom delegate that renders tags with their assigned colors (text and icon)"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._icon_cache = {}  # Cache colorized icons
-
-    def _colorize_icon(self, icon, color):
-        """Create a colorized version of the icon"""
-        cache_key = (id(icon), color.name())
-        if cache_key in self._icon_cache:
-            return self._icon_cache[cache_key]
-
-        # Get the icon as a pixmap
-        sizes = icon.availableSizes()
-        size = sizes[0] if sizes else QSize(16, 16)
-        pixmap = icon.pixmap(size)
-
-        # Create a colored version
-        colored_pixmap = QPixmap(pixmap.size())
-        colored_pixmap.fill(Qt.GlobalColor.transparent)
-
-        painter = QPainter(colored_pixmap)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-
-        # Draw original pixmap
-        painter.drawPixmap(0, 0, pixmap)
-
-        # Apply color overlay using CompositionMode_SourceIn
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-        painter.fillRect(colored_pixmap.rect(), color)
-
-        painter.end()
-
-        colored_icon = QIcon(colored_pixmap)
-        self._icon_cache[cache_key] = colored_icon
-        return colored_icon
-
-    def initStyleOption(self, option, index):
-        """Modify the style option to change text and icon color for colored tags"""
-        super().initStyleOption(option, index)
-
-        try:
-            from aqt.browser.sidebar import SidebarItemType
-            model = index.model()
-            item = model.item_for_index(index)
-
-            if item and item.item_type == SidebarItemType.TAG:
-                tag_name = item.full_name
-                cfg = get_config()
-                tag_colors = cfg.get("tag_colors", {})
-
-                if tag_name in tag_colors:
-                    color = QColor(tag_colors[tag_name])
-
-                    # Set the text color in the palette
-                    option.palette.setColor(option.palette.ColorRole.Text, color)
-                    option.palette.setColor(option.palette.ColorRole.HighlightedText, color.lighter(150))
-
-                    # Colorize the icon
-                    if not option.icon.isNull():
-                        option.icon = self._colorize_icon(option.icon, color)
-
-        except (ImportError, AttributeError):
-            pass
+try:
+    gui_hooks.card_will_show.remove(_anking_tables)
+except Exception:
+    pass
+gui_hooks.card_will_show.append(_anking_tables)
 
 
-class TagColorManager:
-    """Manages custom colors for tags in the browser sidebar"""
-
-    def __init__(self):
-        self.installed_browsers = set()
-        # Hook into browser show to install delegate
-        gui_hooks.browser_will_show.append(self.on_browser_show)
-        # Hook into sidebar context menu to add our options
-        gui_hooks.browser_sidebar_will_show_context_menu.append(_on_browser_sidebar_context_menu)
-
-    def on_browser_show(self, browser):
-        if id(browser) in self.installed_browsers:
-            return
-
-        # Respect the browser theme setting
-        try:
-            config = mw.addonManager.getConfig(__name__)
-            if not config.get('enable_browser_theme', True):
-                return
-        except:
-            pass
-
-        self.installed_browsers.add(id(browser))
-
-        # Get the sidebar tree widget and install delegate
-        sidebar = self._get_sidebar(browser)
-        if sidebar:
-            self._install_tag_delegate(sidebar)
-
-    def _get_sidebar(self, browser):
-        """Get the sidebar tree widget from browser"""
-        try:
-            if hasattr(browser, 'sidebarTree'):
-                return browser.sidebarTree
-            elif hasattr(browser, 'sidebar') and hasattr(browser.sidebar, 'tree'):
-                return browser.sidebar.tree
-        except:
-            pass
-        return None
-
-    def _install_tag_delegate(self, sidebar):
-        """Install a custom delegate that colors tag text"""
-        delegate = TagColorDelegate(sidebar)
-        sidebar.setItemDelegate(delegate)
+# With the background photo behind the cards, the same theme's Extra, Personal Notes and hint
+# boxes are glass instead of solid. Review only (previews have no photo); the note type isn't changed.
+def _anking_glass(text, card, kind):
+    try:
+        if kind in ("reviewQuestion", "reviewAnswer") and background.in_review() \
+                and anking_style.has_theme(card.note_type()["css"]):
+            return text + anking_style.glass_style(blur=not lowpower.on(get_config()), px=lowpower.glass_blur())
+    except Exception:
+        pass
+    return text
 
 
-# Initialize tag color manager
-tag_color_manager = TagColorManager()
+try:
+    gui_hooks.card_will_show.remove(_anking_glass)
+except Exception:
+    pass
+gui_hooks.card_will_show.append(_anking_glass)
+
+
+# ===== TAG COLORS =====
+# Right-click a tag in the browser sidebar to color it; see tag_colors.py
+from . import tag_colors
+tag_colors.setup(get_config, write_config)
+
+
+def _usual_settings():
+    """What a new install starts with (Anki reads config.json's over DEFAULT_CONFIG's)."""
+    try:
+        return {**DEFAULT_CONFIG, **(mw.addonManager.addonConfigDefaults(__name__.split(".")[0]) or {})}
+    except Exception:
+        return dict(DEFAULT_CONFIG)
+
+
+device_sync.setup(_usual_settings(), lambda: config_file.read(__name__), _synced_write, _synced_show)

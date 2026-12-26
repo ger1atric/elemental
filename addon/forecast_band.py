@@ -22,7 +22,10 @@ import math
 import os
 from datetime import timedelta
 
-WEEKDAYS = ("M", "T", "W", "Th", "F", "Sa", "Su")   # date.weekday() order
+from . import lang
+from .lang import num, tx, txn
+
+WEEKDAYS = tuple(tx("M T W Th F Sa Su").split())   # date.weekday() order
 ALL_DAYS = list(range(7))
 BAND_WEEKS = 6          # weeks of new-card history behind the band
 MATCH_WEEKS = 4         # weeks behind "Match my last 4 weeks"
@@ -54,8 +57,8 @@ def clean_days(value) -> list:
 def days_label(days) -> str:
     days = clean_days(days)
     if len(days) == 7:
-        return "every day"
-    return ", ".join(WEEKDAYS[d] for d in days) or "no days"
+        return tx("every day")
+    return ", ".join(WEEKDAYS[d] for d in days) or tx("no days")
 
 
 # ──────────────────────────────────────────────────────────────

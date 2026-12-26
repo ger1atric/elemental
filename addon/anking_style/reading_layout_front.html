@@ -11,7 +11,7 @@ window.showtags = function () {
 //  - a run of 3+ short lines is centered together (a flowchart like
 //    "C8-T1 / ↓ / median n.", or a stacked list of answers)
 //  - a line that is only a cloze (an answer under its question) is centered
-//  - a cloze that wraps onto the last line of a long sentence by itself
+//  - a cloze that wraps onto the last line by itself, after a label ("...:", "... ->")
 //  - an image on a line of its own
 // Lists, tables, images inside text and dash bullets are never moved. Waits a frame so
 // bullets and brand names are in place.
@@ -153,6 +153,12 @@ requestAnimationFrame(function () {
       });
     });
     if (!ok) return;
+    // Only an answer after a label ("...:", "...?", "... ->", "... -") is centered; a cloze
+    // that just finishes the sentence stays where it wrapped
+    var before = document.createRange();
+    before.setStartBefore(line.nodes[0]);
+    before.setEndBefore(cloze);
+    if (!/(?:[:?=\u2192]|\s[-\u2013\u2014])\s*$/.test(before.toString())) return;
     var wrap = document.createElement("span");
     wrap.className = "lone-cloze";
     cloze.parentNode.insertBefore(wrap, cloze);

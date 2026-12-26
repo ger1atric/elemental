@@ -13,3 +13,14 @@ rolling_hills.webp   Qingbao Meng     https://unsplash.com/photos/01_igFr7hd4
 starlight.webp       John Fowler      https://unsplash.com/photos/03Pv2Ikm5Hk
 na_pali.webp         Braden Jarvis    https://unsplash.com/photos/prSogOoFmkw
 wanaka_dusk.webp     Ken Cheung       https://unsplash.com/photos/KonWFWUaAuk
+antelope_canyon.webp Ashim D'Silva    https://unsplash.com/photos/WeYamle9fDM
+moraine_lake.webp    Garrett Parker   https://unsplash.com/photos/DlkF4-dbCOU
+glenfinnan.webp      Jack Anstey      https://unsplash.com/photos/XVoyX7l9ocY
+yosemite_snow.webp   jms              https://unsplash.com/photos/kFHz9Xh3PPU
+mount_fuji.webp      Manuel Cosentino https://unsplash.com/photos/n--CMLApjfI
+golden_gate.webp     Robert Bye       https://unsplash.com/photos/bopC0sTGu-E
+poppy_field.webp     Sergey Shmidt    https://unsplash.com/photos/koy6FlCCy5s
+
+Earth (an optional download, with its small preview here)
+Images: NOAA / NESDIS Center for Satellite Applications and Research. Cropped and resized.
+https://www.star.nesdis.noaa.gov/goes/

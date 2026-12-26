@@ -364,8 +364,13 @@ LOCK_MIN = 20               # answers before a day gets a score
 # video — and otherwise counts like any slow card. With reading_counts (off by
 # default: reading the back and staring at it look the same), a card whose question
 # side alone took your usual time, with Anki in front throughout, is placed by that.
+# A card you scrolled yourself (the log's edit has SCROLLED set) was being read closely:
+# left out too while scroll_left_out (the Time Left setting focus_scroll_left_out, set
+# by time_left before each fit and read).
 LOOKUP_AWAY = 2.0
 LOG_MATCH_MS = 5000         # a log row belongs to its card's revlog entry within this
+SCROLLED = 4                # edit bit: you scrolled the card (1 = editor/browser, 2 = lookup key)
+scroll_left_out = True
 
 
 def log_row(log: dict, cid: int, rid: int):
@@ -378,7 +383,8 @@ def log_row(log: dict, cid: int, rid: int):
 
 
 def is_lookup(away: float, edit, away_is_lookup: bool = False) -> bool:
-    return bool(edit) or (away_is_lookup and away >= LOOKUP_AWAY)
+    e = int(edit or 0)
+    return bool(e & 3) or (scroll_left_out and bool(e & SCROLLED)) or (away_is_lookup and (away or 0) >= LOOKUP_AWAY)
 
 
 def _focus_x(x: float, t: float, row, away_is_lookup: bool = False,

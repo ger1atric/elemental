@@ -37,6 +37,9 @@ import time
 from aqt import mw, gui_hooks
 from aqt.qt import QApplication, QTimer, Qt
 
+from . import lang
+from .lang import num, tx, txn
+
 _get_config = None
 listeners = []          # called with no arguments when the phase changes (the pill redraws)
 
@@ -49,6 +52,10 @@ DEFAULTS = {
     "pomo_pause_away": True,
     "pomo_drift_break": False,
     "pomo_notify": True,
+    "pomo_chime": True,         # a chime when a block or a break runs out
+    "pomo_chime_volume": 60,    # percent
+    "pomo_chime_block": "bloom",  # the sound when a block runs out (chime.SOUNDS)
+    "pomo_chime_break": "vibes",     # ... and when a break runs out
 }
 
 STALE_PAUSE = 30 * 60   # a block paused this long (not from the pill) starts again in full
@@ -157,19 +164,28 @@ def _start_block() -> None:
     _s["phase"] = "focus"
     _resume()
     _s["touched"] = time.time()
+    c = cfg()
+    if c.get("pomo_chime", True):
+        try:
+            from . import chime
+            chime.preload(c.get("pomo_chime_block"), c.get("pomo_chime_break"))             # loaded now, so the block's chime plays on time
+        except Exception:
+            pass
 
 
 def _block_up() -> None:
     """The block's time ran out (its timer, while it was running)."""
     if _s["phase"] == "focus" and _running() and focus_left() <= 0.5:
-        start_break()
+        start_break(chime=True)
 
 
-def start_break() -> None:
-    """End the block and start its break: when its time runs out, or early (the pill's
-    drift offer)."""
+def start_break(chime: bool = False) -> None:
+    """End the block and start its break: when its time runs out (chime), or early (the
+    pill's drift offer, no chime: you asked for it)."""
     if _s["phase"] != "focus":
         return
+    if chime:
+        _chime("block")
     _pause()
     _s["focused"] += _focus_len() - _s["left"]
     _s["left"] = 0.0
@@ -199,6 +215,7 @@ def end_break() -> None:
 
 def _break_over() -> None:
     if _s["phase"] == "brk":
+        _chime("break")
         _after_break(notify=bool(cfg()["pomo_notify"]) and enabled())
 
 
@@ -211,11 +228,11 @@ def _after_break(notify: bool) -> None:
         _start_block()
         _set("focus")
         if notify:
-            _notify("Break's over", f"Block {_s['block']} of {_cycle()} has started")
+            _notify(tx("Break's over"), tx("Block {n} of {of} has started", n=_s["block"], of=_cycle()))
     else:
         _set("over")
         if notify:
-            _notify("Break's over", f"Block {_s['block'] % _cycle() + 1} of {_cycle()} starts with your next card")
+            _notify(tx("Break's over"), tx("Block {n} of {of} starts with your next card", n=_s["block"] % _cycle() + 1, of=_cycle()))
 
 
 def _away() -> bool:
@@ -292,7 +309,7 @@ def _on_question(card) -> None:
             _s["left"] = float(_focus_len())
         if focus_left() <= 0:
             _resume()
-            start_break()
+            start_break(chime=True)
             return
         _resume()
     _s["touched"] = time.time()
@@ -334,6 +351,16 @@ def state() -> dict:
 # on Windows and Linux, Elemental's own card on macOS (popcard)
 # ──────────────────────────────────────────────────────────────
 _tray = None
+
+
+def _chime(kind: str) -> None:
+    c = cfg()
+    if enabled() and c.get("pomo_chime", True):
+        try:
+            from . import chime
+            chime.play(kind, int(c.get("pomo_chime_volume", 60) or 0) / 100, c.get(f"pomo_chime_{kind}"))
+        except Exception:
+            pass
 
 
 def _notify(title: str, body: str) -> None:
@@ -411,4 +438,4 @@ def fmt_focused(sec: float) -> str:
 def clock(epoch: float) -> str:
     import datetime
     t = datetime.datetime.fromtimestamp(epoch)
-    return f"{t.hour % 12 or 12}:{t.minute:02d}"
+    return f"{t.hour % 12 or 12}:{t.minute:02d}" if lang.code == "en" else lang.clock(t)

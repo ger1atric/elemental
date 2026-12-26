@@ -51,6 +51,24 @@ def motion(cfg: dict) -> str:
     return "off" if on(cfg) else cfg.get("animations", "system")
 
 
+GLASS_BLUR, GLASS_BLUR_MAX = 12, 30      # Settings → Theme → Glass blur, in px
+
+
+def glass_blur(cfg: dict | None = None) -> int:
+    """How much the glass boxes blur the background photo, in px."""
+    try:
+        cfg = (_get_config() or {}) if cfg is None else cfg
+        return max(0, min(GLASS_BLUR_MAX, int(cfg.get("glass_blur", GLASS_BLUR))))
+    except Exception:
+        return GLASS_BLUR
+
+
+def blur_css(px: int | None = None) -> str:
+    """The glass boxes' blur as CSS (px, else the setting); nothing at 0."""
+    px = glass_blur() if px is None else px
+    return f"-webkit-backdrop-filter:blur({px}px);backdrop-filter:blur({px}px);" if px else ""
+
+
 def style(cfg: dict | None = None) -> str:
     """A <style> that takes the blur away, or "" when low-power mode is off."""
     return f"<style>{CSS}</style>" if on(cfg) else ""

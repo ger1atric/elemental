@@ -9,8 +9,9 @@ Hover it for the details and, with Time Left on, when you'll finish and a cue wh
 you seem to be drifting. Settings → Live Stats. Off by default.
 
 Retention is read straight from the review log for the studied deck and all its
-subdecks (today's reviews by default), with the heatmap's retention rule: new cards
-don't count on the day they're introduced, and "wrong" means Again.
+subdecks (today's reviews by default), with the heatmap's graduated-only retention
+rule: cards count once they've graduated (no learning-step answers), and "wrong"
+means Again.
 
 Everything reads the collection through its own read-only sqlite connection —
 never mw.col.db, which clears Anki's Undo during review.
@@ -25,19 +26,22 @@ import os
 import re
 import time
 
-from pathlib import Path
 
 from aqt import mw, gui_hooks
 from aqt.qt import QTimer
 
-from . import estimator, time_left, pomodoro, lowpower
+from . import config_file, estimator, time_left, pomodoro, lowpower, notch, touch
 from .icons import icon
+
+from . import lang
+from .lang import num, tx, txn
 
 REVIEW_PILL_API = 1
 _get_config = _write_config = None
 _addon_name = ""
 
 _MARKER_JS = open(os.path.join(os.path.dirname(__file__), "marker.js"), encoding="utf-8").read()
+_MARKER_JS = lang.js(_MARKER_JS)
 
 
 # The heatmap's config keys -> the names used below (and their defaults).
@@ -50,10 +54,11 @@ _KEYS = {
     "focus_ring": ("review_pill_focus_ring", True),
     "ring_style": ("review_pill_ring_style", "draw"),
     "position": ("review_pill_position", "top-right"),
-    "draggable": ("review_pill_draggable", True),
+    "draggable": ("review_pill_draggable", False),
     "rolling_window": ("review_pill_span", 100),
     "smoothing": ("review_pill_smoothing", 2),
     "min_reviews_to_show": ("review_pill_min_reviews", 1),
+    "progress": ("review_pill_progress", True),
 }
 DEFAULTS = {"review_pill_enabled": False, **{hk: d for hk, d in _KEYS.values()}}
 
@@ -111,7 +116,7 @@ def _migrate() -> None:
     """First run: bring over the separate Retention Tracker add-on's settings and
     switch the pill on, so moving to the heatmap's copy changes nothing you see."""
     try:
-        stored = mw.addonManager.getConfig(_addon_name) or {}
+        stored = config_file.read(_addon_name) or {}
     except Exception:
         return
     # A marker of its own: the heatmap writes all its defaults (review_pill_enabled
@@ -175,19 +180,6 @@ def _retention_text_color(fraction: float, cfg: dict, night: bool) -> str:
     return "#%02x%02x%02x" % (int(rgb[0]), int(rgb[1]), int(rgb[2]))
 
 
-def _below_target_color(fraction: float, cfg: dict, night: bool) -> str:
-    """Yellow just under the target, red at the gradient's low end (or 15 points
-    under the target when the gradient starts above it)."""
-    hi = _target_fraction(cfg)
-    lo = float(cfg.get("gradient_min", 75)) / 100.0
-    if lo > hi - 0.02:
-        lo = hi - 0.15
-    rgb = _lerp(_GRAD_BAD, _GRAD_MID, (fraction - lo) / (hi - lo))
-    if not night:
-        rgb = _lerp(rgb, (26, 26, 26), 0.28)
-    return "#%02x%02x%02x" % (int(rgb[0]), int(rgb[1]), int(rgb[2]))
-
-
 def _target_fraction(cfg: dict) -> float:
     # Clamp to a sane, division-safe range [1, 99].
     t = float(cfg.get("target_retention", 90))
@@ -221,12 +213,10 @@ else:
 def _deck_stats(did: int) -> tuple[int, int]:
     """(correct, wrong) retention reviews for this deck + subdecks in the window.
 
-    Replicates the Interactive Heatmap's retention rule (with its
-    exclude_new_cards_from_retention behaviour): count every revlog row of
-    type < 4 (learn/review/relearn/filtered; manual excluded) EXCEPT reviews of
-    a card on the day it was first introduced — i.e. new cards don't count on
-    their first day, but their later reviews (and relearns) do. "Correct" is
-    ease > 1 (Hard/Good/Easy); "wrong" is Again.
+    The heatmap's retention rule with exclude_new_cards_from_retention: only cards
+    that have graduated count, i.e. review, relearn and filtered answers (types
+    1-3), never learning-step ones (type 0) or manual ones. "Correct" is ease > 1
+    (Hard/Good/Easy); "wrong" is Again.
     """
     try:
         dids = [did] + [child_id for _, child_id in mw.col.decks.children(did)]
@@ -270,33 +260,10 @@ def _stats_query(did_list: str, roll: int, join: str, win_as: str, time_clause: 
     """(correct, wrong) for the heatmap's retention rule over the rows time_clause
     picks; None when the query fails."""
 
-    # `win`   = candidate reviews in the deck+subdecks (and window).
-    # `firsts` = each of those cards' first-ever review (day + type), so we can
-    #   drop a review that falls on its card's introduction day when that
-    #   introduction was a new/learning card (ftype = 0). Mirrors the heatmap's
-    #   ret_cond: NOT (ftype=0 AND rday=fday) AND (rtype>0 OR rid!=fid).
     sql = f"""
-        WITH win {win_as} (
-            SELECT r.id AS rid, r.ease AS ease, r.type AS rtype, r.cid AS cid,
-                   strftime('%Y-%m-%d', (r.id - {roll}) / 1000, 'unixepoch', 'localtime') AS rday
-            FROM revlog r {join} cards c ON r.cid = c.id
-            WHERE r.type < 4 AND c.did IN ({did_list}) {time_clause}
-        ),
-        firsts AS (
-            SELECT fr.cid AS cid, fr.id AS fid, fr.type AS ftype,
-                   strftime('%Y-%m-%d', (fr.id - {roll}) / 1000, 'unixepoch', 'localtime') AS fday
-            FROM revlog fr
-            JOIN (
-                SELECT cid, MIN(id) AS fid FROM revlog
-                WHERE type < 4 AND cid IN (SELECT DISTINCT cid FROM win)
-                GROUP BY cid
-            ) m ON fr.id = m.fid
-        )
-        SELECT COUNT(*),
-               COALESCE(SUM(CASE WHEN win.ease > 1 THEN 1 ELSE 0 END), 0)
-        FROM win JOIN firsts ON win.cid = firsts.cid
-        WHERE NOT (firsts.ftype = 0 AND win.rday = firsts.fday)
-          AND (win.rtype > 0 OR win.rid != firsts.fid)
+        SELECT COUNT(*), COALESCE(SUM(CASE WHEN r.ease > 1 THEN 1 ELSE 0 END), 0)
+        FROM revlog r {join} cards c ON r.cid = c.id
+        WHERE r.type BETWEEN 1 AND 3 AND c.did IN ({did_list}) {time_clause}
     """
     row = _readonly_query(sql)
     if not row:
@@ -307,21 +274,22 @@ def _stats_query(did_list: str, roll: int, join: str, win_as: str, time_clause: 
 
 
 def _readonly_query(sql: str, many: bool = False):
-    """Run a read-only SELECT against the collection WITHOUT touching mw.col.db.
+    """Run a read-only SELECT against the collection, keeping Undo intact.
 
-    Direct mw.col.db access — even a plain read — clears Anki's backend undo
-    queue, which silently breaks Undo (Cmd/Ctrl+Z) during review. Opening our
-    own read-only SQLite connection to the collection file keeps the query
-    completely outside the backend, so Undo is never affected. The connection
-    sees committed data (including the review just answered).
+    Anki's own connection comes first: it's open already with these pages in memory (3 ms
+    where opening ours took 10, for every card). It's Undo-safe only for SQL that starts with
+    SELECT. Anything else, or an error, goes through our own read-only connection.
     """
-    try:
-        import sqlite3
-
-        uri = Path(mw.col.path).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+    sql = sql.strip()
+    if sql[:6].upper() == "SELECT":
         try:
-            conn.execute("PRAGMA query_only=1;")
+            rows = mw.col.db.all(sql)
+            return rows if many else (rows[0] if rows else None)
+        except Exception:
+            pass
+    try:
+        conn = estimator.connect(mw.col.path)
+        try:
             cur = conn.execute(sql)
             return cur.fetchall() if many else cur.fetchone()
         finally:
@@ -332,7 +300,7 @@ def _readonly_query(sql: str, many: bool = False):
 
 def _session_eases(did: int) -> list:
     """Today's qualifying reviews for this deck + subdecks, as an ordered list of
-    ease values (1 = Again, >1 = correct). Same exclude-new retention rule as
+    ease values (1 = Again, >1 = correct). Same graduated-only retention rule as
     _deck_stats, always scoped to the current day (the 'session'), read-only."""
     try:
         dids = [did] + [child_id for _, child_id in mw.col.decks.children(did)]
@@ -350,28 +318,72 @@ def _session_eases(did: int) -> list:
     except Exception:
         cutoff = 0
     sql = f"""
-        WITH win {_WIN_AS} (
-            SELECT r.id AS rid, r.ease AS ease, r.type AS rtype, r.cid AS cid,
-                   strftime('%Y-%m-%d', (r.id - {roll}) / 1000, 'unixepoch', 'localtime') AS rday
-            FROM revlog r {_WINDOW_JOIN} cards c ON r.cid = c.id
-            WHERE r.type < 4 AND c.did IN ({did_list}) AND r.id >= {cutoff}
-        ),
-        firsts AS (
-            SELECT fr.cid AS cid, fr.id AS fid, fr.type AS ftype,
-                   strftime('%Y-%m-%d', (fr.id - {roll}) / 1000, 'unixepoch', 'localtime') AS fday
-            FROM revlog fr
-            JOIN (
-                SELECT cid, MIN(id) AS fid FROM revlog
-                WHERE type < 4 AND cid IN (SELECT DISTINCT cid FROM win)
-                GROUP BY cid
-            ) m ON fr.id = m.fid
-        )
-        SELECT win.ease FROM win JOIN firsts ON win.cid = firsts.cid
-        WHERE NOT (firsts.ftype = 0 AND win.rday = firsts.fday)
-          AND (win.rtype > 0 OR win.rid != firsts.fid)
-        ORDER BY win.rid
+        SELECT r.ease FROM revlog r {_WINDOW_JOIN} cards c ON r.cid = c.id
+        WHERE r.type BETWEEN 1 AND 3 AND c.did IN ({did_list}) AND r.id >= {cutoff}
+        ORDER BY r.id
     """
     return [int(r[0]) for r in (_readonly_query(sql, many=True) or [])]
+
+
+_prog_last = None       # (what it was worked out for, when, the result): asked for twice per card
+
+
+def _progress(did: int):
+    """_count_progress, worked out once for the card on screen."""
+    global _prog_last
+    try:
+        card = mw.reviewer.card
+        key = (mw.col.path, int(did), int(card.id), int(card.reps), tuple(int(c) for c in _reviewer_counts()), mw.col.mod)
+    except Exception:
+        return _count_progress(did)
+    now = time.monotonic()
+    if _prog_last is None or _prog_last[0] != key or now - _prog_last[1] > 5:
+        _prog_last = (key, now, _count_progress(did))
+    return _prog_last[2]
+
+
+def _count_progress(did: int):
+    """(cards done, cards in all, cards left) today in this deck + subdecks: done = cards
+    answered today with no learning step left today; left = the reviewer's own counts; in all
+    also has the cards on a step too far ahead for Anki to count as left yet."""
+    counts = _reviewer_counts()
+    if counts is None:
+        return None
+    left = sum(int(c) for c in counts)
+    try:
+        dids = [did] + [child_id for _, child_id in mw.col.decks.children(did)]
+        cutoff = int((mw.col.sched.day_cutoff - 86400) * 1000)
+    except Exception:
+        return None
+    did_list = ",".join(str(int(d)) for d in dids)
+    row = _readonly_query(f"""
+        SELECT COUNT(DISTINCT r.cid) FROM revlog r {_WINDOW_JOIN} cards c ON r.cid = c.id
+        WHERE r.type < 4 AND c.did IN ({did_list}) AND r.id >= {cutoff} AND c.queue != 1
+    """)
+    done = int(row[0] or 0) if row else 0
+    try:
+        soon = int(time.time()) + int(mw.col.get_config("collapseTime", 1200) or 0)
+        row = _readonly_query(f"SELECT COUNT(*) FROM cards WHERE queue = 1 AND did IN ({did_list}) "
+                              f"AND due > {soon} AND due < {int(mw.col.sched.day_cutoff)}")
+        waiting = int(row[0] or 0) if row else 0
+    except Exception:
+        waiting = 0
+    total = done + left + waiting
+    return (done, total, left) if total else None
+
+
+def _base_color() -> str:
+    c = _raw().get("base_color")
+    return c if isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c) else "#4fb3fb"
+
+
+def _ring_svg(frac: float, color: str, cls: str = "", size: int = 15) -> str:
+    """A ring filled to frac, like the deck list's."""
+    return (f'<svg width="{size}" height="{size}" viewBox="0 0 20 20" aria-hidden="true">'
+            '<circle cx="10" cy="10" r="8" fill="none" stroke="var(--tr)" stroke-width="3.2"/>'
+            f'<circle class="{cls}" cx="10" cy="10" r="8" fill="none" stroke="{color}" stroke-width="3.2" '
+            f'{"stroke-linecap=round " if frac > .02 else ""}transform="rotate(-90 10 10)" '
+            f'stroke-dasharray="{_ARC * min(1, max(0, frac)):.2f} {_ARC}"/></svg>')
 
 
 # ──────────────────────────────────────────────────────────────
@@ -441,119 +453,129 @@ def _build_payload() -> dict | None:
                 retention = (r_pct, above, margin)
     est = _reviewer_estimate(did) if show_time_part else None
     pomo = _pomo_state()
-    if retention is None and est is None and pomo is None:
+    from . import companions
+    others = companions.live_parts()        # another add-on's part (Realm Empires)
+    if retention is None and est is None and pomo is None and not others:
         return None
 
     focus = _focus() if cfg.get("focus_cue", True) else None
     drift = bool(focus) and time_left.drifting(focus)
     lock = _lock_in() if show_time_part else None
 
-    panel = []
-    ret_text = []
-    spark = time_bit = ""
+    # The panel's pieces: what's left today, retention beside focus, then the pomodoro.
+    ret_text = ret_col = ret_note = spark = time_bit = time_line = time_other = time_head = ""
     if retention is not None:
         r_pct, above, margin = retention
-        accent = _retention_text_color(r_pct / 100.0, cfg, night)
         # Session trajectory: the cumulative retention % over today's recent
         # reviews (new cards excluded), ending on the headline number.
         if graph:
-            spark = _sparkline(eases, cfg, night, accent, drift)
-        # Below target the arrow and the "need" count slide from yellow just under the
-        # target to red at the bottom of the gradient. Above target they follow it.
-        hero = accent if above else _below_target_color(r_pct / 100.0, cfg, night)
-        arrow = "&#9650;" if above else "&#9660;"  # ▲ / ▼
+            spark = _sparkline(eases, cfg, night, _retention_text_color(r_pct / 100.0, cfg, night), drift)
         target = round(_target_fraction(cfg) * 100)
-        need = f"{margin} more can miss" if above else f"{margin} to reach {target}%"
-        panel.append(
-            '<div class="sec"><div class="row">'
-            f'<span class="big" style="color:{hero};"><span style="font-size:10px;vertical-align:1px;">'
-            f'{arrow}</span>&nbsp;{margin}</span>'
-            f'<span class="big" style="color:{accent};">{r_pct:.1f}%</span></div>'
-            f'<div class="row"><span class="sub">{need}</span><span class="sub">retention</span></div></div>'
-        )
-        ret_text.append(
-            f'<span class="num" style="font-weight:700;font-size:15px;color:{hero};">'
-            f'<span style="font-size:10px;vertical-align:1px;">{arrow}</span>&nbsp;{margin}</span>'
-            f'<span class="sep">&middot;</span>'
-            f'<span class="num" style="color:{accent};font-weight:600;">{r_pct:.1f}%</span>'
-        )
+        if above:
+            under = f'<span class="sub">{tx("can miss {n} more", n=num(margin))}</span>' if margin else f'<span class="sub">{tx("no misses to spare")}</span>'
+        else:
+            under = f'<span class="sub am">{tx("below {pct}", pct=f"{target}%")}</span>'
+            ret_note = f'<div class="sub note">{tx("{n} right in a row to reach {pct}", n=num(margin), pct=f"{target}%")}</div>'
+        ret_col = (tx("Retention"), lang.dec(f"{r_pct:.1f}%"), under)
+        ret_text = (f'<span class="grp"><b>{lang.dec(round(r_pct, 1))}%</b>'
+                    f'<span class="{"up1" if above else "dn1"}">{"&#9650;" if above else "&#9660;"} {num(margin)}</span></span>')
     # Green reviews done: only new cards (if any) keep a finish time.
     reviews_done = est is not None and _reviews_finished(est)
     show_time = bool(est is not None and est["all"]["n"] and (not reviews_done or est["new"]["n"]))
     if show_time:
         a, rv, nw = est["all"], est["reviews"], est["new"]
-        now = datetime.datetime.now()
         # Reviews get their own finish time when they come before the new cards;
         # mixed in (or after), they finish with everything else.
         split = bool(rv["n"] and nw["n"] and est.get("reviews_first")) and not reviews_done
         head = rv if split else a
-        title = "Reviews finish" if rv["n"] and (split or not nw["n"]) else "All cards finish"
+        kind = "reviews" if rv["n"] and (split or not nw["n"]) else "all"
         if reviews_done:
-            head, title = nw, "New cards finish"
-        # With no graph to ring, a drifting cue tints the finish time itself; once only
-        # new cards are left, the time takes the "new" blue the count pills use.
-        if drift and not spark:
-            tint = f"color:{_amber(night)};"
-        elif reviews_done:
-            tint = f"color:{_new_color()};"
-        else:
-            tint = ""
-        clock = lambda sec: _fmt_clock(now + datetime.timedelta(seconds=sec))
+            head, kind = nw, "new"
+        dur = _fmt_dur(head["mean"])
+        clock = _fmt_clock(datetime.datetime.now() + datetime.timedelta(seconds=head["mean"]))
+        # Once only new cards are left, the time takes the "new" blue the count pills use.
+        tint = f' style="color:{_new_color()}"' if reviews_done and not drift else ""
+        # The panel says what the pill shows (finish time or time left), with the other one
+        # under it.
         if _show_left():
-            time_bit = (f'<span class="num" style="font-weight:600;{tint}">~{_fmt_dur(head["mean"])}</span>'
-                        '<span class="sep">left</span>')
+            left_ = tx("{time} left").replace("{time}", f'<b class="t"{tint}>{dur}</b>')
+            time_bit = f"<span>{left_}</span>"
+            time_line = tx({"reviews": "About {time} of reviews left", "all": "About {time} left", "new": "About {time} of new cards left"}[kind], time=dur)
+            time_other = tx("done by {time}", time=clock)
+            time_head = (tx({"reviews": "Reviews left", "all": "All cards left", "new": "New cards left"}[kind]), dur)
         else:
-            time_bit = ('<span class="sep">Finish</span>'
-                        f'<span class="num" style="font-weight:600;{tint}">~{clock(head["mean"])}</span>')
-        # The hover leads with what the pill shows (time left or the finish time), with
-        # the other one on the line under it. Nothing else: one figure, one reminder.
-        if _show_left():
-            title = title.replace("finish", "left")
-            big, under = f"~{_fmt_dur(head['mean'])}", f"Finish ~{clock(head['mean'])}"
-        else:
-            big, under = f"~{clock(head['mean'])}", f"~{_fmt_dur(head['mean'])} left"
-        rows = [
-            '<div class="sec"><div class="row">'
-            f'<span class="label">{title}</span>'
-            f'<span class="big">{big}</span></div>'
-            f'<div class="row"><span class="sub">{under}</span></div>'
-        ]
-        if lock:
-            rows.append(_lock_block(lock, night))
-        if drift:
-            rows.append(_drift_row(focus, night))
-        panel.append("".join(rows) + "</div>")
-    elif lock:
-        panel.append(f'<div class="sec">{_lock_block(lock, night)}</div>')
+            by = tx("Done by {time}").replace("{time}", f'<b class="t"{tint}>{clock}</b>')
+            time_bit = f"<span>{by}</span>"
+            time_line = tx({"reviews": "Reviews done by about {time}", "all": "All cards done by about {time}",
+                            "new": "New cards done by about {time}"}[kind], time=clock)
+            time_other = tx("{time} left", time=dur)
+            time_head = (tx({"reviews": "Reviews done by", "all": "All cards done by", "new": "New cards done by"}[kind]), clock)
 
-    # The pill: retention (graph or numbers), then the finish time.
-    sep = '<span class="sep">&middot;</span>'
-    if spark:
-        pill = spark + time_bit
-    else:
-        pill = sep.join((ret_text if ret_in_pill else []) + ([time_bit] if time_bit else []))
-    if not pill and ret_text:
-        pill = sep.join(ret_text)       # nothing else to show: the numbers, so there's a pill to hover
-    if drift and not show_time:
-        panel.append(f'<div class="sec">{_drift_row(focus, night)}</div>')
     pomo_bits = _pomo_bits(pomo, night, drift) if pomo else None
-    if pomo_bits and pomo_bits.get("row") and panel:
-        # stopped: Start goes in the panel's last section, not a section of its own
-        panel[-1] = panel[-1][:-len("</div>")] + pomo_bits["row"] + "</div>"
-        pomo_bits = dict(pomo_bits, sec="")
-    if pomo_bits:
-        if pomo_bits["replace"]:        # on a break: the pill is the break (the panel keeps its order)
-            pill = pomo_bits["pill"]
-            panel.append(pomo_bits["sec"])
-        else:
-            if pomo_bits["pill"]:
-                pill = pill + sep + pomo_bits["pill"] if pill else pomo_bits["pill"]
-            if pomo_bits["sec"]:
-                panel.append(pomo_bits["sec"])
-    if not pill:
+    on_break = bool(pomo_bits and pomo_bits["replace"])
+    prog = _progress(did) if cfg.get("progress", True) else None
+
+    # The pill: today's progress, retention (graph or numbers), the finish time, the pomodoro.
+    parts = [p for p in (spark or (ret_text if ret_in_pill else ""), time_bit) if p]
+    slim = [f'<b class="t"{tint}>{dur if _show_left() else clock}</b>' if show_time else ret_text]
+    if not parts and ret_text:
+        parts = [ret_text]              # nothing else to show: the numbers, so there's a pill to hover
+    if on_break:                        # the pill is the break
+        parts = [pomo_bits["pill"]]
+    elif pomo_bits and pomo_bits["pill"]:
+        parts.append(pomo_bits["pill"])
+    added = [] if on_break else [f'<span class="grp xt">{o["pill"]}</span>' for o in others if o.get("pill")]
+    # News from another add-on has the whole pill for as long as it's given; a break keeps it.
+    news = "" if on_break else next((o["news"] for o in others if o.get("news")), "")
+    if not parts and not added and not news:
         return None
+    # The added parts go last, and first when there's no room for them (marker.js: xt).
+    pill = '<i class="dv"></i>'.join(parts) + "".join(('<i class="dv xt"></i>' if parts or i else "") + a for i, a in enumerate(added))
+    if not slim[0] and not parts and added:
+        slim = [added[0]]
+    ring = ""
+    if prog and not on_break:
+        ring = _ring_svg(prog[0] / prog[1], _base_color())
+        pill = ring + pill
+    # beside an iPhone's notch: the ring and the time, and the pomodoro's own ring without its time
+    timer = pomo_bits["pill"] if pomo_bits and pomo_bits["pill"] else ""
+    if on_break:
+        slim = slimmer = timer
+    elif timer:
+        timer = f'<span class="nt">{timer}</span>' if slim[0] else timer
+        slim, slimmer = ring + slim[0] + timer, slim[0] + timer
+    else:
+        slim = slimmer = ring + slim[0]
+
+    panel = []
+    if prog:
+        done, total, left = prog
+        waiting = total - done - left       # learning cards that come back later today
+        more = "" if not waiting else ", " + tx("{n} later today" if total < 1000 else "{n} later", n=num(waiting))
+        panel.append(
+            f'<div class="row"><b class="big">{txn(left, "{n} left", "{n} left") if waiting else txn(left, "{n} left today", "{n} left today")}</b>'
+            f'<span class="sub">{tx("{n} done", n=num(done))}{more}</span></div>'
+            f'<div class="bar"><i style="width:{100 * done / total:.1f}%;background:{_base_color()}"></i></div>'
+            + (f'<div class="label">{time_line}</div><div class="sub">{time_other}</div>' if show_time else ""))
+    elif show_time:
+        panel.append(f'<div class="row"><span class="label">{time_head[0]}</span><b class="big">{time_head[1]}</b></div>'
+                     f'<div class="sub">{time_other}</div>')
+    cols = [c for c in (ret_col, _focus_col(lock) if lock else None) if c]
+    notes = ret_note + (_drift_row(focus) if drift else "")
+    if len(cols) == 2:
+        panel.append('<div class="two">' + "".join(
+            f'<div><span class="label">{n}</span><b class="big">{v}</b>{u}</div>' for n, v, u in cols) + "</div>" + notes)
+    elif cols:
+        n, v, u = cols[0]
+        panel.append(f'<div class="row"><span class="label">{n}</span><b class="big">{v}</b></div><div>{u}</div>' + notes)
+    elif notes:
+        panel.append(notes.replace(" note", "", 1))
+    if pomo_bits and pomo_bits["sec"]:
+        panel.append(pomo_bits["sec"])
+    panel += [o["panel"] for o in others if o.get("panel")]
+    panel = "".join(f'<div class="sec">{p}</div>' for p in panel)
     from . import focus_log
-    return {"pill": pill, "panel": "".join(panel), "night": night, "focus": "drift" if drift else "",
+    return {"pill": news or pill, "news": news, "slim": slim, "slimmer": slimmer, "panel": panel, "night": night, "focus": "drift" if drift else "",
             "ring": None if _low_power() else _ring(cfg), "paused": focus_log.marked(), "lite": _low_power(),
             "pomo": pomo_bits["cls"] if pomo_bits else "", "pomo_title": pomo_bits["title"] if pomo_bits else ""}
 
@@ -570,36 +592,14 @@ def _pomo_state() -> dict | None:
     return pomodoro.state() if pomodoro.enabled() else None
 
 
-def _teal(night: bool) -> str:
-    return "#3fc1a9" if night else "#0e7d6e"
-
-
-def _pomo_ring(frac: float, night: bool) -> str:
-    track = "rgba(255,255,255,.18)" if night else "rgba(0,0,0,.14)"
-    return ('<svg width="13" height="13" viewBox="0 0 20 20" style="display:block;flex:none" aria-hidden="true">'
-            f'<circle cx="10" cy="10" r="8" fill="none" stroke="{track}" stroke-width="2.6"/>'
-            f'<circle class="pomo-arc" cx="10" cy="10" r="8" fill="none" stroke="{_teal(night)}" stroke-width="2.6" '
-            f'stroke-linecap="round" transform="rotate(-90 10 10)" stroke-dasharray="{_ARC * frac:.2f} {_ARC}"/></svg>')
-
-
-def _pomo_time(sec: float, end_ms, total: int = 0, cls: str = "num", style: str = "") -> str:
+def _pomo_time(sec: float, end_ms, total: int = 0, cls: str = "") -> str:
     live = (f' data-end="{end_ms}"' + (f' data-total="{total}"' if total else "")) if end_ms else ""
-    return f'<span class="{cls} pomo-t"{live} style="{style}">{pomodoro.mmss(sec)}</span>'
+    return f'<b class="{cls} pomo-t"{live}>{pomodoro.mmss(sec)}</b>'
 
 
-def _pomo_dots(done: int, of: int, night: bool) -> str:
-    on = min(max(done, 0), of)
-    return (f'<span class="sub" style="letter-spacing:2px"><span style="color:{_teal(night)}">{"●" * on}</span>'
-            f'{"○" * (of - on)}</span>')
-
-
-def _pomo_act(act: str, text: str, night: bool) -> str:
+def _pomo_act(act: str, text: str) -> str:
     """A link in the panel (the panel takes clicks while it holds one)."""
-    return f'<span class="pomo-act" data-act="{act}" style="color:{_teal(night)};">{text}</span>'
-
-
-def _pomo_stop(night: bool) -> str:
-    return f'<div class="row" style="margin-top:6px;"><span></span>{_pomo_act("stop", "End session", night)}</div>'
+    return f'<span class="pomo-act" data-act="{act}">{text}</span>'
 
 
 _block_cache = {}
@@ -625,71 +625,61 @@ def _pomo_block(start_ms: int, end_ms: int) -> dict:
 def _pomo_bits(st: dict, night: bool, drift: bool) -> dict | None:
     """The pill's piece, the panel's section, whether the break takes the pill over, the
     pill's extra class (click: clicking it does something) and its tooltip."""
-    ph, teal = st.get("phase"), _teal(night)
+    ph = st.get("phase")
     if ph == "idle":
         return None
     block, of = st.get("block", 1), st.get("of", 4)
-    cup = f'<span style="display:flex;color:{teal}">{icon("coffee", "14px", 2.2)}</span>'
-    brk_word = '<span class="num" style="font-weight:600;">Break</span>'
+
+    def cup(color):
+        return f'<span style="display:flex;color:var({color})">{icon("coffee", "14px", 2.2)}</span>'
+
+    def sec(label, timer, under, act="stop", text=""):
+        return (f'<div class="row"><span class="label">{label}</span>{timer}</div>'
+                f'<div class="row"><span class="sub">{under}</span>{_pomo_act(act, text or tx("End session"))}</div>')
+
+    def bits(pill, section, cls="", title="", replace=False):
+        return {"pill": f'<span class="grp">{pill}</span>' if pill else "", "sec": section, "replace": replace,
+                "cls": cls, "title": title}
     if ph == "focus":
         left, total, held = st["left"], st["total"], bool(st.get("held"))
         offer = bool(drift and not held and pomodoro.cfg().get("pomo_drift_break"))
         pomodoro.offering(offer)
-        ring = _pomo_ring(left / total if total else 0, night)
+        ring = _ring_svg(left / total if total else 0, "var(--teal)", "pomo-arc")
         if held:                        # paused from the pill: bars, the time dimmed
-            pill = ('<span class="pz"><i></i><i></i></span><span style="display:flex;align-items:center;gap:7px;'
-                    f'opacity:.5">{ring}{_pomo_time(left, None)}</span>')
+            pill = ('<span class="pz"><i></i><i></i></span><span class="grp" style="opacity:.5">'
+                    f'{ring}{_pomo_time(left, None)}</span>')
         else:
             pill = ring + _pomo_time(left, st.get("end_ms"), total)
         if offer:
-            pill += f'<span style="display:flex;color:{_amber(night)}">{icon("coffee", "14px", 2.2)}</span>'
-        if held:
-            line = f'<span class="sub">{block} of {of} · paused</span><span class="sub">click to resume</span>'
-        else:
-            brk_at = f" · break at {pomodoro.clock(time.time() + left)}" if st.get("running") else ""
-            line = f'<span class="sub">{block} of {of}{brk_at}</span>{_pomo_dots(block - 1, of, night)}'
-        sec = ('<div class="sec"><div class="row"><span class="label">Focus block</span>'
-               + _pomo_time(left, None if held else st.get("end_ms"), 0, "big",
-                            "color:#93a4bd;" if held and night else "color:#607089;" if held else f"color:{teal};")
-               + f'</div><div class="row">{line}</div>'
-               + (f'<div class="row" style="margin-top:6px;"><span class="sub" style="color:{_amber(night)};">'
-                  'Drifting</span><span class="sub">click for a break</span></div>' if offer else "")
-               + _pomo_stop(night) + '</div>')
-        title = "Take a break now" if offer else "Resume" if held else "Pause"
-        return {"pill": pill, "sec": sec, "replace": False, "cls": "click", "title": title}
+            pill += cup("--am")
+        under = (tx("paused, click to resume") if held else tx("click for a break now") if offer
+                 else tx("break at {time}", time=pomodoro.clock(time.time() + left)) if st.get("running") else "")
+        what = tx("Take a break now") if offer else tx("Resume") if held else tx("Pause")
+        html = sec(tx("Focus block {n} of {of}", n=block, of=of),
+                   _pomo_time(left, None if held else st.get("end_ms"), 0, "tm held" if held else "tm"), under)
+        if notch.on():      # there a tap on the pill opens the panel, so what a click does is a link in it
+            html = html.replace(f'<span class="sub">{under}</span>', _pomo_act("click", what), 1)
+        return bits(pill, html, "click", what)
     if ph == "brk":
         end = st["brk_end_ms"]
         left = max(0, end / 1000 - time.time())
-        pill = cup + brk_word + _pomo_time(left, end, 0, "sep")
-        rows = ['<div class="sec"><div class="row"><span class="label">'
-                f'{"Long break" if st.get("long") else "Break"}</span>'
-                + _pomo_time(left, end, 0, "big", f"color:{teal};") + '</div>'
-                f'<div class="row"><span class="sub">back at {pomodoro.clock(end / 1000)}</span>'
-                '<span class="sub">click to end it</span></div>']
+        html = sec(tx("Long break") if st.get("long") else tx("Break"), _pomo_time(left, end, 0, "tm"),
+                   tx("back at {time}", time=pomodoro.clock(end / 1000)))
         if st.get("start_ms"):          # how the block that just ended went
             bl = _pomo_block(st["start_ms"], st["end_ms"])
-            bits = [f"{bl['n']} card{'s' if bl['n'] != 1 else ''}"]
+            how = [txn(bl["n"], "{n} card", "{n} cards")]
             if bl["focus"] is not None:
-                bits.append(f"focus {round(100 * bl['focus'])}%")
+                how.append(tx("focus {pct}", pct=f"{round(100 * bl['focus'])}%"))
             if bl["right"] is not None:
-                bits.append(f"{bl['right']}% right")
-            rows.append(f'<div class="row" style="margin-top:7px;"><span class="label">Block {block} done</span>'
-                        f'{_pomo_dots(block, of, night)}</div>'
-                        f'<div class="row"><span class="sub">{" · ".join(bits)}</span></div>')
-        return {"pill": pill, "sec": "".join(rows) + _pomo_stop(night) + "</div>", "replace": True, "cls": "brk click",
-                "title": "End the break"}
+                how.append(tx("{pct} right", pct=f"{bl['right']}%"))
+            html += f'<div class="label note">{tx("Block {n} of {of} done", n=block, of=of)}</div><div class="sub">{" · ".join(how)}</div>'
+        return bits(cup("--teal") + "<b>" + tx("Break") + "</b>" + _pomo_time(left, end), html, "brk click", tx("End the break"), True)
     if ph == "off":                     # stopped: one row at the end of the panel, with Start
-        row = (f'<div class="row" style="margin-top:6px;"><span class="sub">Pomodoro timer</span>'
-               f'{_pomo_act("start", "Start", night)}</div>')
-        return {"pill": "", "sec": "", "row": row, "replace": False, "cls": "", "title": ""}
+        return bits("", f'<div class="row"><span class="label">{tx("Pomodoro timer")}</span>{_pomo_act("start", tx("Start"))}</div>')
     if ph == "over":
-        nxt = st.get("next", 1)
-        pill = _pomo_ring(1, night) + _pomo_time(st["total"], None)
-        sec = ('<div class="sec"><div class="row"><span class="label">Break over</span>'
-               f'<span class="big" style="color:{teal};">{pomodoro.mmss(st["total"])}</span></div>'
-               f'<div class="row"><span class="sub">Block {nxt} starts with your next card</span></div>'
-               + _pomo_stop(night) + '</div>')
-        return {"pill": pill, "sec": sec, "replace": False, "cls": "", "title": ""}
+        return bits(_ring_svg(1, "var(--teal)") + _pomo_time(st["total"], None),
+                    sec(tx("Focus block {n} of {of}", n=st.get("next", 1), of=of), _pomo_time(st["total"], None, 0, "tm"),
+                        tx("starts with your next card")))
     return None
 
 
@@ -794,9 +784,8 @@ def _amber(night: bool) -> str:
     return "#%02x%02x%02x" % tuple(int(v) for v in rgb)
 
 
-def _drift_row(focus: tuple, night: bool) -> str:
-    return (f'<div class="row" style="margin-top:6px;"><span class="sub" style="color:{_amber(night)};">'
-            f'&#9679; Drifting</span><span class="sub">{focus[0]} of last {focus[1]} cards stalled</span></div>')
+def _drift_row(focus: tuple) -> str:
+    return f'<div class="sub am note">{tx("{n} of your last {of} cards took much longer", n=focus[0], of=focus[1])}</div>'
 
 
 def _focus() -> tuple | None:
@@ -818,26 +807,11 @@ def _lock_in() -> dict | None:
     return fn() if fn else None
 
 
-def _lock_block(lock: dict, night: bool) -> str:
-    """Today's focus score (colored within your own usual range) over a box plot
-    of today's answer times against each card's usual time, a typical day faint behind."""
-    lo, hi = lock["range"]
-    color = "#%02x%02x%02x" % tuple(int(v) for v in _gradient_rgb(lock["score"], lo, hi))
+def _focus_col(lock: dict) -> tuple:
+    """Today's focus score, with your usual one under it. (Day Details has the chart.)"""
     typical = lock["typical"]
-    k, away = lock.get("lookups") or 0, lock.get("away") or 0
-    extra = ""
-    if k or away:
-        left = f"{k} lookup{'s' if k != 1 else ''} left out" if k else ""
-        right = f"{away} time{'s' if away != 1 else ''} away" if away else ""
-        extra = f'<div class="row"><span class="sub">{left}</span><span class="sub">{right}</span></div>'
-    return (
-        '<div class="row" style="margin-top:7px;"><span class="label">Focus</span>'
-        f'<span class="big" style="color:{color};">{round(100 * lock["score"])}%</span></div>'
-        f'{_lock_box(lock["box"], typical["box"] if typical else None, night, lock.get("points"))}'
-        f'<div class="row"><span class="sub">typical {round(100 * typical["score"])}%</span>'
-        f'<span class="sub">{lock["n"]} cards</span></div>'
-        f'{extra}'
-    )
+    under = tx("usually {pct}", pct=f"{round(100 * typical['score'])}%") if typical else txn(lock["n"], "{n} card", "{n} cards")
+    return (tx("Focus"), f"{round(100 * lock['score'])}%", f'<span class="sub">{under}</span>')
 
 
 # Viridis, for the density of the answer dots.
@@ -900,7 +874,7 @@ def _lock_box(today: tuple, typical, night: bool, points=None) -> str:
 
     svg = (f'<svg width="{w:.0f}" height="{h:.0f}" viewBox="0 0 {w:.0f} {h:.0f}" '
            'style="display:block;margin:6px 0 3px;overflow:visible;">')
-    ticks = ((-2, "−2"), (-1, "−1"), (0, "usual"), (1, "+1"), (2, "+2"), (3, "+3"), (4, "+4 SD"))
+    ticks = ((-2, "−2"), (-1, "−1"), (0, tx("usual")), (1, "+1"), (2, "+2"), (3, "+3"), (4, tx("+4 SD")))
     for v, label in ticks:
         svg += (f'<line x1="{x(v):.1f}" y1="0" x2="{x(v):.1f}" y2="33" stroke="{grid}" stroke-width="1"/>'
                 f'<text x="{x(v):.1f}" y="44" font-size="8.5" text-anchor="middle" fill="{ink}" '
@@ -1063,24 +1037,104 @@ def marker_missing() -> None:
     _schedule_update()
 
 
+# Level with the top bar (Aether): the pill sits in the top bar's own page and its panel in the
+# card's, since neither page can draw over the other. Python passes the hover along.
+_bar_page = False       # marker.js is on the top bar's page
+_bar_on = False         # ...and shows the pill there
+_bar_fits = True        # there's room beside the bar's buttons (its page measures this)
+_BAR_CORNERS = {"top-right": "top:9px !important;right:14px !important;",
+                "top-left": "top:9px !important;left:14px !important;"}
+_SHEET_CORNERS = {"top-right": "top:0 !important;right:14px !important;",
+                  "top-left": "top:0 !important;left:14px !important;"}
+
+
+def _beside_notch(payload: dict) -> dict:
+    """What the pill has where the top bar sits beside an iPhone's notch: no glass, just the ring
+    and the time (or retention)."""
+    side, mid = notch.side(), notch.middle()
+    return {"notch": True, "news": "", "tight": side < 100, "pill": payload["slim" if side >= 100 else "slimmer"],
+            "corner": f"top:{mid - 17}px !important;right:0 !important;width:{side}px !important;"}
+
+
+def _level(cfg) -> bool:
+    """Should the pill sit level with the top bar? Only in a top corner, with Aether's bar on
+    screen. A pill that can be dragged stays on the card: it couldn't leave the bar's page. (On a
+    phone it can't be dragged: the handle needs a mouse.)"""
+    if cfg["position"] not in _BAR_CORNERS or (cfg.get("draggable") and not touch.narrow()):
+        return False
+    try:
+        from . import calm_home
+        return calm_home.enabled(_get_config()) and not mw.pm.hide_top_bar()
+    except Exception:
+        return False
+
+
+def _bar_remove() -> None:
+    global _bar_on
+    if _bar_on:
+        _bar_on = False
+        try:
+            mw.toolbar.web.eval("if (window.RTMarker) window.RTMarker.remove();")
+        except Exception:
+            pass
+
+
+def _bar_update(payload: dict, position: str) -> None:
+    global _bar_page, _bar_on
+    data = dict(payload, mode="bar", panel="", corner=_BAR_CORNERS[position], draggable=False)
+    if notch.on():
+        data.update(_beside_notch(payload))
+    data = json.dumps(data)
+    if _bar_page:
+        mw.toolbar.web.eval(f"if (window.RTMarker) window.RTMarker.update({data}); else pycmd('heatmap:ls:missing');")
+    else:
+        mw.toolbar.web.eval(_MARKER_JS + "\nwindow.RTMarker.update(" + data + ");")
+        _bar_page = True
+    _bar_on = True
+
+
+def on_bar_message(m: str) -> None:
+    """From the pill in the top bar: hovered (1) or left (0), room or not (fit:1, fit:0), or
+    its page lost the script (missing)."""
+    global _bar_page, _bar_fits
+    if m in ("0", "1", "tap"):
+        if _bar_on and mw.state == "review" and mw.reviewer is not None and mw.reviewer.web is not None:
+            mw.reviewer.web.eval("if (window.RTMarker) window.RTMarker.peek(%s);" % {"0": "false", "1": "true", "tap": "'tap'"}[m])
+    elif m == "missing":
+        _bar_page = False
+        _schedule_update()
+    elif m.startswith("fit:"):
+        fits = m == "fit:1"
+        if fits != _bar_fits:
+            _bar_fits = fits
+            _schedule_update()
+
+
 def _on_set_content(web_content, context) -> None:
     # The reviewer page is drawn anew (entering review, a theme change): no script on it yet
-    global _marker_page
+    global _marker_page, _bar_page, _bar_on
     try:
         from aqt.reviewer import Reviewer
+        from aqt.toolbar import TopToolbar
         if isinstance(context, Reviewer):
             _marker_page = None
+        elif isinstance(context, TopToolbar):
+            _bar_page = False
+            if _bar_on:         # redrawn while reviewing: put the pill back
+                _bar_on = False
+                _schedule_update()
     except Exception:
         pass
 
 
 def _remove_marker() -> None:
-    """Remove the marker from whatever page the reviewer web is showing."""
+    """Remove the marker from whatever page the reviewer web is showing, and the top bar."""
+    _bar_remove()
     try:
         if mw.reviewer is not None and mw.reviewer.web is not None:
             mw.reviewer.web.eval(
                 "(function(){var e=document.getElementById('ret-marker');"
-                "if(e)e.remove();})();"
+                "if(e)e.remove();e=document.getElementById('hm-pill-top');if(e)e.textContent='';})();"
             )
     except Exception:
         pass
@@ -1125,16 +1179,11 @@ def _reviewer_estimate(did: int) -> dict | None:
 
 
 def _fmt_dur(sec: float) -> str:
-    m = int(round(sec / 60))
-    if m < 1:
-        return "&lt;1m"
-    if m < 60:
-        return f"{m}m"
-    return f"{m // 60}h {m % 60:02d}m"
+    return lang.dur(sec, "&lt;", pad=True)
 
 
 def _fmt_clock(dt: datetime.datetime) -> str:
-    return f"{dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+    return lang.clock(dt, True)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -1236,7 +1285,18 @@ def _update_marker() -> None:
     # `corner` is the DEFAULT spot; a dragged position (saved in the webview's
     # localStorage) overrides it and persists across cards/restarts.
     payload["corner"] = _POSITIONS.get(cfg["position"], _POSITIONS["top-right"])
-    payload["draggable"] = bool(cfg.get("draggable", True))
+    small = touch.narrow()
+    payload["draggable"] = bool(cfg.get("draggable")) and not small
+    if _level(cfg):
+        _bar_update(payload, cfg["position"])       # without room there it's hidden, but still measured
+        if notch.on():
+            payload.update(mode="sheet", corner=_SHEET_CORNERS["top-right"], left=False)
+        elif _bar_fits:
+            payload.update(mode="sheet", corner=_SHEET_CORNERS[cfg["position"]], left=cfg["position"] == "top-left")
+    else:
+        _bar_remove()
+    if small and not payload.get("mode"):       # on the card of a phone: just the numbers, and room above the text
+        payload.update(small=True, news="", pill=payload["slim"], push=cfg["position"].startswith("top"))
     global _marker_page
     data = json.dumps(payload)
     page = id(mw.reviewer.web.page())
@@ -1309,6 +1369,18 @@ def _on_show_question(card) -> None:
     _questions += 1
     if enabled():
         _wait_for_card()
+    else:
+        _bar_remove()
+
+
+def refresh() -> None:
+    """Settings were saved: show the change on the card that's up."""
+    if mw.state != "review":
+        return
+    if enabled():
+        _schedule_update()
+    else:
+        _remove_marker()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -1340,6 +1412,14 @@ def _sample_lock() -> dict:
             "range": (0.72, 0.89)}
 
 
+def focus_preview() -> str:
+    """The focus score as the Live Stats panel shows it, with sample numbers and a line on what
+    it counts, for the Time & focus page's preview."""
+    name, value, under = _focus_col(_sample_lock())
+    return (f'<div class="row"><span class="label">{name}</span><span class="big">{value}</span></div>{under}'
+            f'<div class="desc">{tx("Cards you answered in about the time they usually take you.")}</div>')
+
+
 def preview_payload(overrides: dict, night: bool, show_left: bool) -> dict | None:
     """The pill and its hover panel drawn from sample numbers, with the Settings window's
     current choices (overrides: _cfg keys) — for the preview on the Review Pill page."""
@@ -1361,6 +1441,7 @@ def preview_payload(overrides: dict, night: bool, show_left: bool) -> dict | Non
         "_ring": lambda cfg: None,
         "_show_left": lambda: show_left,
         "_pomo_state": lambda: _sample_pomo() if cfg.get("pomo") else None,
+        "_progress": lambda did: (312, 540, 228),
     }
     saved = {k: g[k] for k in swap}
     g.update(swap)
@@ -1380,7 +1461,7 @@ def preview_page(payload: dict | None, corner: str, night: bool, photo: tuple | 
         photo_css = (f'body::before{{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;'
                      f'background:url("{photo[0]}") center/cover no-repeat;opacity:{float(photo[1]):.3f}}}')
     if payload is None:
-        body = f'<div class="empty">Switch on Retention or When you\'ll finish to see the pill.</div>'
+        body = '<div class="empty">' + tx("Switch on Retention or When you'll finish to see the pill.") + "</div>"
         script = ""
     else:
         payload = dict(payload, corner=_POSITIONS.get(corner, _POSITIONS["top-right"]), draggable=False)
@@ -1393,12 +1474,12 @@ def preview_page(payload: dict | None, corner: str, night: bool, photo: tuple | 
         # A cloze card and Anki's answer bar, on the side away from the pill's panel
         side = "right:0" if "left" in corner else "left:0"
         body = (f'<div class="side" style="{side}">'
-                '<div class="card">S1 (“lub”) is the sound of the '
-                '<span class="cloze">[...]</span> valves closing</div>'
-                '<div class="hint">Cardiology · Heart sounds</div>'
+                '<div class="card">' + tx("S1 (“lub”) is the sound of the {cloze} valves closing").replace(
+                    "{cloze}", '<span class="cloze">[...]</span>') + "</div>"
+                f'<div class="hint">{tx("Cardiology · Heart sounds")}</div>'
                 '<div class="bar"><div class="counts"><span class="n">20</span> + '
                 '<span class="l">4</span> + <span class="r">120</span></div>'
-                '<div class="btn">Show Answer</div></div></div>')
+                f'<div class="btn">{tx("Show Answer")}</div></div></div>')
     # clozes as the Clean Reading card style draws them: blue on a faint blue tint
     cloze, tint, muted = ("#0a84ff", "rgba(10,132,255,.12)", "#8e8e93") if night else ("#0a6cff", "rgba(10,108,255,.07)", "#8a8a8e")
     new_c, lrn_c, rev_c = ("#93c5fd", "#fca5a5", "#86efac") if night else ("#2563eb", "#dc2626", "#16a34a")

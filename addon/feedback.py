@@ -14,11 +14,15 @@ from __future__ import annotations
 import json
 import os
 import platform
+import sys
 import urllib.error
 import urllib.request
 import uuid
 
 from aqt import mw
+
+from . import lang
+from .lang import num, tx, txn
 
 URL = "https://heatmap-feedback.crowdstats-worker.workers.dev/feedback"
 TIMEOUT = 15
@@ -72,8 +76,9 @@ def diagnostics(cfg: dict, version: str) -> dict:
         night = bool(theme_manager.night_mode)
     except Exception:
         night = None
-    system = platform.system()
-    release = platform.mac_ver()[0] if system == "Darwin" else platform.release()
+    # Kioku tells add-ons it's a Mac (or Linux, on Android); sys.platform says what it is
+    system = {"ios": "iOS", "android": "Android"}.get(sys.platform) or platform.system()
+    release = platform.mac_ver()[0] if system in ("Darwin", "iOS") else platform.release()
     system = {"Darwin": "macOS"}.get(system, system)
     return {
         "addon": version,
@@ -107,9 +112,9 @@ def _post(payload: dict) -> tuple[bool, str]:
             msg = json.loads(e.read().decode("utf-8")).get("error", "")
         except Exception:
             msg = ""
-        return False, msg or f"The server said {e.code}."
+        return False, msg or tx("The server said {code}.", code=e.code)
     except Exception:
-        return False, "Couldn't reach the server. Check your connection and try again."
+        return False, tx("Couldn't reach the server. Check your connection and try again.")
 
 
 def send(kind: str, message: str, contact: str, diag: dict | None, version: str, on_done) -> None:
@@ -123,7 +128,7 @@ def send(kind: str, message: str, contact: str, diag: dict | None, version: str,
         try:
             ok, err = fut.result()
         except Exception:
-            ok, err = False, "Couldn't send. Please try again."
+            ok, err = False, tx("Couldn't send. Please try again.")
         on_done(ok, err)
 
     mw.taskman.run_in_background(lambda: _post(payload), done)

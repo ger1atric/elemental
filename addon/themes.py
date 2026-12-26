@@ -13,6 +13,9 @@ and coming back to My colors loses nothing.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from functools import lru_cache
 
 # palette field: config key
@@ -68,6 +71,27 @@ THEMES = {
     "wanaka_dusk": {"name": "Wānaka Dusk", "photo": "wanaka_dusk",
         "light": _p("#7b5fc7", "#3f8a5a", "#d6d0e6", "#ebe7f3", "#5a6fd0", "#b5607f", "#b06ad0", "#c7a04f", "#a9a0c0", "#5a9ab0", "#c45f8a", "#5a6fd0", "#4566e0", "#d9437f", "#cf8d1f", "#9a6fd0"),
         "dark":  _p("#b09af0", "#8fd0a0", "#3e3852", "#262236", "#9aa8f5", "#f0a0c0", "#d7a7f2", "#f0d08a", "#6e6888", "#8fc8e0", "#f0a0c0", "#9aa8f5", "#8fa4ff", "#ff7eb3", "#ffcc66", "#d7a7f2")},
+    "antelope_canyon": {"name": "Antelope Canyon", "photo": "antelope_canyon",
+        "light": _p("#c0642a", "#2a8fa0", "#d9cbc6", "#efe6e2", "#3f8f9a", "#c48a2a", "#6a5a9e", "#d4a03a", "#b0a09c", "#2a8fa0", "#c48a2a", "#8a4a6e", "#2b7fc0", "#c23a50", "#c48a00", "#8a4a6e"),
+        "dark":  _p("#f0a060", "#77c6d3", "#4a3b40", "#2a1e24", "#7fcad4", "#f0b45a", "#b0a0e0", "#f0cc70", "#7a6a70", "#77c6d3", "#f0b45a", "#d08fb4", "#6cb8f0", "#f27a8e", "#f5c44a", "#d08fb4")},
+    "moraine_lake": {"name": "Moraine Lake", "photo": "moraine_lake",
+        "light": _p("#0f7f8c", "#d0705a", "#c9d2d4", "#e3ecee", "#2f6aa0", "#c9785a", "#8a6f9e", "#c9a050", "#a0aeb2", "#3f8a5a", "#c9785a", "#3f8a5a", "#1f7fc4", "#d0465a", "#c48e00", "#2a9d8f"),
+        "dark":  _p("#2fbfc8", "#f4a090", "#34454a", "#12262b", "#7fb0e8", "#f0a888", "#c0a8d8", "#ecc880", "#6a7c80", "#8fd0a0", "#f0a888", "#8fd0a0", "#5fb8f0", "#ff7a8a", "#f5c84a", "#5fd4c4")},
+    "glenfinnan": {"name": "Glenfinnan", "photo": "glenfinnan",
+        "light": _p("#5f8a2a", "#b5332e", "#d0d2c6", "#e8eadf", "#3d6b4f", "#b07a3a", "#5a6fa8", "#c0a040", "#a4a898", "#4f7f8a", "#b07a3a", "#4f7f8a", "#2b7bc0", "#c7383a", "#c29000", "#7a8a5a"),
+        "dark":  _p("#9cc45a", "#f07a6a", "#3a3f33", "#20251d", "#8fc49a", "#e0a868", "#9fb0e8", "#e6cc70", "#6e7262", "#8fc0cc", "#e0a868", "#8fc0cc", "#6db8f2", "#ff7a72", "#f2c84a", "#b8c890")},
+    "yosemite_snow": {"name": "Yosemite Snow", "photo": "yosemite_snow",
+        "light": _p("#5a6ab8", "#3f7a5a", "#d0d4e2", "#e6e9f2", "#4f8aa8", "#b07a9a", "#8a6fb0", "#c0a050", "#a6aabd", "#3f7a5a", "#b07a9a", "#4f8aa8", "#3f6fd0", "#cf3f6a", "#c48e1a", "#8a6fb0"),
+        "dark":  _p("#9aa8f0", "#8fd0a8", "#353a50", "#1c2132", "#8fc8e8", "#e0a8c8", "#c0a8e8", "#ecd08a", "#6e7390", "#8fd0a8", "#e0a8c8", "#8fc8e8", "#7fa8ff", "#ff7fa0", "#f5c860", "#c0a8e8")},
+    "mount_fuji": {"name": "Mount Fuji", "photo": "mount_fuji",
+        "light": _p("#8f5a85", "#c4473a", "#d6d2d4", "#efe9ea", "#4a6a9a", "#b88a3a", "#7a6a90", "#c9a24a", "#a8a4ac", "#5a8a8a", "#b88a3a", "#4a6a9a", "#2f74c8", "#d04050", "#c48c10", "#7a6a90"),
+        "dark":  _p("#cf9ac4", "#ef7f6e", "#3e3b40", "#24222a", "#9ab0e0", "#e6b868", "#b8a8d0", "#ecc87a", "#74707a", "#98c8c4", "#e6b868", "#9ab0e0", "#6fb0f5", "#ff7a86", "#f5c450", "#b8a8d0")},
+    "golden_gate": {"name": "Golden Gate", "photo": "golden_gate",
+        "light": _p("#c63d2f", "#4f8a92", "#cfd8da", "#e5ecee", "#3f6f80", "#a07a5a", "#6a7a9a", "#c0a040", "#9fb0b2", "#4f8a6a", "#a07a5a", "#4f8a6a", "#2a7ac0", "#c8383e", "#c49000", "#4f8a92"),
+        "dark":  _p("#f2705e", "#9cc8cc", "#374346", "#1d2628", "#8fbccc", "#d8b090", "#aab8d8", "#e8cc70", "#6a7c7e", "#94c8a8", "#d8b090", "#94c8a8", "#6ab4ee", "#ff7470", "#f5c64a", "#9cc8cc")},
+    "poppy_field": {"name": "Poppy Field", "photo": "poppy_field",
+        "light": _p("#d98200", "#1f6fb0", "#d8d4c8", "#f0ebdf", "#1f8ac0", "#5a8a3a", "#8a6aa8", "#c9a020", "#aaa694", "#3f8a6a", "#5a8a3a", "#1f8ac0", "#2a74c8", "#d0403a", "#b88400", "#3f8a6a"),
+        "dark":  _p("#f5a81e", "#7fc8f0", "#3f3c30", "#262318", "#5fc0e8", "#a0cc70", "#c0a8e0", "#f0d060", "#757060", "#8fcca8", "#a0cc70", "#5fc0e8", "#6aaef5", "#ff7a6e", "#f5c040", "#8fcca8")},
     # Color themes
     "classic": {"name": "Classic",
         "light": _p("#8e44ad", "#2ecc71", "#bdc3c7", "#ebedf0", "#3498db", "#e67e22", "#3498db", "#f1c40f", "#95a5a6", "#9b59b6", "#e67e22", "#27ae60", "#2d84e8", "#ec3f36", "#c88f00", "#20b2aa"),
@@ -121,6 +145,13 @@ SHADE = {
     "starlight":     ("#5a6b9e", "#9fb0e0"),
     "na_pali":       ("#d0694c", "#f4977a"),
     "wanaka_dusk":   ("#3f8a5a", "#8fd0a0"),
+    "antelope_canyon": ("#6a5a9e", "#b0a0e0"),
+    "moraine_lake":  ("#8a6f9e", "#c0a8d8"),
+    "glenfinnan":    ("#5a6fa8", "#9fb0e8"),
+    "yosemite_snow": ("#3f7a5a", "#8fd0a8"),
+    "mount_fuji":    ("#5a8a8a", "#98c8c4"),
+    "golden_gate":   ("#6a7a9a", "#aab8d8"),
+    "poppy_field":   ("#8a6aa8", "#c0a8e0"),
     "classic":       ("#20b2aa", "#20b2aa"),
     "github":        ("#8250df", "#bc8cff"),
     "ocean":         ("#ab47bc", "#ce93d8"),
@@ -139,7 +170,73 @@ for _k, (_light, _dark) in SHADE.items():
     THEMES[_k]["light"]["shade"] = _light
     THEMES[_k]["dark"]["shade"] = _dark
 
+# Personal photo themes: your own, from user_files/photo_themes.json, with their photos in
+# user_files/theme_photos (both kept out of the add-on package and kept across updates).
+# The file maps a theme key to {"name", "photo": file name, "position": optional CSS
+# background position such as "center 30%", "light": {...}, "dark": {...}}, where each
+# palette has the same fields as _p plus an optional "shade". They're listed after the
+# built-in photo themes and work the same way (their key doubles as the photo's stem).
+# Optional "frames" make the photo follow the sun: [[file name, "rise"|"set"|"day"|"night",
+# number], ...] (see sky.py), with optional "places" {time zone: [latitude, longitude]}.
+PERSONAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_files", "photo_themes.json")
+PERSONAL_PHOTOS = os.path.join(os.path.dirname(PERSONAL_FILE), "theme_photos")
+PERSONAL = {}           # theme key: {"file", "position", and for one that follows the sun "frames", "places"}
+_HEX = re.compile(r"#[0-9a-fA-F]{6}")
+_POS = re.compile(r"[a-z0-9%. ]{1,40}")
+
+
+def _frames(t: dict) -> dict:
+    """A theme's pictures through the day, or {} (then its one photo is used) if any is unusable."""
+    try:
+        frames = [(os.path.basename(str(f)), str(kind), float(x)) for f, kind, x in t["frames"]]
+        if len(frames) < 2 or not all(kind in ("rise", "set", "day", "night") and abs(x) <= 12
+                                      and os.path.isfile(os.path.join(PERSONAL_PHOTOS, f)) for f, kind, x in frames):
+            return {}
+        places = {str(z): (float(la), float(lo)) for z, (la, lo) in (t.get("places") or {}).items()
+                  if abs(float(la)) <= 90 and abs(float(lo)) <= 180}
+        return {"frames": frames, "places": places}
+    except Exception:
+        return {}
+
+
+def add_photo_theme(key: str, t: dict, **extra) -> None:
+    """Add a photo theme whose pictures are in PERSONAL_PHOTOS. Raises if it's malformed."""
+    if key in THEMES or key == CUSTOM or not re.fullmatch(r"[a-z0-9_]{1,40}", key):
+        return
+    fields = list(_p.__code__.co_varnames[:_p.__code__.co_argcount])
+    pals = {}
+    for mode in ("light", "dark"):
+        src = t[mode]
+        pal = _p(*(src[f] for f in fields))
+        pal["shade"] = src.get("shade", pal["fcast"])
+        if not all(_HEX.fullmatch(str(v)) for v in pal.values()):
+            raise ValueError(key)
+        pals[mode] = pal
+    photo = os.path.basename(str(t["photo"]))
+    if not os.path.isfile(os.path.join(PERSONAL_PHOTOS, photo)):
+        return
+    pos = str(t.get("position", "center")).lower()
+    THEMES[key] = {"name": str(t.get("name") or key)[:40], "photo": key, "personal": True, **extra, **pals}
+    PERSONAL[key] = {"file": photo, "position": pos if _POS.fullmatch(pos) else "center"}
+    if t.get("frames"):
+        PERSONAL[key].update(_frames(t))
+
+
+def _load_personal() -> None:
+    try:
+        with open(PERSONAL_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    for key, t in (data.items() if isinstance(data, dict) else ()):
+        try:
+            add_photo_theme(key, t)
+        except Exception:
+            continue
+
+
 CUSTOM = "custom"
+_load_personal()
 
 
 def photo(theme: str) -> str | None:
@@ -155,8 +252,11 @@ def palette(theme: str, night: bool) -> dict | None:
 def colors(theme: str, night: bool) -> dict | None:
     """{config key: color} that the theme sets, for the current mode."""
     t = THEMES.get(theme)
-    if t is None:
-        return None
+    return None if t is None else colors_of(t, night)
+
+
+def colors_of(t: dict, night: bool) -> dict:
+    """The same from a theme's definition (a download's card, before it's here)."""
     out = {key: t["dark" if night else "light"][f] for f, key in FIELDS.items()}
     out["empty_color"] = t["light"]["empty"]
     out["empty_color_night"] = t["dark"]["empty"]
@@ -233,13 +333,71 @@ def _glow_stops(base, night, contrast):
 
 
 @lru_cache(maxsize=8192)
+def _srgb_to_lin(c):
+    c /= 255
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _lin_to_srgb(x):
+    x = max(0.0, min(1.0, x))
+    return round(255 * (12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055))
+
+
+@lru_cache(maxsize=512)
+def _oklab(h):
+    """OKLab (lightness, a, b) of a #rrggbb color: steps in it look even to the eye."""
+    r, g, b = (_srgb_to_lin(int(h[i:i + 2], 16)) for i in (1, 3, 5))
+    l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
+    m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
+    s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787046 * b) ** (1 / 3)
+    return (0.2104542553 * l + 0.7936177850 * m - 0.0040720329 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+
+
+def _from_oklab(L, a, b):
+    l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    return "#%02x%02x%02x" % (_lin_to_srgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+                              _lin_to_srgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+                              _lin_to_srgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s))
+
+
+@lru_cache(maxsize=256)
+def _glow_curve(base, night, contrast):
+    """The scale's three stops in OKLab, and where the base color sits along it: placed by
+    its lightness between the two ends, so each step changes lightness by the same amount
+    (the base no longer sits in the middle, where the halves changed at different speeds)."""
+    try:
+        lo, mid, hi = (_oklab(c) for c in _glow_stops(base, night, contrast))
+    except (ValueError, IndexError):
+        return None
+    span = hi[0] - lo[0]
+    at = (mid[0] - lo[0]) / span if abs(span) > 1e-6 else GLOW_MID
+    return lo, mid, hi, max(0.05, min(0.95, at))
+
+
+@lru_cache(maxsize=16384)
+def _glow_at(base, t, night, contrast):
+    curve = _glow_curve(base, night, contrast)
+    if curve is None:
+        return base
+    lo, mid, hi, at = curve
+    a, b, u = (lo, mid, t / at) if t <= at else (mid, hi, (t - at) / (1 - at))
+    return _from_oklab(*(x + (y - x) * u for x, y in zip(a, b)))
+
+
 def glow(base, t, night, contrast=GLOW_CONTRAST):
-    """The scale's color at t (0 = quietest, 1 = busiest)."""
-    lo, mid, hi = _glow_stops(base, bool(night), float(contrast))
+    """The scale's color at t (0 = quietest, 1 = busiest): one even fade from the low end
+    through the base color to the high end."""
     t = GLOW_FLOOR + (1 - GLOW_FLOOR) * max(0.0, min(1.0, t))
-    if t <= GLOW_MID:
-        return _mix_hex(lo, mid, t / GLOW_MID)
-    return _mix_hex(mid, hi, (t - GLOW_MID) / (1 - GLOW_MID))
+    return _glow_at(base, round(t, 3), bool(night), float(contrast))
+
+
+def glow_lut(base, night, contrast=GLOW_CONTRAST, inverted=False, n=65):
+    """The scale as n colors from quietest to busiest, for pages that color in JavaScript."""
+    return [glow(base, 1 - i / (n - 1) if inverted else i / (n - 1), night, contrast) for i in range(n)]
 
 
 def glow_ranker(values):
