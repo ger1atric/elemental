@@ -3372,9 +3372,10 @@ class HeatmapSettingsDialog(QDialog):
         sync_own = QLabel(tx("Sizes, touch and the position of Live Stats stay different on each device."))
         sync_note = QLabel()
 
-        def sync_says(*_a):
-            now = tuple(c.isChecked() for c in (self.chk_sync_records, self.chk_sync_settings, self.chk_sync_theme))
-            what, n = device_sync.status(any(now))
+        self._sync_gen = 0
+        self._sync_status_cache = None
+
+        def _apply_sync_note(now, what, n):
             if what == "on" and now != self._sync_was and any(a and not b for a, b in zip(now, self._sync_was)):
                 what = "waiting"
             if what == "media":         # the name of Anki's own switch, in Anki's language
@@ -3388,6 +3389,63 @@ class HeatmapSettingsDialog(QDialog):
                 "on": txn(n, "{n} other device has this on.", "{n} other devices have this on.") if n
                       else tx("On. No other device has this on yet."),
             }[what])
+
+        def sync_says(*_a):
+            now = tuple(c.isChecked() for c in (self.chk_sync_records, self.chk_sync_settings, self.chk_sync_theme))
+            self._sync_gen += 1
+            gen = self._sync_gen
+            if not any(now):
+                _apply_sync_note(now, "off", 0)
+                return
+            if self._sync_status_cache is not None:
+                _apply_sync_note(now, *self._sync_status_cache)
+                return
+            try:
+                if not mw.pm.sync_auth():
+                    self._sync_status_cache = ("account", 0)
+                    _apply_sync_note(now, "account", 0)
+                    return
+                if not mw.pm.media_syncing_enabled():
+                    self._sync_status_cache = ("media", 0)
+                    _apply_sync_note(now, "media", 0)
+                    return
+            except Exception:
+                pass
+            if now != self._sync_was and any(a and not b for a, b in zip(now, self._sync_was)):
+                _apply_sync_note(now, "waiting", 0)
+                return
+            # device_sync.status(True) scans collection.media/ for other devices' files;
+            # run it off the UI thread so opening Settings doesn't stall on large media folders.
+            sync_note.setText(tx("On."))
+
+            def _bg():
+                try:
+                    return device_sync.status(True)
+                except Exception:
+                    return None
+
+            def _done(fut):
+                try:
+                    res = fut.result()
+                except Exception:
+                    return
+                if res is None or gen != self._sync_gen:
+                    return
+                self._sync_status_cache = res
+                try:
+                    _apply_sync_note(now, *res)
+                except RuntimeError:
+                    pass
+
+            try:
+                try:
+                    mw.taskman.run_in_background(_bg, _done, uses_collection=False)
+                except TypeError:       # Anki before 2.1.45
+                    mw.taskman.run_in_background(_bg, _done)
+            except Exception:
+                res = device_sync.status(True)
+                self._sync_status_cache = res
+                _apply_sync_note(now, *res)
         for lab in (sync_own, sync_note):
             lab.setObjectName("hmPageSub")
             lab.setWordWrap(True)
