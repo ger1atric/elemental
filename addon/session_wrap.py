@@ -117,9 +117,24 @@ def _deck_id() -> int:
 # ──────────────────────────────────────────────────────────────
 # The numbers
 # ──────────────────────────────────────────────────────────────
+def _count_since(start: float) -> int | None:
+    """Cheap indexed upper bound on answers since start (epoch seconds), or None on error."""
+    try:
+        if not mw.col or not mw.col.db:
+            return None
+        n = mw.col.db.scalar("SELECT count() FROM revlog WHERE id >= ?", int(start * 1000))
+        return int(n or 0)
+    except Exception:
+        return None
+
+
 def summary(start: float, did: int = 0, day=None) -> dict | None:
     """The summary of everything answered since start (epoch seconds) on day (today when
     None), or None when that's fewer than MIN_CARDS answers."""
+    if day is None:
+        n = _count_since(start)
+        if n is not None and n < MIN_CARDS:
+            return None
     data = _collect(dv._today(dv._rollover())) if day is None else dv.collect(day)
     ans = [a for a in data["answers"] if a["rid"] >= start * 1000]
     if len(ans) < MIN_CARDS:
