@@ -12268,6 +12268,23 @@ _CONGRATS_JS = r"""(function (html, own) {
       s.textContent = old.textContent;
       old.parentNode.replaceChild(s, old);
     });
+    // Pick up any async session wrap that arrived before .congrats mounted #hm-wrap-slot.
+    var p = window.__hmWrapPending;
+    if (p) {
+      var slot = box.querySelector('#hm-wrap-slot');
+      if (slot && !slot.firstChild && (!slot.dataset.hmWrapGen || Number(slot.dataset.hmWrapGen) === p.gen)) {
+        window.__hmWrapPending = null;
+        slot.innerHTML = p.html;
+        var w = slot.querySelector('#hm-wrap');
+        if (w && p.fade) {
+          w.style.opacity = '0';
+          w.style.transition = 'opacity .18s ease';
+          requestAnimationFrame(function () {
+            requestAnimationFrame(function () { w.style.opacity = '1'; });
+          });
+        }
+      }
+    }
   }
   if (own) { mount(null); return; }     // Aether: our own page, Anki's message is hidden
   var msg = document.querySelector('.congrats');
@@ -12320,12 +12337,21 @@ def _calm_finished_html(cfg) -> str:
     if not filtered:
         info["done"], info["waiting"] = _cards_today(sql)
     # a filtered deck's cards go back to their own decks once answered: use the session just done
-    w = session_wrap.current(cfg) if filtered else session_wrap.today(ids)
+    if session_wrap.is_pending(cfg) and (filtered or not session_wrap.has_today_cache()):
+        session_wrap.on_ready(cfg, _refresh_congrats_if_open)
+        w = None
+    else:
+        w = session_wrap.current(cfg) if filtered else session_wrap.today(ids)
     details = ""
     if w and session_wrap.enabled(cfg):
         details = session_wrap.details_html(w, _is_dark_mode(), cfg.get("base_color", "#8e44ad"),
                                             bool(time_left._backdrop()), time_left._glass_opacity())
     return calm_home.finished_html(deck["name"], w, info, details)
+
+
+def _refresh_congrats_if_open() -> None:
+    if mw.state == "overview" and getattr(mw, "web", None) and _on_congrats(mw.web):
+        _congrats_heatmap(mw.web)
 
 
 def _congrats_heatmap(web):

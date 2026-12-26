@@ -20,6 +20,7 @@ import json
 import math
 import re
 import statistics
+import threading
 
 from aqt import mw
 from aqt.qt import QDialog, QVBoxLayout
@@ -137,6 +138,8 @@ def _totals(rows, firsts, ro, exclude_new) -> dict:
 
 
 _usual_cache = {}       # (collection, day start, decks, rollover, exclude_new, cards) -> _usual()
+_usual_lock = threading.Lock()
+_usual_inflight = {}    # key -> threading.Event for coalescing concurrent _usual_calc() calls
 
 
 def _usual(conn, start: int, deck_ids, ro, exclude_new, path=None) -> dict | None:
@@ -148,15 +151,35 @@ def _usual(conn, start: int, deck_ids, ro, exclude_new, path=None) -> dict | Non
                bool(exclude_new), conn.execute("SELECT count() FROM cards").fetchone()[0])
     except Exception:
         key = None
-    if key is not None and key in _usual_cache:
-        hit = _usual_cache[key]
-        return dict(hit) if hit else hit
-    out = _usual_calc(conn, start, deck_ids, ro, exclude_new)
-    if key is not None:
-        if len(_usual_cache) > 120:
-            _usual_cache.clear()
-        _usual_cache[key] = out
-    return out
+    if key is None:
+        out = _usual_calc(conn, start, deck_ids, ro, exclude_new)
+        return dict(out) if out else out
+    while True:
+        with _usual_lock:
+            if key in _usual_cache:
+                hit = _usual_cache[key]
+                return dict(hit) if hit else hit
+            ev = _usual_inflight.get(key)
+            if ev is None:
+                ev = threading.Event()
+                _usual_inflight[key] = ev
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            ev.wait(timeout=5.0)
+            continue
+        try:
+            out = _usual_calc(conn, start, deck_ids, ro, exclude_new)
+            with _usual_lock:
+                if len(_usual_cache) > 120:
+                    _usual_cache.clear()
+                _usual_cache[key] = out
+            return dict(out) if out else out
+        finally:
+            with _usual_lock:
+                _usual_inflight.pop(key, None)
+                ev.set()
 
 
 def _usual_calc(conn, start: int, deck_ids, ro, exclude_new) -> dict | None:
@@ -301,7 +324,6 @@ def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg, log_index=None) -> di
 
 def collect(d: datetime.date, deck_ids=None) -> dict:
     """Everything the page shows for day d (in the heatmap's deck scope)."""
-    from . import time_left  # noqa: F401
     return _collect_from(d, deck_ids, collect_snapshot())
 
 

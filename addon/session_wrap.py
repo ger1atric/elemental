@@ -26,8 +26,13 @@ import time
 
 from aqt import mw, gui_hooks
 
-from . import day_view as dv, lowpower
+from . import lowpower
 from . import estimator as E
+
+
+def _dv():
+    from . import day_view
+    return day_view
 
 from . import lang
 from .lang import num, tx, txn
@@ -47,10 +52,18 @@ _shown = None           # the summary whose buttons are on screen (what the clic
 _gen = 0                # monotonic guard against stale async results
 _pending = None         # {"gen", "day", "did", "path"} while computing asynchronously
 _awaiting_inject = None # generation waiting for #hm-wrap-slot to be populated
+_render_theme = None    # (gen, (night, accent, photo, glass)) captured inside _HomeDark
+_ready_cb = None        # (gen, fn) optional one-shot callback when async wrap finishes (Aether congrats)
 
-_INJECT_JS = r"""(function(html, fade){
+_INJECT_JS = r"""(function(html, fade, gen){
   var slot = document.getElementById('hm-wrap-slot');
-  if (!slot || slot.firstChild) return;
+  if (!slot) {
+    window.__hmWrapPending = {html: html, fade: fade, gen: gen};
+    return;
+  }
+  if (slot.firstChild) return;
+  if (slot.dataset.hmWrapGen && Number(slot.dataset.hmWrapGen) !== gen) return;
+  window.__hmWrapPending = null;
   slot.innerHTML = html;
   var w = slot.querySelector('#hm-wrap');
   if (w && fade) {
@@ -60,20 +73,21 @@ _INJECT_JS = r"""(function(html, fade){
       requestAnimationFrame(function(){ w.style.opacity = '1'; });
     });
   }
-})(%s, %s);"""
+})(%s, %s, %d);"""
 
 
 def setup(get_config) -> None:
     global _get_config
     _get_config = get_config
     # before the new screen is drawn, so the overview already has the summary (or its slot)
-    gui_hooks.state_will_change.append(_on_state)
-    gui_hooks.profile_will_close.append(_reset)
-    try:
-        gui_hooks.webview_did_inject_style_into_page.remove(_on_page_injected)
-    except Exception:
-        pass
-    gui_hooks.webview_did_inject_style_into_page.append(_on_page_injected)
+    for hook, fn in ((gui_hooks.state_will_change, _on_state),
+                     (gui_hooks.profile_will_close, _reset),
+                     (gui_hooks.webview_did_inject_style_into_page, _on_page_injected)):
+        try:
+            hook.remove(fn)
+        except Exception:
+            pass
+        hook.append(fn)
 
 
 def enabled(cfg: dict) -> bool:
@@ -81,19 +95,20 @@ def enabled(cfg: dict) -> bool:
 
 
 def _reset() -> None:
-    global _start, _wrap, _closed, _data, _shown, _gen, _pending, _awaiting_inject
+    global _start, _wrap, _closed, _data, _shown, _gen, _pending, _awaiting_inject, _render_theme, _ready_cb
     _gen += 1
     _start, _wrap, _closed, _data, _shown = None, None, False, {}, None
-    _pending, _awaiting_inject = None, None
+    _pending, _awaiting_inject, _render_theme, _ready_cb = None, None, None, None
 
 
 def _on_state(new_state: str, old_state: str) -> None:
-    global _start, _wrap, _closed, _gen, _pending, _awaiting_inject
+    global _start, _wrap, _closed, _gen, _pending, _awaiting_inject, _render_theme, _ready_cb
     try:
         if new_state == "review" and old_state != "review":
             _gen += 1
             _start = (time.time(), _deck_id())
             _wrap, _closed, _pending, _awaiting_inject = None, False, None, None
+            _render_theme, _ready_cb = None, None
             if enabled(_get_config()):
                 mw.progress.timer(3000, _get_ready, False)
         elif old_state == "review" and new_state != "review" and _start:
@@ -101,10 +116,11 @@ def _on_state(new_state: str, old_state: str) -> None:
             _start = None
             _gen += 1
             _wrap, _pending, _awaiting_inject = None, None, None
-            if enabled(_get_config()):
+            _render_theme, _ready_cb = None, None
+            if new_state in ("overview", "deckBrowser") and enabled(_get_config()):
                 _start_async(start, did)
         elif old_state == "overview" and new_state != "overview":
-            _awaiting_inject = None
+            _awaiting_inject, _render_theme, _ready_cb = None, None, None
     except Exception:
         import traceback
         traceback.print_exc()
@@ -115,25 +131,27 @@ def _on_page_injected(web) -> None:
     try:
         if web is not mw.web or mw.state != "overview" or _awaiting_inject is None:
             return
-        if _awaiting_inject != _gen:
+        gen = _awaiting_inject
+        if gen != _gen:
             _awaiting_inject = None
             return
         w = current(_get_config())
         if w:
             _awaiting_inject = None
-            _inject(w)
+            _inject(w, gen)
     except Exception:
         pass
 
 
 def _start_async(start: float, did: int) -> None:
     """Kick off session wrap calculation off the main thread after the cheap pre-check."""
-    global _pending
-    if not mw.col:
+    global _pending, _awaiting_inject
+    if not mw.col or not mw.col.db:
         return
     n = _count_since(start)
     if n is not None and n < MIN_CARDS:
         return
+    dv = _dv()
     if hasattr(dv, "_ensure_setup"):
         dv._ensure_setup()
     snap = dv.collect_snapshot()
@@ -150,11 +168,13 @@ def _start_async(start: float, did: int) -> None:
             ans = [a for a in cached["answers"] if a["rid"] >= start * 1000]
             if len(ans) < MIN_CARDS:
                 return rev_key, cached, None
-            conn = E.connect(path)
-            try:
-                return rev_key, cached, _summarize(ans, cached, did, conn=conn)
-            finally:
-                conn.close()
+            if any(a["ease"] == 1 for a in ans):
+                conn = E.connect(path)
+                try:
+                    return rev_key, cached, _summarize(ans, cached, did, conn=conn)
+                finally:
+                    conn.close()
+            return rev_key, cached, _summarize(ans, cached, did, conn=None)
         conn = E.connect(path)
         try:
             data = dv._collect_from(day, None, snap, conn=conn)
@@ -166,35 +186,71 @@ def _start_async(start: float, did: int) -> None:
             conn.close()
 
     def done(fut):
-        global _pending, _data, _wrap
+        global _pending, _data, _wrap, _awaiting_inject, _ready_cb
+        cb = None
+        if _ready_cb is not None and _ready_cb[0] == gen:
+            cb = _ready_cb[1]
+            _ready_cb = None
         if _pending is not None and _pending["gen"] == gen:
             _pending = None
-        try:
-            rkey, data, w = fut.result()
-        except Exception:
-            import traceback
-            traceback.print_exc()
-            return
+        exc = fut.exception()
         if gen != _gen:
             return
+        if exc is not None:
+            if _awaiting_inject == gen:
+                _awaiting_inject = None
+            import traceback
+            traceback.print_exception(type(exc), exc, exc.__traceback__)
+            return
+        rkey, data, w = fut.result()
         if not mw.col or mw.col.path != path:
+            if _awaiting_inject == gen:
+                _awaiting_inject = None
             return
         if _closed or not enabled(_get_config()):
+            if _awaiting_inject == gen:
+                _awaiting_inject = None
             return
         if rkey is not None and data is not None:
             _data = {"key": rkey, "data": data}
         if w is None:
+            if _awaiting_inject == gen:
+                _awaiting_inject = None
+            if cb is not None and mw.state == "overview":
+                try:
+                    cb()
+                except Exception:
+                    import traceback
+                    traceback.print_exc()
             return
         if w["day"] != dv._today(dv._rollover()).isoformat():
+            if _awaiting_inject == gen:
+                _awaiting_inject = None
             return
         _wrap = w
+        if cb is not None and mw.state == "overview":
+            if _awaiting_inject == gen:
+                _awaiting_inject = None
+            try:
+                cb()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            return
         if _awaiting_inject == gen and mw.state == "overview" and (not w["did"] or w["did"] == _deck_id()):
-            _inject(w)
+            _inject(w, gen)
 
     try:
-        mw.taskman.run_in_background(work, done, uses_collection=False)
-    except TypeError:       # Anki before 2.1.45
-        mw.taskman.run_in_background(work, done)
+        try:
+            mw.taskman.run_in_background(work, done, uses_collection=False)
+        except TypeError:       # Anki before 2.1.45
+            mw.taskman.run_in_background(work, done)
+    except Exception:
+        if _pending is not None and _pending["gen"] == gen:
+            _pending = None
+        if _awaiting_inject == gen:
+            _awaiting_inject = None
+        raise
 
 
 def _get_ready() -> None:
@@ -203,6 +259,7 @@ def _get_ready() -> None:
     try:
         if mw.state != "review" or not mw.col:
             return
+        dv = _dv()
         path, ro = mw.col.path, dv._rollover()
         start = dv._day_start(dv._today(ro), ro)
         no_new = bool(_get_config().get("exclude_new_cards_from_retention", False))
@@ -251,6 +308,7 @@ def summary(start: float, did: int = 0, day=None) -> dict | None:
         n = _count_since(start)
         if n is not None and n < MIN_CARDS:
             return None
+    dv = _dv()
     data = _collect(dv._today(dv._rollover())) if day is None else dv.collect(day)
     ans = [a for a in data["answers"] if a["rid"] >= start * 1000]
     if len(ans) < MIN_CARDS:
@@ -261,16 +319,33 @@ def summary(start: float, did: int = 0, day=None) -> dict | None:
 def _collect(day) -> dict:
     """The day's answers, read once: leaving review for a finished deck needs them twice."""
     global _data
-    key = (day, mw.col.path) + tuple(mw.col.db.first("SELECT max(id), count() FROM revlog"))
-    if _data.get("key") != key:
-        _data = {"key": key, "data": dv.collect(day)}
+    rev_row = mw.col.db.first("SELECT max(id), count() FROM revlog")
+    key = (day, mw.col.path) + tuple(rev_row) if rev_row else None
+    if key is None or _data.get("key") != key:
+        _data = {"key": key, "data": _dv().collect(day)}
     return _data["data"]
+
+
+def has_today_cache() -> bool:
+    """True if today's answers are already cached for the current collection/revlog state."""
+    try:
+        if not mw.col or not mw.col.db:
+            return False
+        dv = _dv()
+        day = dv._today(dv._rollover())
+        rev_row = mw.col.db.first("SELECT max(id), count() FROM revlog")
+        if not rev_row:
+            return False
+        return _data.get("key") == (day, mw.col.path) + tuple(rev_row)
+    except Exception:
+        return False
 
 
 def today(deck_ids) -> dict | None:
     """The summary of everything answered today in these decks (None: nothing yet). Time and
     retention follow the heatmap's rules, since the heatmap is on the same screen: long idle
     answers left out of the time, relearning answers counted in the retention."""
+    dv = _dv()
     data = _collect(dv._today(dv._rollover()))
     ids = {int(d) for d in deck_ids}
     ans = [a for a in data["answers"] if a["did"] in ids]
@@ -312,7 +387,7 @@ def _summarize(ans: list, data: dict, did: int = 0, conn=None) -> dict:
 
 def weaker_areas(ans: list, cfg: dict, decks: dict) -> list:
     """[{label, sub, rev, pass}], lowest retention first, among topics with TOPIC_MIN+ reviews."""
-    _mode, keys = dv._topic_keys(ans, cfg, decks)
+    _mode, keys = _dv()._topic_keys(ans, cfg, decks)
     groups = {}
     for a, ks in zip(ans, keys):
         if a["type"] != 1:
@@ -362,6 +437,7 @@ def current(cfg: dict) -> dict | None:
     """The summary to show on this deck's screen now, or None."""
     if not enabled(cfg) or _closed or not _wrap:
         return None
+    dv = _dv()
     if _wrap["day"] != dv._today(dv._rollover()).isoformat():
         return None
     if _wrap["did"] and _wrap["did"] != _deck_id():
@@ -370,6 +446,7 @@ def current(cfg: dict) -> dict | None:
 
 
 def _css(night: bool, accent: str, photo: bool, glass: float) -> str:
+    dv = _dv()
     ink, panel, _ = dv.theme(night, accent, {"url": ""} if photo else None, glass)
     line = ink["line"]
     bad = dv._ease_colors(night)[1]
@@ -413,6 +490,7 @@ def _css(night: bool, accent: str, photo: bool, glass: float) -> str:
 
 def panel_html(w: dict, night: bool, accent: str, photo: bool, glass: float) -> str:
     from . import review_pill
+    dv = _dv()
     css = _css(night, accent, photo, glass)
     when = f"{dv._clock(w['t0'])} – {dv._clock(w['t1'])}"
 
@@ -492,11 +570,35 @@ def _is_pending(cfg: dict) -> bool:
         return False
     if _pending["gen"] != _gen:
         return False
+    dv = _dv()
     if _pending["day"] != dv._today(dv._rollover()).isoformat():
         return False
     if _pending["did"] and _pending["did"] != _deck_id():
         return False
     return True
+
+
+def is_pending(cfg: dict) -> bool:
+    """True while an async session wrap matching the current screen/deck/day is in flight."""
+    return _is_pending(cfg)
+
+
+def on_ready(cfg: dict, fn) -> bool:
+    """Register a one-shot main-thread callback for when the pending wrap finishes."""
+    global _ready_cb
+    if not _is_pending(cfg):
+        return False
+    _ready_cb = (_pending["gen"], fn)
+    return True
+
+
+def _capture_theme(gen: int) -> tuple:
+    from . import time_left
+    theme = (time_left._is_night(), time_left._new_color(),
+             bool(time_left._backdrop()), time_left._glass_opacity())
+    global _render_theme
+    _render_theme = (gen, theme)
+    return theme
 
 
 def _fade_ok() -> bool:
@@ -507,30 +609,35 @@ def _fade_ok() -> bool:
         return False
 
 
-def _inject(w: dict) -> None:
+def _inject(w: dict, gen: int | None = None) -> None:
     if not getattr(mw, "web", None):
         return
-    from . import time_left
+    if gen is None:
+        gen = _gen
     try:
-        markup = panel_html(w, time_left._is_night(), time_left._new_color(),
-                            bool(time_left._backdrop()), time_left._glass_opacity())
+        if _render_theme is not None and _render_theme[0] == gen:
+            night, accent, photo, glass = _render_theme[1]
+        else:
+            from . import time_left
+            night, accent, photo, glass = (time_left._is_night(), time_left._new_color(),
+                                           bool(time_left._backdrop()), time_left._glass_opacity())
+        markup = panel_html(w, night, accent, photo, glass)
     except Exception:
         import traceback
         traceback.print_exc()
         return
-    mw.web.eval(_INJECT_JS % (json.dumps(markup), "true" if _fade_ok() else "false"))
+    mw.web.eval(_INJECT_JS % (json.dumps(markup), "true" if _fade_ok() else "false", int(gen)))
 
 
 def html_for_screen(cfg: dict) -> str:
     """The panel for the deck screen now, an empty slot while loading asynchronously, or ""."""
-    global _awaiting_inject
+    global _awaiting_inject, _render_theme
     w = current(cfg)
     if w:
         _awaiting_inject = None
-        from . import time_left
         try:
-            markup = panel_html(w, time_left._is_night(), time_left._new_color(),
-                                bool(time_left._backdrop()), time_left._glass_opacity())
+            night, accent, photo, glass = _capture_theme(_gen)
+            markup = panel_html(w, night, accent, photo, glass)
             return f'<div id="hm-wrap-slot">{markup}</div>'
         except Exception:
             import traceback
@@ -538,8 +645,13 @@ def html_for_screen(cfg: dict) -> str:
             return ""
     if _is_pending(cfg):
         _awaiting_inject = _pending["gen"]
-        return '<div id="hm-wrap-slot"></div>'
+        try:
+            _capture_theme(_awaiting_inject)
+        except Exception:
+            _render_theme = None
+        return f'<div id="hm-wrap-slot" data-hm-wrap-gen="{_awaiting_inject}"></div>'
     _awaiting_inject = None
+    _render_theme = None
     return ""
 
 
@@ -553,7 +665,7 @@ def _browse(cids, label: str, focus=None) -> None:
 
 def on_msg(cmd: str) -> bool:
     """heatmap:wrap:… from the panel; True when handled."""
-    global _closed, _gen, _pending, _awaiting_inject
+    global _closed, _gen, _pending, _awaiting_inject, _render_theme, _ready_cb
     if not cmd.startswith("heatmap:wrap:"):
         return False
     what = cmd[len("heatmap:wrap:"):]
@@ -563,6 +675,8 @@ def on_msg(cmd: str) -> bool:
         _gen += 1
         _pending = None
         _awaiting_inject = None
+        _render_theme = None
+        _ready_cb = None
     elif what == "missed":
         _browse(w.get("missed"), tx("Missed today") if "ret_day" in w else tx("Missed this session"))
     elif what == "forgot":
@@ -571,5 +685,6 @@ def on_msg(cmd: str) -> bool:
         cid = int(what[len("card:"):])
         _browse([c for _l, c, _t in w.get("forgot") or ()] or [cid], tx("Often forgotten"), cid)
     elif what == "details":
+        dv = _dv()
         dv.show(w.get("day") or dv._today(dv._rollover()).isoformat())
     return True
