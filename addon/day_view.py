@@ -278,14 +278,16 @@ def _topics(ans: list, cfg: dict, decks: dict) -> dict | None:
             "covered": sum(1 for ks in keys if ks), "untagged_new": new_total - new_tagged}
 
 
-def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg) -> dict:
+def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg, log_index=None) -> dict:
     """{answer id: focus x (None = lookup)} for the day, from the Time Left model."""
     from . import focus_log
     model_today = datetime.date.fromtimestamp(m.cutoff - 86400)
     if d >= model_today:
         if d != model_today:
             return {}
-        rows = E.today_focus(m, conn, m.cutoff, focus_log.today_index(),
+        if log_index is None:
+            log_index = focus_log.today_index()
+        rows = E.today_focus(m, conn, m.cutoff, log_index,
                              bool(cfg.get("focus_away_is_lookup")), bool(cfg.get("focus_reading_counts")))
         return {rid: x for rid, x, _ in rows}
     out = {}
@@ -299,16 +301,41 @@ def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg) -> dict:
 
 def collect(d: datetime.date, deck_ids=None) -> dict:
     """Everything the page shows for day d (in the heatmap's deck scope)."""
-    from . import time_left
-    cfg = _get_config()
+    from . import time_left  # noqa: F401
+    return _collect_from(d, deck_ids, collect_snapshot())
+
+
+def collect_snapshot() -> dict:
+    """Capture main-thread-only inputs so _collect_from() can run off the main thread."""
+    from . import focus_log, time_left
+    cfg = dict(_get_config())
     ro = _rollover()
-    start = _day_start(d, ro)
-    end = _day_start(d + datetime.timedelta(days=1), ro)
-    exclude_new = bool(cfg.get("exclude_new_cards_from_retention", False))
+    path = mw.col.path
     m = time_left._get_model() if time_left.enabled() else None
     if m is not None and not m.mu:
         m = None
-    conn = E.connect(mw.col.path)
+    return {
+        "cfg": cfg,
+        "ro": ro,
+        "path": path,
+        "model": m,
+        "log_index": focus_log.today_index() if m is not None else {},
+    }
+
+
+def _collect_from(d: datetime.date, deck_ids, snap: dict, conn=None) -> dict:
+    """Read-only collection pass for day d using a main-thread snapshot."""
+    cfg = snap["cfg"]
+    ro = snap["ro"]
+    path = snap["path"]
+    m = snap["model"]
+    log_index = snap["log_index"]
+    start = _day_start(d, ro)
+    end = _day_start(d + datetime.timedelta(days=1), ro)
+    exclude_new = bool(cfg.get("exclude_new_cards_from_retention", False))
+    own = conn is None
+    if own:
+        conn = E.connect(path)
     try:
         rows = conn.execute(
             "SELECT r.id, r.cid, r.ease, r.time, r.type, r.lastIvl, c.did, n.sfld, n.flds, n.tags "
@@ -317,10 +344,11 @@ def collect(d: datetime.date, deck_ids=None) -> dict:
             (start * 1000, end * 1000)).fetchall()
         decks = {int(i): str(n).replace("\x1f", "::") for i, n in conn.execute("SELECT id, name FROM decks")}
         firsts = _firsts(conn, {r[1] for r in rows}) if rows else {}
-        usual = _usual(conn, start, deck_ids, ro, exclude_new)
-        focus = _focus_lookup(m, d, ro, conn, cfg) if m is not None and rows else {}
+        usual = _usual(conn, start, deck_ids, ro, exclude_new, path=path)
+        focus = _focus_lookup(m, d, ro, conn, cfg, log_index=log_index) if m is not None and rows else {}
     finally:
-        conn.close()
+        if own:
+            conn.close()
 
     ans = []
     for rid, cid, ease, ms, rtype, last_ivl, did, sfld, flds, tags in rows:
