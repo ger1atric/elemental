@@ -3717,9 +3717,10 @@ class HeatmapSettingsDialog(QDialog):
         self.setStyleSheet(_settings_css(night))
         # The Time & focus preview takes the theme, photo and glass from other pages: redraw it on the way back
         self.nav.currentItemChanged.connect(lambda *_a: self.time_preview.refresh())
+        # Pages mount on demand in _on_nav() / _on_search() rather than churning the UI thread
+        # for ~600 ms right after Settings opens.
         last = min(max(0, HeatmapSettingsDialog._last_page), len(self._pages) - 1)
         self.nav.setCurrentItem(self._pages[last][0])
-        self._mounter.start()
 
     def _populate_page(self, n):
         """Build lazy page content (e.g. Version history, AnKing, AI card) on first show or search."""
@@ -6232,8 +6233,9 @@ class HeatmapSettingsDialog(QDialog):
         self.focus_lookup_key.setMaximumWidth(120)
         self.focus_lookup_key.setToolTip(tx("Press it during review to leave that card out of the focus score."))
         sf.addRow(tx("Leave a card out of focus:"), self.focus_lookup_key)
-        key_taken = QLabel(tx("Anki already uses this key."))
+        key_taken = QLabel(tx("Anki already uses this key."), focus_card)
         key_taken.setStyleSheet("color: #d1383d;")
+        key_taken.hide()
         sf.addRow("", key_taken)
         # Keys a review-screen shortcut can't share: Anki's menus (F is Create Filtered
         # Deck) and its reviewer keys. Two shortcuts on one key both stop working.
@@ -6251,7 +6253,7 @@ class HeatmapSettingsDialog(QDialog):
                     pass
             key_taken.setVisible(bool(k) and k in taken)
         self.focus_lookup_key.keySequenceChanged.connect(lambda _s: check_key())
-        check_key()
+        _when_first_shown(self.focus_lookup_key, check_key)
         self.time_show_as = self._show_as_combo()
         tf = QFormLayout()
         tf.addRow(tx("Show today's time as:"), self.time_show_as)

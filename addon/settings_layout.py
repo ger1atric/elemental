@@ -9,7 +9,7 @@ import re
 
 from aqt.qt import (QAbstractButton, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QEvent, QFormLayout,
                     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QIcon, QLabel, QLayout, QLineEdit, QObject,
-                    QPushButton, QScrollArea, QSize, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget, Qt)
+                    QPixmap, QPushButton, QScrollArea, QSize, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget, Qt)
 
 from . import lang
 from .lang import num, tx, txn
@@ -46,6 +46,8 @@ ICONS = {
 
 
 _made = set()         # icon files known to be there
+_nav_icons = {}       # (name, color, on_color) -> QIcon
+_pix_cache = {}       # (name, color, width, px) -> QPixmap
 
 
 def _svg(name, color, width=1.8):
@@ -69,13 +71,30 @@ def icon_path(name, color, width=1.8):
 
 def nav_icon(name, color, on_color):
     """A sidebar icon: gray, and in the accent color on the page you're on."""
+    key = (name, color, on_color)
+    cached = _nav_icons.get(key)
+    if cached is not None:
+        return cached
     ic = QIcon()
     try:
         ic.addFile(_svg(name, color), QSize(16, 16), QIcon.Mode.Normal)
         ic.addFile(_svg(name, on_color), QSize(16, 16), QIcon.Mode.Selected)
     except Exception:
         pass
+    _nav_icons[key] = ic
     return ic
+
+
+def icon_pixmap(name, color, px, width=1.8):
+    """Cached QPixmap rendered from a sidebar/row SVG icon."""
+    key = (name, color, width, px)
+    cached = _pix_cache.get(key)
+    if cached is not None:
+        return cached
+    p = icon_path(name, color, width)
+    pm = QIcon(p).pixmap(px, px) if p else QPixmap()
+    _pix_cache[key] = pm
+    return pm
 
 
 def check_box_icons(night, accent):
@@ -768,9 +787,9 @@ class FeatureRow(QFrame):
         ic.setObjectName("hmFeatIcon")
         ic.setFixedSize(30, 30)
         ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        p = icon_path(icon, colors["sub2"])
-        if p:
-            ic.setPixmap(QIcon(p).pixmap(16, 16))
+        pm = icon_pixmap(icon, colors["sub2"], 16)
+        if not pm.isNull():
+            ic.setPixmap(pm)
         h.addWidget(ic)
         txt = QVBoxLayout()
         txt.setSpacing(1)
@@ -791,9 +810,9 @@ class FeatureRow(QFrame):
             h.addWidget(px, 0, Qt.AlignmentFlag.AlignVCenter)
             self.proxy = px
         arrow = QLabel()
-        a = icon_path("chev", colors["faint"])
-        if a:
-            arrow.setPixmap(QIcon(a).pixmap(14, 14))
+        ap = icon_pixmap("chev", colors["faint"], 14)
+        if not ap.isNull():
+            arrow.setPixmap(ap)
         h.addWidget(arrow)
 
     def mouseReleaseEvent(self, e):
