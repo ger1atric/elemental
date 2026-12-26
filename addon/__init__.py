@@ -3041,7 +3041,6 @@ class HeatmapSettingsDialog(QDialog):
 
     def setup_ui(self):
         night = _is_dark_mode()
-        self.setStyleSheet(_settings_css(night))
 
         # The sections are built as before (same controls, same saving) and then
         # arranged into the sidebar's pages.
@@ -3538,6 +3537,9 @@ class HeatmapSettingsDialog(QDialog):
                     nxt.style().polish(nxt)
             except Exception:
                 traceback.print_exc()
+        # Apply the global stylesheet once after building and reparenting widgets (before
+        # mounting the initial page so _mount() measures spinboxes with the styled font).
+        self.setStyleSheet(_settings_css(night))
         # The Time & focus preview takes the theme, photo and glass from other pages: redraw it on the way back
         self.nav.currentItemChanged.connect(lambda *_a: self.time_preview.refresh())
         last = min(max(0, HeatmapSettingsDialog._last_page), len(self._pages) - 1)
