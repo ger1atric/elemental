@@ -3036,7 +3036,6 @@ class HeatmapSettingsDialog(QDialog):
         self.setWindowIcon(brand.icon(self.cfg.get("base_color", "#8e44ad"), _is_dark_mode()))
         self.color_btns = {}
         self.color_inputs = {}
-        self.deck_checkboxes = {}
         self._all_decks = None
         self.setup_ui()
 
@@ -3215,13 +3214,15 @@ class HeatmapSettingsDialog(QDialog):
         photo.layout().setContentsMargins(14, 10, 14, 10)
 
         # Decks & counting: every "which decks" choice in one place
-        def picker(checks, only):
-            pk = SL.DeckPicker(checks, only, {d: cb.text() for d, cb in checks.items()}, self)
+        def picker(names, selected, only):
+            pk = SL.DeckPicker(names, selected, only, self)
             pk.set_arrow(SL.icon_path("down", pal["sub"], 2.2))
             return pk
+        self.heatmap_deck_picker = picker(self._heatmap_deck_names, self._heatmap_deck_selected, self.chk_deck_filter)
+        self.retention_deck_picker = picker(self._heatmap_deck_names, self._retention_deck_selected, self.chk_retention_scope)
         deck_rows = QVBoxLayout()
-        for label, w in ((tx("Heatmap"), picker(self.deck_checkboxes, self.chk_deck_filter)),
-                         (tx("Retention"), picker(self.retention_deck_checkboxes, self.chk_retention_scope))):
+        for label, w in ((tx("Heatmap"), self.heatmap_deck_picker),
+                         (tx("Retention"), self.retention_deck_picker)):
             r = QHBoxLayout()
             r.addWidget(QLabel(label))
             r.addWidget(w)
@@ -4823,51 +4824,10 @@ class HeatmapSettingsDialog(QDialog):
         self.chk_deck_filter.setChecked(self.cfg.get("heatmap_deck_filter_enabled", False))
         filter_layout.addWidget(self.chk_deck_filter)
 
-        filter_layout.addWidget(QLabel(tx("Select decks to include:")))
-
-        # Deck list in scroll area
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMinimumHeight(120)
-        scroll.setMaximumHeight(150)
-        scroll_widget = QWidget()
-        self.deck_list_layout = QVBoxLayout()
-        self.deck_list_layout.setSpacing(2)
-
-        self.deck_checkboxes = {}
+        deck_names = {d_id: d_name for d_id, d_name, _is_filt in sorted(self._decks_list(), key=lambda d: d[1])}
         filtered_decks = set(self.cfg.get("heatmap_filtered_decks", []))
-
-        try:
-            for d_id, d_name, _is_filt in sorted(self._decks_list(), key=lambda d: d[1]):
-                chk = QCheckBox(d_name)
-                chk.setChecked(d_id in filtered_decks or len(filtered_decks) == 0)
-                self.deck_checkboxes[d_id] = chk
-                self.deck_list_layout.addWidget(chk)
-        except:
-            self.deck_list_layout.addWidget(QLabel(tx("Unable to load decks.")))
-
-        self.deck_list_layout.addStretch()
-        scroll_widget.setLayout(self.deck_list_layout)
-        scroll.setWidget(scroll_widget)
-        filter_layout.addWidget(scroll)
-
-        # Select All / Deselect All
-        btn_layout = QHBoxLayout()
-        select_all_btn = QPushButton(tx("Select all"))
-        select_all_btn.clicked.connect(lambda: self._set_all_deck_checks(True))
-        deselect_all_btn = QPushButton(tx("Deselect all"))
-        deselect_all_btn.clicked.connect(lambda: self._set_all_deck_checks(False))
-        btn_layout.addWidget(select_all_btn)
-        btn_layout.addWidget(deselect_all_btn)
-        btn_layout.addStretch()
-        filter_layout.addLayout(btn_layout)
-
-        self.chk_deck_filter.toggled.connect(scroll.setEnabled)
-        self.chk_deck_filter.toggled.connect(select_all_btn.setEnabled)
-        self.chk_deck_filter.toggled.connect(deselect_all_btn.setEnabled)
-        scroll.setEnabled(self.chk_deck_filter.isChecked())
-        select_all_btn.setEnabled(self.chk_deck_filter.isChecked())
-        deselect_all_btn.setEnabled(self.chk_deck_filter.isChecked())
+        self._heatmap_deck_names = deck_names
+        self._heatmap_deck_selected = set(deck_names) if not filtered_decks else (filtered_decks & set(deck_names))
 
         filter_group.setLayout(filter_layout)
         layout.addWidget(filter_group)
@@ -4884,49 +4844,8 @@ class HeatmapSettingsDialog(QDialog):
         self.chk_retention_scope.setChecked(self.cfg.get("retention_deck_scope_enabled", False))
         ret_scope_layout.addWidget(self.chk_retention_scope)
 
-        ret_scope_layout.addWidget(QLabel(tx("Retention is measured from these decks:")))
-
-        ret_scroll = QScrollArea()
-        ret_scroll.setWidgetResizable(True)
-        ret_scroll.setMinimumHeight(120)
-        ret_scroll.setMaximumHeight(150)
-        ret_scroll_widget = QWidget()
-        self.retention_deck_list_layout = QVBoxLayout()
-        self.retention_deck_list_layout.setSpacing(2)
-
-        self.retention_deck_checkboxes = {}
         scoped_decks = set(self.cfg.get("retention_scope_decks", []))
-
-        try:
-            for d_id, d_name, _is_filt in sorted(self._decks_list(), key=lambda d: d[1]):
-                chk = QCheckBox(d_name)
-                chk.setChecked(d_id in scoped_decks)
-                self.retention_deck_checkboxes[d_id] = chk
-                self.retention_deck_list_layout.addWidget(chk)
-        except:
-            self.retention_deck_list_layout.addWidget(QLabel(tx("Unable to load decks.")))
-
-        self.retention_deck_list_layout.addStretch()
-        ret_scroll_widget.setLayout(self.retention_deck_list_layout)
-        ret_scroll.setWidget(ret_scroll_widget)
-        ret_scope_layout.addWidget(ret_scroll)
-
-        ret_btn_layout = QHBoxLayout()
-        ret_select_all_btn = QPushButton(tx("Select all"))
-        ret_select_all_btn.clicked.connect(lambda: self._set_all_retention_deck_checks(True))
-        ret_deselect_all_btn = QPushButton(tx("Deselect all"))
-        ret_deselect_all_btn.clicked.connect(lambda: self._set_all_retention_deck_checks(False))
-        ret_btn_layout.addWidget(ret_select_all_btn)
-        ret_btn_layout.addWidget(ret_deselect_all_btn)
-        ret_btn_layout.addStretch()
-        ret_scope_layout.addLayout(ret_btn_layout)
-
-        def _toggle_ret_scope(on):
-            ret_scroll.setEnabled(on)
-            ret_select_all_btn.setEnabled(on)
-            ret_deselect_all_btn.setEnabled(on)
-        self.chk_retention_scope.toggled.connect(_toggle_ret_scope)
-        _toggle_ret_scope(self.chk_retention_scope.isChecked())
+        self._retention_deck_selected = scoped_decks & set(deck_names)
 
         ret_scope_group.setLayout(ret_scope_layout)
         layout.addWidget(ret_scope_group)
@@ -7234,14 +7153,14 @@ class HeatmapSettingsDialog(QDialog):
                                        self.chk_tag_dots.isChecked())
 
     def _set_all_deck_checks(self, checked):
-        """Set all deck checkboxes to checked or unchecked."""
-        for chk in self.deck_checkboxes.values():
-            chk.setChecked(checked)
+        """Set all deck selections to checked or unchecked."""
+        if hasattr(self, "heatmap_deck_picker"):
+            self.heatmap_deck_picker.set_all(checked)
 
     def _set_all_retention_deck_checks(self, checked):
-        """Set all retention-scope deck checkboxes to checked or unchecked."""
-        for chk in self.retention_deck_checkboxes.values():
-            chk.setChecked(checked)
+        """Set all retention-scope deck selections to checked or unchecked."""
+        if hasattr(self, "retention_deck_picker"):
+            self.retention_deck_picker.set_all(checked)
 
     def save(self):
         try:
@@ -7400,19 +7319,13 @@ class HeatmapSettingsDialog(QDialog):
         self.cfg['heatmap_deck_filter_enabled'] = self.chk_deck_filter.isChecked()
 
         # Save selected decks for filtering
-        selected_decks = []
-        for d_id, chk in self.deck_checkboxes.items():
-            if chk.isChecked():
-                selected_decks.append(d_id)
-        self.cfg['heatmap_filtered_decks'] = selected_decks
+        hm_sel = self.heatmap_deck_picker.selected()
+        self.cfg['heatmap_filtered_decks'] = [d_id for d_id in self.heatmap_deck_picker.names if d_id in hm_sel]
 
         # Save retention deck scope
         self.cfg['retention_deck_scope_enabled'] = self.chk_retention_scope.isChecked()
-        scoped_decks = []
-        for d_id, chk in self.retention_deck_checkboxes.items():
-            if chk.isChecked():
-                scoped_decks.append(d_id)
-        self.cfg['retention_scope_decks'] = scoped_decks
+        ret_sel = self.retention_deck_picker.selected()
+        self.cfg['retention_scope_decks'] = [d_id for d_id in self.retention_deck_picker.names if d_id in ret_sel]
 
         # Save FSRS simulation settings
         if getattr(self, "_fsrs_available", False):       # FSRS off in Anki: keep what was chosen

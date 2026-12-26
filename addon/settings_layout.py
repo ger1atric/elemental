@@ -536,18 +536,19 @@ def card(title, parts=()):
 
 class DeckPicker(QPushButton):
     """A button naming the decks a setting covers, opening a list to pick them from.
-    The deck checkboxes (and the switch for "only these decks") are the dialog's own, so saving
-    reads them as before."""
+    Selection is stored as a set of deck IDs; deck checkboxes are created lazily inside
+    _DeckPop on first open()."""
 
-    def __init__(self, checks, only=None, names=None, dlg=None):
+    def __init__(self, names, selected=None, only=None, dlg=None):
         super().__init__()
         self.setObjectName("hmPick")
         self.setAutoDefault(False)
-        self.checks, self.only, self.names = checks, only, names or {}
+        self.names = dict(names or {})
+        self._selected = {d for d in (selected or ()) if d in self.names}
+        self.checks = {}
+        self.only = only
         self._dlg, self._list = dlg, None
         self.clicked.connect(self.open)
-        for cb in checks.values():
-            cb.toggled.connect(self.refresh)
         if only is not None:
             only.setParent(self)
             only.hide()
@@ -556,10 +557,25 @@ class DeckPicker(QPushButton):
         self.setIconSize(QSize(11, 11))
         self.refresh()
 
+    def selected(self):
+        """Return a copy of the currently selected deck IDs."""
+        return set(self._selected)
+
+    def set_all(self, checked):
+        """Select or deselect all decks (works before and after _DeckPop is built)."""
+        checked = bool(checked)
+        self._selected = set(self.names) if checked else set()
+        if self._list is not None:
+            for cb in self.checks.values():
+                if cb.isChecked() != checked:
+                    cb.blockSignals(True)
+                    cb.setChecked(checked)
+                    cb.blockSignals(False)
+        self.refresh()
+
     @property
     def _pop(self):
-        """The list, made the first time it's opened (a row for every deck you have). Until then the
-        checkboxes stay on the page they were made for, which the dialog keeps (_old_tabs)."""
+        """The list, made the first time it's opened (a row and checkbox for every deck)."""
         if self._list is None:
             self._list = _DeckPop(self, self._dlg)
         return self._list
@@ -569,15 +585,16 @@ class DeckPicker(QPushButton):
             self.setIcon(QIcon(path))
 
     def refresh(self, *_a):
-        on = [d for d, cb in self.checks.items() if cb.isChecked()]
+        on = self._selected
         if self.only is not None and not self.only.isChecked():
             t = tx("All decks")
-        elif len(on) == len(self.checks) and self.checks:
+        elif len(on) == len(self.names) and self.names:
             t = tx("All decks")
         elif not on:
             t = tx("No decks")
         elif len(on) == 1:
-            t = self.names.get(on[0], "1 deck").split("::")[-1]
+            d = next(iter(on))
+            t = self.names.get(d, "1 deck").split("::")[-1]
         else:
             t = txn(len(on), "{n} deck", "{n} decks")
         self.setText(t)
@@ -592,6 +609,7 @@ class _DeckPop(QFrame):
         self.setObjectName("hmPop")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.picker = picker
+        self._bulk = False
         v = QVBoxLayout(self)
         v.setContentsMargins(8, 8, 8, 8)
         v.setSpacing(6)
@@ -632,15 +650,17 @@ class _DeckPop(QFrame):
         names = picker.names
         def natural(d):     # "2 HPI" before "10 GU"
             return [p.zfill(6) if p.isdigit() else p for p in re.split(r"(\d+)", names.get(d, "").lower())]
-        order = sorted(picker.checks, key=natural)
+        order = sorted(names, key=natural)
         self.rows = []
+        picker.checks = {}
         for d in order:
-            cb = picker.checks[d]
-            full = names.get(d, cb.text())
+            full = names[d]
             depth = full.count("::")
-            cb.setText(full.split("::")[-1])
+            cb = QCheckBox(full.split("::")[-1])
+            cb.setChecked(d in picker._selected)
             cb.setProperty("hmPlain", True)
             cb.setToolTip(full.replace("::", " › "))
+            picker.checks[d] = cb
             row = QWidget()
             h = QHBoxLayout(row)
             h.setContentsMargins(6 + depth * 16, 3, 6, 3)
@@ -648,6 +668,7 @@ class _DeckPop(QFrame):
             h.addStretch(1)
             self.list.addWidget(row)
             self.rows.append((full.lower(), row, cb, full))
+            cb.toggled.connect(lambda on, did=d: self._on_toggle(did, on))
             cb.clicked.connect(lambda on, f=full: self._cascade(f, on))
         self.list.addStretch(1)
         scroll.setWidget(body)
@@ -673,22 +694,40 @@ class _DeckPop(QFrame):
         if picker.only is not None:
             picker.only.toggled.connect(self._sync_enabled)
 
+    def _on_toggle(self, did, on):
+        if on:
+            self.picker._selected.add(did)
+        else:
+            self.picker._selected.discard(did)
+        if not self._bulk:
+            self.picker.refresh()
+
     def _sync_enabled(self, *_a):
         on = self.picker.only is None or self.picker.only.isChecked()
         self.scroll.setEnabled(on)
 
     def _cascade(self, full, on):
         pre = full + "::"
-        for _k, _row, cb, f in self.rows:
-            if f.startswith(pre) and cb.isChecked() != on:
-                cb.setChecked(on)
+        self._bulk = True
+        try:
+            for _k, _row, cb, f in self.rows:
+                if f.startswith(pre) and cb.isChecked() != on:
+                    cb.setChecked(on)
+        finally:
+            self._bulk = False
+        self.picker.refresh()
 
     def _all(self, on):
         if self.picker.only is not None and not self.picker.only.isChecked():
             self.picker.only.setChecked(True)
-        for _k, row, cb, _f in self.rows:
-            if not row.isHidden():
-                cb.setChecked(on)
+        self._bulk = True
+        try:
+            for _k, row, cb, _f in self.rows:
+                if not row.isHidden() and cb.isChecked() != on:
+                    cb.setChecked(on)
+        finally:
+            self._bulk = False
+        self.picker.refresh()
 
     def _filter(self, text):
         q = text.strip().lower()
