@@ -203,7 +203,7 @@ class Rows:
                 c.setProperty("hmUnit", True)
             if isinstance(c, QLineEdit) and c.maximumWidth() > 2000:
                 c.setMaximumWidth(260)
-            if isinstance(c, QComboBox) and c.sizeHint().width() > 300:
+            if isinstance(c, QComboBox) and (c.count() > 25 or c.sizeHint().width() > 300):
                 # long deck or tag names: a set width, the full name in the list
                 c.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
                 c.setMinimumContentsLength(22)

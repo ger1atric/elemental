@@ -3037,7 +3037,37 @@ class HeatmapSettingsDialog(QDialog):
         self.color_btns = {}
         self.color_inputs = {}
         self.deck_checkboxes = {}
+        self._all_decks = None
         self.setup_ui()
+
+    def _decks_list(self):
+        """Fetch the collection's decks once per dialog open as [(id, name, is_filtered), ...]."""
+        if self._all_decks is not None:
+            return self._all_decks
+        out = []
+        if mw.col:
+            decks = mw.col.decks
+            if hasattr(decks, "all"):
+                try:
+                    for d in decks.all():
+                        out.append((d["id"], d["name"], bool(d.get("dyn"))))
+                    self._all_decks = out
+                    return out
+                except Exception:
+                    out = []
+            try:
+                for d in decks.all_names_and_ids():
+                    did = d.id if hasattr(d, "id") else d["id"]
+                    name = d.name if hasattr(d, "name") else d["name"]
+                    try:
+                        filt = bool(decks.is_filtered(did))
+                    except Exception:
+                        filt = False
+                    out.append((did, name, filt))
+            except Exception:
+                out = []
+        self._all_decks = out
+        return out
 
     def setup_ui(self):
         night = _is_dark_mode()
@@ -4808,10 +4838,7 @@ class HeatmapSettingsDialog(QDialog):
         filtered_decks = set(self.cfg.get("heatmap_filtered_decks", []))
 
         try:
-            all_decks = mw.col.decks.all_names_and_ids()
-            for deck in sorted(all_decks, key=lambda d: d.name if hasattr(d, 'name') else d['name']):
-                d_id = deck.id if hasattr(deck, 'id') else deck['id']
-                d_name = deck.name if hasattr(deck, 'name') else deck['name']
+            for d_id, d_name, _is_filt in sorted(self._decks_list(), key=lambda d: d[1]):
                 chk = QCheckBox(d_name)
                 chk.setChecked(d_id in filtered_decks or len(filtered_decks) == 0)
                 self.deck_checkboxes[d_id] = chk
@@ -4871,10 +4898,7 @@ class HeatmapSettingsDialog(QDialog):
         scoped_decks = set(self.cfg.get("retention_scope_decks", []))
 
         try:
-            all_decks = mw.col.decks.all_names_and_ids()
-            for deck in sorted(all_decks, key=lambda d: d.name if hasattr(d, 'name') else d['name']):
-                d_id = deck.id if hasattr(deck, 'id') else deck['id']
-                d_name = deck.name if hasattr(deck, 'name') else deck['name']
+            for d_id, d_name, _is_filt in sorted(self._decks_list(), key=lambda d: d[1]):
                 chk = QCheckBox(d_name)
                 chk.setChecked(d_id in scoped_decks)
                 self.retention_deck_checkboxes[d_id] = chk
@@ -5438,11 +5462,15 @@ class HeatmapSettingsDialog(QDialog):
         self.journal_deck_combo = QComboBox()
         self.journal_deck_combo.addItem(tx("All decks"), 0)
         try:
-            for d in sorted(mw.col.decks.all_names_and_ids(), key=lambda d: d.name.lower()):
-                if not mw.col.decks.is_filtered(d.id):
-                    self.journal_deck_combo.addItem(d.name.replace("::", " › "), d.id)
+            for d_id, d_name, is_filt in sorted(self._decks_list(), key=lambda d: d[1].lower()):
+                if not is_filt:
+                    self.journal_deck_combo.addItem(d_name.replace("::", " › "), d_id)
         except Exception:
             pass
+        if self.journal_deck_combo.count() > 25:
+            self.journal_deck_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.journal_deck_combo.setMinimumContentsLength(22)
+            self.journal_deck_combo.setMaximumWidth(300)
         self.journal_deck_combo.setCurrentIndex(max(0, self.journal_deck_combo.findData(int(self.cfg.get("journal_deck", 0) or 0))))
         j_scope.addWidget(self.journal_deck_combo)
         j_scope.addStretch()
@@ -5904,9 +5932,8 @@ class HeatmapSettingsDialog(QDialog):
         deck_row.addWidget(QLabel(tx("Deck:")))
         self.fsrs_deck_combo = QComboBox()
         self.fsrs_deck_combo.addItem(tx("Most recent deck (auto)"), 0)
-        if mw.col:
-            for deck in sorted(mw.col.decks.all(), key=lambda d: d['name']):
-                self.fsrs_deck_combo.addItem(deck['name'], deck['id'])
+        for d_id, d_name, _is_filt in sorted(self._decks_list(), key=lambda d: d[1]):
+            self.fsrs_deck_combo.addItem(d_name, d_id)
         saved_deck = self.cfg.get("fsrs_forecast_deck", 0)
         for i in range(self.fsrs_deck_combo.count()):
             if self.fsrs_deck_combo.itemData(i) == saved_deck:
@@ -6208,15 +6235,19 @@ class HeatmapSettingsDialog(QDialog):
         group = _group("Topics")
         form = QFormLayout()
         # Tag folders with at least one level under them, as choices; any folder can be typed.
-        try:
-            tags = mw.col.tags.all() if mw.col else []
-        except Exception:
-            tags = []
-        self._day_tags = tags
+        self._day_tags = None
+
+        def _all_tags():
+            if self._day_tags is None:
+                try:
+                    self._day_tags = mw.col.tags.all() if mw.col else []
+                except Exception:
+                    self._day_tags = []
+            return self._day_tags
 
         def folders():
             out = set()
-            for t in tags:
+            for t in _all_tags():
                 parts = t.split("::")
                 for k in range(1, min(len(parts), 4)):
                     out.add("::".join(parts[:k]))
@@ -6260,6 +6291,7 @@ class HeatmapSettingsDialog(QDialog):
             if not prefix:
                 self.day_topic_example.setText(tx("Leave it blank to group AnKing cards by system, and other cards by subdeck."))
                 return
+            _all_tags()
             under = "::".join(prefix) + "::"
             for t in self._day_tags:
                 if not t.lower().startswith(under):
