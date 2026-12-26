@@ -617,26 +617,40 @@ def review_bar_base_js(color: str) -> str:
 # On the review page: sends the card's background colour as each card is drawn (and once more a
 # moment later, for styling that loads late). Asking from Python was too early for the first
 # card, whose page was still loading. The first answer always comes, even if empty.
-CARD_BG_WATCH = r"""<script>(function () {
-  var qa = document.getElementById('qa'), last = null, soon = 0, late = 0;
-  if (!qa || window.hmCardBg) return; window.hmCardBg = 1;
-  function none(c) { return !c || c === 'transparent' || /rgba\([^)]*,\s*0\)$/.test(c); }
-  function look() {
-    soon = 0;
-    if (!qa.childNodes.length) return;
-    var c = getComputedStyle(document.body).backgroundColor;
-    if (none(c)) c = getComputedStyle(document.documentElement).backgroundColor;
-    if (none(c)) c = '';
-    if (c !== last) { last = c; pycmd('heatmap:rvbase:' + c); }
-  }
-  function drawn() {
-    if (!soon) soon = setTimeout(look, 0);
-    clearTimeout(late); late = setTimeout(look, 300);
-  }
-  new MutationObserver(drawn).observe(qa, { childList: true });
-  new MutationObserver(drawn).observe(document.body, { attributes: true, attributeFilter: ['class'] });
-  drawn();
-})();</script>"""
+def card_bg_watch(tok=None) -> str:
+    t = "" if tok is None else str(int(tok))
+    return (
+        "<script>(function (tok) {\n"
+        "  var qa = document.getElementById('qa'), last = null, late = 0, giveup = 0;\n"
+        "  if (!qa) { try { pycmd('heatmap:rvbase:' + tok + ':'); } catch (e) {} return; }\n"
+        "  if (window.hmCardBg) { if (window.hmCardBgRefresh) window.hmCardBgRefresh(tok); return; }\n"
+        "  window.hmCardBg = 1;\n"
+        "  function none(c) { return !c || c === 'transparent' || /rgba\\([^)]*,\\s*0\\)$/.test(c); }\n"
+        "  function look() {\n"
+        "    if (!qa.childNodes.length) return;\n"
+        "    var c = document.body ? getComputedStyle(document.body).backgroundColor : '';\n"
+        "    if (none(c)) c = getComputedStyle(document.documentElement).backgroundColor;\n"
+        "    if (none(c)) c = '';\n"
+        "    if (c !== last) { last = c; clearTimeout(giveup); try { pycmd('heatmap:rvbase:' + tok + ':' + c); } catch (e) {} }\n"
+        "  }\n"
+        "  function armGiveup() {\n"
+        "    clearTimeout(giveup);\n"
+        "    giveup = setTimeout(function () { if (last === null) { try { pycmd('heatmap:rvbase:' + tok + ':'); } catch (e) {} } }, 1500);\n"
+        "  }\n"
+        "  function drawn() {\n"
+        "    look();\n"
+        "    clearTimeout(late); late = setTimeout(look, 300);\n"
+        "  }\n"
+        "  window.hmCardBgRefresh = function (t) { tok = t; last = null; armGiveup(); drawn(); };\n"
+        "  new MutationObserver(drawn).observe(qa, { childList: true });\n"
+        "  if (document.body) new MutationObserver(drawn).observe(document.body, { attributes: true, attributeFilter: ['class'] });\n"
+        "  armGiveup();\n"
+        "  drawn();\n"
+        "})(%s);</script>" % json.dumps(t)
+    )
+
+
+CARD_BG_WATCH = card_bg_watch()
 
 
 def toolbar_state_js(state: str, gone: bool = False, instant: bool = False) -> str:
