@@ -11281,7 +11281,11 @@ def on_msg(h, m, c):
         return True, None
     if m.startswith("heatmap:rvbase:"):     # the card's background colour, for the review bar
         try:
-            _calm_rv_base(m.split(":", 2)[2])
+            parts = m.split(":", 3)
+            if len(parts) == 4:
+                _calm_rv_base(parts[3], int(parts[2]) if parts[2] else None)
+            else:
+                _calm_rv_base(parts[2], None)
         except Exception:
             _log_exc()
         return True, None
@@ -11890,14 +11894,17 @@ def _calm_card_bg(web_content, context):
     try:
         from aqt.reviewer import Reviewer
         if isinstance(context, Reviewer) and calm_home.enabled(get_config()):
-            web_content.body += calm_home.CARD_BG_WATCH
-            if transitions.active():
-                transitions.hold("card colour")
+            tok = transitions.hold("card colour")
+            try:
+                web_content.body += calm_home.card_bg_watch(tok)
+            except Exception:
+                transitions.release("card colour", tok)
+                raise
     except Exception:
         _log_exc()
 
 
-def _calm_rv_base(color):
+def _calm_rv_base(color, tok=None):
     """The review page sent its card's background colour."""
     global _rv_base
     try:
@@ -11906,7 +11913,7 @@ def _calm_rv_base(color):
             if mw.state == "review":
                 mw.bottomWeb.eval(calm_home.review_bar_base_js(color))
     finally:
-        transitions.release("card colour")
+        transitions.release("card colour", tok)
 
 
 try: gui_hooks.webview_will_set_content.remove(_calm_card_bg)
@@ -11924,18 +11931,22 @@ def _calm_toolbar_state(new_state, old_state):
                 # crossfading: the bar changes at once and its new height is set under the picture
                 tb = mw.toolbar.web
                 tb.eval(calm_home.toolbar_state_js(new_state, gone, instant=True))
-                transitions.hold("toolbar")
+                tok = transitions.hold("toolbar")
 
                 def fit(h):
                     try:
-                        if h is not None:
+                        if h is not None and (int(h) > 0 or gone):
                             tb._onHeight(int(h))
                     finally:
-                        transitions.release("toolbar")
+                        transitions.release("toolbar", tok)
                 # as Anki's own fit: its page is stretched to the main view's height on resize
                 # (for its background image), so that stretch comes off before measuring
-                tb.eval('document.body.style.setProperty("min-height", "0px");')
-                tb.evalWithCallback("document.documentElement.offsetHeight", fit)
+                try:
+                    tb.eval('document.body && document.body.style.setProperty("min-height", "0px");')
+                    tb.evalWithCallback("document.documentElement.offsetHeight", fit)
+                except Exception:
+                    transitions.release("toolbar", tok)
+                    raise
                 return
             mw.toolbar.web.eval(calm_home.toolbar_state_js(new_state, gone, instant=touch.phone()))
             mw.toolbar.web.adjustHeightToFit()
