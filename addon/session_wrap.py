@@ -92,13 +92,17 @@ def _get_ready() -> None:
         no_new = bool(_get_config().get("exclude_new_cards_from_retention", False))
 
         def work():
-            conn = E.connect(path, fallback=False)      # never Anki's own connection off the main thread
+            conn = E.connect(path)      # uses AnkiReader fallback when Windows locks the db
             try:
                 dv._usual(conn, start, None, ro, no_new, path)
             finally:
                 conn.close()
 
-        mw.taskman.run_in_background(work, lambda fut: fut.exception(), uses_collection=False)
+        done = lambda fut: fut.exception()
+        try:
+            mw.taskman.run_in_background(work, done, uses_collection=False)
+        except TypeError:       # Anki before 2.1.45
+            mw.taskman.run_in_background(work, done)
     except Exception:
         pass
 
