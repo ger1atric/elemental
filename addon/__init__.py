@@ -27,8 +27,35 @@ except Exception:
 from . import themes, changelog, brand, startup_cache
 from . import photo_packs, pictures
 photo_packs.load()
-from . import mac_wallpapers
-mac_wallpapers.load()
+if sys.platform == "darwin":
+    from . import mac_wallpapers
+    mac_wallpapers.load()
+else:
+    class _NoMacWallpapers:
+        ON = False
+        state = {"key": None, "name": "", "s": "", "done": 0, "total": 0, "err": ""}
+
+        @staticmethod
+        def load():
+            pass
+
+        @staticmethod
+        def busy(key=None):
+            return False
+
+        @staticmethod
+        def ready(key=None):
+            return False
+
+        @staticmethod
+        def forget_error():
+            pass
+
+        @staticmethod
+        def listed():
+            return []
+
+    mac_wallpapers = _NoMacWallpapers
 
 
 def _log_exc():
@@ -197,8 +224,8 @@ def _try_feature(what, settings=None):
             except Exception:
                 pass
         try:
-            elemental_browser.update_menu()
-            elemental_browser.show(tour={"browser_tour": True, "browser_filter": "filter"}.get(what, False))
+            _eb_update_menu()
+            _eb().show(tour={"browser_tour": True, "browser_filter": "filter"}.get(what, False))
         except Exception:
             print(traceback.format_exc())
 
@@ -1482,7 +1509,7 @@ def _synced_show(items):
     if mw.state in ("deckBrowser", "overview"):
         _refresh_heatmap_screen()
     if kinds - {device_sync.RECORDS}:
-        elemental_browser.update_menu()
+        _eb_update_menu()
         background._redraw_toolbar()
         review_pill.refresh()
 
@@ -1527,15 +1554,154 @@ def _rotation_redraw():
 
 
 theme_rotation.setup(get_config, write_config, _rotation_redraw)
-from . import feedback
-from . import anking_style
 from . import forecast_band
-from . import day_view
-from . import exam_plan, exam_window, graph_marks
-from . import stats_view
 from . import moments
-from . import help_text
 from .icons import icon, CHEVRON_MASK
+
+_dv_mod = None
+_sv_mod = None
+_eb_mod = None
+_eb_action = None
+_AI_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_files", "ai")
+
+
+def _webview_available() -> bool:
+    try:
+        from aqt.webview import AnkiWebView
+        return AnkiWebView is not None
+    except ImportError:
+        return False
+
+
+def _day_view():
+    global _dv_mod
+    if _dv_mod is None:
+        from . import day_view as _m
+        _m.setup(get_config, _edit_day_note, write_config,
+                 lambda: _refresh_heatmap_screen() if mw.state in ("deckBrowser", "overview") else None)
+        _dv_mod = _m
+    return _dv_mod
+
+
+def _stats_view():
+    global _sv_mod
+    if _sv_mod is None:
+        from . import stats_view as _m
+        _m.setup(get_config, write_config)
+        _sv_mod = _m
+    return _sv_mod
+
+
+def _ai_search():
+    from . import ai_search as _m
+    if _m._get_config is None:
+        _m.setup(get_config, write_config)
+    return _m
+
+
+def _eb_enabled(cfg=None) -> bool:
+    try:
+        return bool((cfg if cfg is not None else get_config()).get("beta_elemental_browser", False))
+    except Exception:
+        return False
+
+
+def _eb_in_toolbar(cfg=None) -> bool:
+    try:
+        c = cfg if cfg is not None else get_config()
+        return _eb_enabled(c) and (touch.phone() or bool(c.get("eb_toolbar", False)))
+    except Exception:
+        return False
+
+
+def _eb():
+    global _eb_mod
+    if _eb_mod is None:
+        from . import elemental_browser as _m
+        _m.setup(get_config, write_config, THEME_FAMILIES, BROWSER_THEMES)
+        if _eb_action is not None:
+            _m._action = _eb_action
+        _eb_mod = _m
+    return _eb_mod
+
+
+def _eb_toolbar_links(links, toolbar) -> None:
+    if not _eb_in_toolbar():
+        return
+    try:
+        link = toolbar.create_link("elementalbrowse", "Elemental", lambda: _eb().show(),
+                                   tip=tx("Elemental Browser"), id="elementalbrowse")
+    except Exception:
+        return
+    at = next((i + 1 for i, l in enumerate(links) if 'id="browse"' in str(l)), len(links))
+    if touch.phone() and at and 'id="browse"' in str(links[at - 1]):
+        links[at - 1] = link
+    else:
+        links.insert(at, link)
+
+
+def _eb_install_menu() -> None:
+    global _eb_action
+    if _eb_action is None:
+        _eb_action = QAction(tx("Elemental Browser (beta)…"), mw)
+        qconnect(_eb_action.triggered, lambda: _eb().show())
+        mw.form.menuTools.addAction(_eb_action)
+        try:
+            gui_hooks.top_toolbar_did_init_links.remove(_eb_toolbar_links)
+        except (ValueError, AttributeError):
+            pass
+        try:
+            gui_hooks.top_toolbar_did_init_links.append(_eb_toolbar_links)
+        except AttributeError:
+            pass
+    _eb_update_menu()
+
+
+def _eb_update_menu() -> None:
+    if _eb_action is not None:
+        _eb_action.setVisible(_eb_enabled())
+    if not _eb_enabled() and _eb_mod is not None:
+        _eb_mod.close()
+
+
+_ai_sched_gen = 0
+
+
+def _ai_cancel_schedule() -> None:
+    global _ai_sched_gen
+    _ai_sched_gen += 1
+
+
+def _ai_maybe_schedule() -> None:
+    """Finish any pending AI removal or schedule background catch-up without importing
+    elemental_browser/ai_search on startup."""
+    global _ai_sched_gen
+    _ai_sched_gen += 1
+    gen = _ai_sched_gen
+    mod = sys.modules.get(__name__ + ".ai_search")
+    if mod is not None and mod._get_config is not None:
+        return      # ai_search._on_profile_open is already registered on profile_did_open
+    if os.path.exists(os.path.join(_AI_ROOT, ".remove")):
+        import shutil
+        shutil.rmtree(_AI_ROOT, ignore_errors=True)
+        return
+    if not (os.path.exists(os.path.join(_AI_ROOT, "installed.json"))
+            and os.path.isdir(os.path.join(_AI_ROOT, "lib"))):
+        return
+    if not _eb_enabled():
+        return
+
+    def _start_ai() -> None:
+        try:
+            if gen != _ai_sched_gen or mw.col is None or not _eb_enabled():
+                return
+            ai = _ai_search()
+            if ai.installed() and (ai._last_sync == 0.0 or ai._dirty):
+                ai.start_indexing()
+        except Exception:
+            _log_exc()
+
+    QTimer.singleShot(30_000, _start_ai)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -3505,6 +3671,7 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(sidebar)
         layout.addWidget(right, 1)
 
+        from . import help_text
         help_text.attach(self)
         # Putting a page in the window styles everything on it (half of the time this window took
         # to open): the page you see goes in now, the others one at a time once it's up (_mount).
@@ -3631,7 +3798,7 @@ class HeatmapSettingsDialog(QDialog):
     def _ai_card(self):
         """AI search on the Elemental Browser page: which model, and buttons to open the browser,
         replay its tour or remove the download."""
-        from . import ai_search
+        ai_search = _ai_search()
         g = _group("AI search")
         v = QVBoxLayout(g)
         r = QHBoxLayout()
@@ -3665,8 +3832,7 @@ class HeatmapSettingsDialog(QDialog):
         refresh()
 
         def browser(tour):
-            from . import elemental_browser
-            elemental_browser.show(tour=tour)
+            _eb().show(tour=tour)
 
         def remove():
             if askUser(tx("Remove AI search? This deletes its download and index. You can download it again later."),
@@ -3692,6 +3858,7 @@ class HeatmapSettingsDialog(QDialog):
         """AnKingOverhaul note types with notes; the AnKing Cards page only shows up when there are some."""
         if not hasattr(self, "_ak_found"):
             try:
+                from . import anking_style
                 ok = mw.col is not None and anking_style.available()
                 self._ak_found = anking_style.targets(mw.col) if ok else []
             except Exception:
@@ -3699,6 +3866,7 @@ class HeatmapSettingsDialog(QDialog):
         return self._ak_found
 
     def create_anking_page(self, night):
+        from . import anking_style
         card = QFrame()
         card.setObjectName("hmCard")
         v = QVBoxLayout(card)
@@ -3994,6 +4162,7 @@ class HeatmapSettingsDialog(QDialog):
         v.addLayout(send_row)
 
         def diag_text():
+            from . import feedback
             d = feedback.diagnostics(self.cfg, VERSION)
             on = [k.replace("_", " ") for k, val in d.pop("features").items() if val]
             others = d.pop("other_addons")
@@ -4029,6 +4198,7 @@ class HeatmapSettingsDialog(QDialog):
             self.fb_send.setEnabled(False)
             self.fb_status.setStyleSheet("color: gray;")
             self.fb_status.setText(tx("Sending…"))
+            from . import feedback
             diag = feedback.diagnostics(self.cfg, VERSION) if self.fb_diag.isChecked() else None
             feedback.send(self.fb_kind.currentData(), msg, self.fb_contact.text().strip(), diag, VERSION, sent)
 
@@ -6265,7 +6435,8 @@ class HeatmapSettingsDialog(QDialog):
                 parts = t.split("::")
                 if len(parts) >= len(prefix) + level and [p.lower() for p in parts[:len(prefix)]] == prefix:
                     sub = parts[len(prefix):len(prefix) + level]
-                    label = day_view._tidy(sub[-1]) + (f" ({day_view._tidy(sub[-2])})" if level > 1 else "")
+                    dv = _day_view()
+                    label = dv._tidy(sub[-1]) + (f" ({dv._tidy(sub[-2])})" if level > 1 else "")
                     self.day_topic_example.setText(tx("A topic would look like: {name}", name=label))
                     return
             self.day_topic_example.setText(tx("No tags go that deep under this folder."))
@@ -6870,17 +7041,17 @@ class HeatmapSettingsDialog(QDialog):
             beta_layout.addWidget(self.chk_eb_toolbar)
         # Tag suggestions in the card panel (ai_tagger.py): on/off, and the parent tag they come from
         self.chk_eb_tagger = QCheckBox(tx("Suggest tags"))
-        self.chk_eb_tagger.setChecked(elemental_browser.tagger_on(self.cfg))
+        self.chk_eb_tagger.setChecked(bool(self.cfg.get("eb_tagger")))
         beta_layout.addWidget(self.chk_eb_tagger)
         tag_row = QWidget()
         trl = QHBoxLayout(tag_row)
         trl.setContentsMargins(28, 0, 0, 0)
         trl.addWidget(QLabel(tx("Your tags:")))
-        cur_base = elemental_browser.tag_base_setting(self.cfg)
+        cur_base = str(self.cfg.get("eb_tag_base") or "").strip().strip(":")
 
         def parents():
             try:
-                out = elemental_browser.tag_parents(mw.col) if mw.col else []
+                out = _eb().tag_parents(mw.col) if mw.col else []
             except Exception:
                 out = []
             if cur_base and cur_base.lower() not in {x.lower() for x in out}:
@@ -7484,7 +7655,7 @@ class HeatmapSettingsDialog(QDialog):
         if share != self._sync_was:
             device_sync.switched()
         tag_colors.settings_changed()   # open browsers redraw with the new tag color choices
-        elemental_browser.update_menu()  # Tools → Elemental Browser shows only while it's on
+        _eb_update_menu()  # Tools → Elemental Browser shows only while it's on
         self.accept()
         if new_look:
             transitions.cover()         # another theme or photo: fade to it
@@ -8901,6 +9072,7 @@ def _exam_countdown(exam_days, today_str, ahead_days=14):
     new = ""
     if days and any(e.get("link") for e in exam_days[day_s]):      # with a plan (exam_window): today's new cards
         try:
+            from . import exam_plan
             left, done = exam_plan.left_today(mw.col, exam_days[day_s], today, exam_day.date())
             if left:
                 words = (txn(left, "{n} more new card today", "{n} more new cards today") if done else
@@ -9802,7 +9974,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                        ' onmouseenter="window.hmLogoTurn&&hmLogoTurn(this.querySelector(\'svg\'),') + _html.escape(brand.still_js(lowpower.motion(cfg))) + ')">'
                        + brand.svg(base_c, _bnight, 12, 'hm-stats-logo') + tx("STATS") + '</div>'
                        + '<script>' + brand.TURN_SCRIPT + '</script>'
-                       if stats_view.available() else "")
+                       if _webview_available() else "")
     graph_display_style = "display: block;" if show_graph else "display: none;"
     if is_extended_forecast:
         graph_x_labels = f'<div>{tx("30 DAYS AGO")}</div><div>{tx("TODAY")}</div><div>{tx("30 DAYS FROM NOW")}</div>'
@@ -10049,6 +10221,10 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         shadow_style = "0 4px 10px rgba(0,0,0,0.1)"
         night_shadow_style = "0 2px 5px rgba(0,0,0,0.5)"
 
+    _gm = None
+    if exam_marks:
+        from . import graph_marks as _gm
+
     style = f"""
     <style>
         :root {{ --bg-empty: {cfg["empty_color"]}; --txt: #24292e; --sub: #95a5a6; --border: #dfe6e9; }}
@@ -10179,7 +10355,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         #heatmap-touch {{ position: absolute; z-index: 1; left: 0; right: 0; top: -8px; bottom: -22px; cursor: crosshair; touch-action: pan-y; }}
         .gx-on #heatmap-touch {{ top: -32px; }}
         .graph-labels {{ display: flex; justify-content: space-between; font-size: 8px; color: var(--sub); font-weight: 700; margin-top: 4px; padding: 0 2px; opacity: 0.6; text-shadow: none; }}
-        {graph_marks.CSS}
+        #heatmap-legend.gx-under {{ margin: 10px 0 0; }}
+        {_gm.CSS if _gm else ''}
         {_narrow_css(hud_width)}
     </style>
     """
@@ -10270,7 +10447,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         </defs>
                         {svg_paths}
                     </svg>
-                    {graph_marks.HTML if exam_marks else ''}
+                    {_gm.HTML if _gm else ''}
                     <div id="heatmap-touch"></div>
                 </div>
                 <div class="graph-labels">{graph_x_labels}</div>
@@ -10278,7 +10455,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
             </div>
         </div>
 
-        <script>{lang.js(graph_marks.JS) if exam_marks else ''}</script>
+        <script>{lang.js(_gm.JS) if _gm else ''}</script>
         <script>
             (function() {{
                 window.initHeatmap = function() {{
@@ -11227,7 +11404,7 @@ def _render(deck_browser, content):
                     deck_name = mw.col.decks.current()["name"].split("::")[-1]
                 except Exception:
                     deck_name = ""
-                icons = calm_home.greet_icons(elemental_browser.in_toolbar(), _bar_extras, touch.phone()) if _calm_fold_bar(cfg) else ""
+                icons = calm_home.greet_icons(_eb_in_toolbar(cfg), _bar_extras, touch.phone()) if _calm_fold_bar(cfg) else ""
                 try:
                     hi = greetings.lines(cfg, left_n, done)
                 except Exception:
@@ -11317,7 +11494,7 @@ def on_msg(h, m, c):
         k = m.split(":", 2)[2]
         try:
             if k == "elemental":
-                elemental_browser.show()
+                _eb().show()
             else:
                 name = {"add": "onAddCard", "browse": "onBrowse", "stats": "onStats",
                         "sync": "on_sync_button_clicked"}.get(k)
@@ -11393,7 +11570,7 @@ def on_msg(h, m, c):
         return True, None
     if m.startswith("heatmap:note:"):
         date_str = m.split(":")[2]
-        if day_view.available() and _open_day_view(date_str):
+        if _webview_available() and _open_day_view(date_str):
             return True, None
         _edit_day_note(date_str)
         return True, None
@@ -11420,7 +11597,7 @@ def _open_day_view(date_str):
         if date_str > (datetime.datetime.now() - datetime.timedelta(hours=roll)).date().isoformat():
             return False
         deck_ids, scope = _heatmap_scope()
-        day_view.show(date_str, deck_ids, scope)
+        _day_view().show(date_str, deck_ids, scope)
         return True
     except Exception:
         _log_exc()
@@ -11443,29 +11620,30 @@ def _browse_day(date_str):
         deck_ids, _scope = _heatmap_scope()
         if deck_ids:
             query = f"did:{','.join(str(int(d)) for d in deck_ids)} {query}"
-        ids = mw.col.find_cards(query) if elemental_browser.enabled() else []
-        when = day_view.short_date(datetime.date.fromisoformat(date_str))
-        elemental_browser.open_cards(ids, tx("Due now") if n == 0 else tx("Due {date}", date=when) if n > 0 else tx("Studied on {date}", date=when),
-                                     query=query, ordered=False)
+        ids = mw.col.find_cards(query) if _eb_enabled() else []
+        when = _day_view().short_date(datetime.date.fromisoformat(date_str))
+        _eb().open_cards(ids, tx("Due now") if n == 0 else tx("Due {date}", date=when) if n > 0 else tx("Studied on {date}", date=when),
+                         query=query, ordered=False)
     except Exception:
         _log_exc()
 
 
 def _open_stats():
-    if mw.col is None or not stats_view.available():
+    if mw.col is None or not _webview_available():
         return
     try:
         deck_ids, scope = _heatmap_scope()
     except Exception:
         _log_exc()
         deck_ids, scope = None, tx("All decks")
-    stats_view.show(deck_ids, scope)
+    _stats_view().show(deck_ids, scope)
 
 
 def _due_by_day(days):
     """Cards due on each of the next days, today first: the heatmap's own forecast, else
     counted from the cards in its decks."""
-    today = day_view._today(day_view._rollover())
+    dv = _day_view()
+    today = dv._today(dv._rollover())
     try:
         day_s, forecast = _last_forecast
         if not forecast or day_s != today.isoformat():
@@ -11478,11 +11656,13 @@ def _due_by_day(days):
 
 def _edit_day_note(date_str):
     """The note and exam window for one day; True when it saved."""
+    from . import exam_window
+    dv = _day_view()
     cfg = get_config()
     night = _is_dark_mode()
     dlg = exam_window.ExamWindow(
         date_str, cfg.get("daily_notes", {}).get(date_str, ""), exam_window.as_dict(cfg.get("exam_days", {})),
-        day_view._today(day_view._rollover()), _due_by_day, night, _settings_palette(night), _settings_css(night),
+        dv._today(dv._rollover()), _due_by_day, night, _settings_palette(night), _settings_css(night),
         cfg.get("base_color", "#8e44ad"), mw)
     if not dlg.exec():
         return False
@@ -11497,21 +11677,18 @@ def _edit_day_note(date_str):
     write_config(cfg, clear_caches=False)
     _refresh_heatmap_screen()
     if dlg.see:
-        elemental_browser.open_cards(*dlg.see)
+        _eb().open_cards(*dlg.see)
     return True
 
 gui_hooks.webview_did_receive_js_message.append(on_msg)
-day_view.setup(get_config, _edit_day_note, write_config,
-               lambda: _refresh_heatmap_screen() if mw.state in ("deckBrowser", "overview") else None)
-stats_view.setup(get_config, write_config)
 from . import editor_compat
 editor_compat.install()
 from . import card_milestones
 card_milestones.setup(get_config, lambda: _home_facts)
 from . import session_wrap
 session_wrap.setup(get_config)
-from . import elemental_browser
-elemental_browser.setup(get_config, write_config, THEME_FAMILIES, BROWSER_THEMES)
+gui_hooks.profile_did_open.append(_ai_maybe_schedule)
+gui_hooks.profile_will_close.append(_ai_cancel_schedule)
 
 
 _settings_dialog = None
@@ -11549,7 +11726,7 @@ try:
     _stats_action = QAction(tx("Your Stats…"), mw)
     qconnect(_stats_action.triggered, lambda: _open_stats())
     mw.form.menuTools.addAction(_stats_action)
-    elemental_browser.install_menu()
+    _eb_install_menu()
 except Exception:
     pass
 try: gui_hooks.deck_browser_will_render_content.remove(render)
@@ -14012,7 +14189,8 @@ def _anking_text_size(text, card, kind):
         if _ak_layout is None:
             c = config_file.read(__name__) or {}
             _ak_layout = (int(c.get("anking_text_size", 0) or 0), int(c.get("anking_column", 0) or 0))
-        if any(_ak_layout) and anking_style.has_theme(card.note_type()["css"]):
+        if any(_ak_layout) and "CLEAN READING THEME" in card.note_type()["css"]:
+            from . import anking_style
             return text + anking_style.layout_style(*_ak_layout)
     except Exception:
         pass
@@ -14029,7 +14207,9 @@ gui_hooks.card_will_show.append(_anking_text_size)
 # AnKing cards' wide tables stay inside their box.
 def _anking_tables(text, card, kind):
     try:
-        if anking_style.is_anking(card.note_type()):
+        nt = card.note_type()
+        if "AnKingOverhaul" in nt["name"] or "ANKINGOVERHAUL" in nt["css"][:400]:
+            from . import anking_style
             return anking_style.fit_tables(text)
     except Exception:
         pass
@@ -14048,7 +14228,8 @@ gui_hooks.card_will_show.append(_anking_tables)
 def _anking_glass(text, card, kind):
     try:
         if kind in ("reviewQuestion", "reviewAnswer") and background.in_review() \
-                and anking_style.has_theme(card.note_type()["css"]):
+                and "CLEAN READING THEME" in card.note_type()["css"]:
+            from . import anking_style
             return text + anking_style.glass_style(blur=not lowpower.on(get_config()), px=lowpower.glass_blur())
     except Exception:
         pass

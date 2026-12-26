@@ -94,10 +94,13 @@ def setup(get_config, module_name: str) -> None:
     gui_hooks.reviewer_did_show_question.append(lambda _card: top_strip.match_color())
     _watch_layout()
     _start_sky()
-    gui_hooks.profile_did_open.append(_finish_old)
+    if sys.platform == "darwin":
+        gui_hooks.profile_did_open.append(_finish_old)
 
 
 def _finish_old() -> None:
+    if sys.platform != "darwin":
+        return
     from . import mac_wallpapers
     QTimer.singleShot(8000, mac_wallpapers.finish_old)      # once Anki has settled
 

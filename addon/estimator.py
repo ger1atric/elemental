@@ -808,15 +808,11 @@ def card_costs(m: Model, conn, today: int, cutoff: int, now: float, ds: list, di
     rows = conn.execute("SELECT c.id, c.did, c.data FROM cards c WHERE c.queue = 2 AND c.due <= ?" + where,
                         (today,)).fetchall()
     need = [cid for cid, _did, data in rows if (mem := _memory(cid, data)) is not None and not mem[2]]
-    if len(need) > 200:
-        reviews = conn.execute(
-            "SELECT c.id, c.did, c.data, (SELECT MAX(id) FROM revlog WHERE cid = c.id) / 1000 "
-            "FROM cards c WHERE c.queue = 2 AND c.due <= ?" + where, (today,)).fetchall()
-    else:
-        last = dict(conn.execute(
-            "SELECT c.id, (SELECT MAX(id) FROM revlog WHERE cid = c.id) / 1000 FROM cards c "
-            f"WHERE c.id IN ({','.join(str(int(c)) for c in need)})").fetchall()) if need else {}
-        reviews = [(cid, did, data, last.get(cid)) for cid, did, data in rows]
+    last = {}
+    for i in range(0, len(need), 900):
+        part = ",".join(str(int(c)) for c in need[i:i + 900])
+        last.update(conn.execute(
+            f"SELECT cid, MAX(id) / 1000 FROM revlog WHERE cid IN ({part}) GROUP BY cid").fetchall())
     learning = conn.execute(
         "SELECT c.id, c.did FROM cards c WHERE ((c.queue = 1 AND c.due < ?) "
         "OR (c.queue = 3 AND c.due <= ?))" + where, (cutoff, today)).fetchall()
@@ -831,8 +827,8 @@ def card_costs(m: Model, conn, today: int, cutoff: int, now: float, ds: list, di
     nodes = [(k, d / GRID_STEP, s * L1, s * s * L2) for k, (d, s) in enumerate(zip(ds, scale))]
     g0, g1 = (m0 - GRID_LO) / GRID_STEP, (m1 - GRID_LO) / GRID_STEP
     out = {}
-    for cid, did, data, last in reviews:
-        p = 1 - _retrievability(data, last, now, 1 - m.fail_rate, cid)
+    for cid, did, data in rows:
+        p = 1 - _retrievability(data, last.get(cid), now, 1 - m.fail_rate, cid)
         q = 1 - p
         b = m.card_eff.get(cid, 0.0) / GRID_STEP
         c = out.get(did)

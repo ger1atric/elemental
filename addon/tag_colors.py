@@ -19,6 +19,8 @@ Card Browser turns the sidebar colors ("tag_colors_sidebar") and the dots
 
 from __future__ import annotations
 
+import sys
+
 from aqt import mw, gui_hooks
 from aqt.qt import (QColor, QColorDialog, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPointF, QRectF, QSize, QStyle,
                     QStyledItemDelegate, QStyleOptionViewItem, Qt)
@@ -380,8 +382,9 @@ def _changed(sidebar) -> None:
             pass
     _redraw_tables()
     try:
-        from . import elemental_browser
-        elemental_browser.tag_colors_changed()
+        mod = sys.modules.get((__package__ + "." if __package__ else "") + "elemental_browser")
+        if mod is not None:
+            mod.tag_colors_changed()
     except Exception:
         pass
 

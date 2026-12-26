@@ -26,8 +26,13 @@ import time
 
 from aqt import mw, gui_hooks
 
-from . import day_view as dv, lowpower
+from . import lowpower
 from . import estimator as E
+
+
+def _dv():
+    from . import day_view
+    return day_view
 
 from . import lang
 from .lang import num, tx, txn
@@ -87,6 +92,7 @@ def _get_ready() -> None:
     try:
         if mw.state != "review" or not mw.col:
             return
+        dv = _dv()
         path, ro = mw.col.path, dv._rollover()
         start = dv._day_start(dv._today(ro), ro)
         no_new = bool(_get_config().get("exclude_new_cards_from_retention", False))
@@ -116,6 +122,7 @@ def _deck_id() -> int:
 def summary(start: float, did: int = 0, day=None) -> dict | None:
     """The summary of everything answered since start (epoch seconds) on day (today when
     None), or None when that's fewer than MIN_CARDS answers."""
+    dv = _dv()
     data = _collect(dv._today(dv._rollover())) if day is None else dv.collect(day)
     ans = [a for a in data["answers"] if a["rid"] >= start * 1000]
     if len(ans) < MIN_CARDS:
@@ -128,7 +135,7 @@ def _collect(day) -> dict:
     global _data
     key = (day, mw.col.path) + tuple(mw.col.db.first("SELECT max(id), count() FROM revlog"))
     if _data.get("key") != key:
-        _data = {"key": key, "data": dv.collect(day)}
+        _data = {"key": key, "data": _dv().collect(day)}
     return _data["data"]
 
 
@@ -136,6 +143,7 @@ def today(deck_ids) -> dict | None:
     """The summary of everything answered today in these decks (None: nothing yet). Time and
     retention follow the heatmap's rules, since the heatmap is on the same screen: long idle
     answers left out of the time, relearning answers counted in the retention."""
+    dv = _dv()
     data = _collect(dv._today(dv._rollover()))
     ids = {int(d) for d in deck_ids}
     ans = [a for a in data["answers"] if a["did"] in ids]
@@ -177,7 +185,7 @@ def _summarize(ans: list, data: dict, did: int = 0) -> dict:
 
 def weaker_areas(ans: list, cfg: dict, decks: dict) -> list:
     """[{label, sub, rev, pass}], lowest retention first, among topics with TOPIC_MIN+ reviews."""
-    _mode, keys = dv._topic_keys(ans, cfg, decks)
+    _mode, keys = _dv()._topic_keys(ans, cfg, decks)
     groups = {}
     for a, ks in zip(ans, keys):
         if a["type"] != 1:
@@ -224,7 +232,7 @@ def current(cfg: dict) -> dict | None:
     """The summary to show on this deck's screen now, or None."""
     if not enabled(cfg) or _closed or not _wrap:
         return None
-    if _wrap["day"] != dv._today(dv._rollover()).isoformat():
+    if _wrap["day"] != _dv()._today(_dv()._rollover()).isoformat():
         return None
     if _wrap["did"] and _wrap["did"] != _deck_id():
         return None
@@ -232,6 +240,7 @@ def current(cfg: dict) -> dict | None:
 
 
 def _css(night: bool, accent: str, photo: bool, glass: float) -> str:
+    dv = _dv()
     ink, panel, _ = dv.theme(night, accent, {"url": ""} if photo else None, glass)
     line = ink["line"]
     bad = dv._ease_colors(night)[1]
@@ -275,6 +284,7 @@ def _css(night: bool, accent: str, photo: bool, glass: float) -> str:
 
 def panel_html(w: dict, night: bool, accent: str, photo: bool, glass: float) -> str:
     from . import review_pill
+    dv = _dv()
     css = _css(night, accent, photo, glass)
     when = f"{dv._clock(w['t0'])} – {dv._clock(w['t1'])}"
 
@@ -387,5 +397,6 @@ def on_msg(cmd: str) -> bool:
         cid = int(what[len("card:"):])
         _browse([c for _l, c, _t in w.get("forgot") or ()] or [cid], tx("Often forgotten"), cid)
     elif what == "details":
+        dv = _dv()
         dv.show(w.get("day") or dv._today(dv._rollover()).isoformat())
     return True

@@ -48,19 +48,30 @@ _edit_note = lambda date_str: False
 _write_config = None
 _journal_changed = lambda: None
 _win = None
+_setup_done = False
 DONE_CHIPS = 5          # quick-add chips: the things you've logged most
 
 
 def setup(get_config, edit_note, write_config=None, journal_changed=None) -> None:
     """edit_note(date_str) opens the note dialog and returns True when it saved. write_config
     saves the Done list; journal_changed redraws the heatmap after it changes."""
-    global _get_config, _edit_note, _write_config, _journal_changed
+    global _get_config, _edit_note, _write_config, _journal_changed, _setup_done
     _get_config, _edit_note = get_config, edit_note
     _write_config = write_config
     if journal_changed is not None:
         _journal_changed = journal_changed
+    _setup_done = True
     from aqt import gui_hooks
     gui_hooks.profile_will_close.append(close)
+
+
+def _ensure_setup() -> None:
+    if not _setup_done:
+        try:
+            from . import _day_view
+            _day_view()
+        except Exception:
+            pass
 
 
 def available() -> bool:
@@ -299,6 +310,7 @@ def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg) -> dict:
 
 def collect(d: datetime.date, deck_ids=None) -> dict:
     """Everything the page shows for day d (in the heatmap's deck scope)."""
+    _ensure_setup()
     from . import time_left
     cfg = _get_config()
     ro = _rollover()
@@ -1009,6 +1021,7 @@ def show(date_str: str, deck_ids=None, scope: str = "") -> None:
     """Open (or move) the day window to date_str. Its own window, never inside a modal
     exec(): see time_left.show_accuracy."""
     global _win
+    _ensure_setup()
     if mw.col is None or AnkiWebView is None:
         return
     if _win is None or not _alive(_win):

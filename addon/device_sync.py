@@ -20,11 +20,11 @@ changed on this device since. Nothing is read from or written to the collection.
 
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
 import shutil
+import sys
 import time
 import uuid
 
@@ -320,7 +320,6 @@ def _where() -> str:
     """Tells a computer from the one its Anki folder was copied from. (Not on a phone, whose folders
     move with every update, and which nobody copies like that.)"""
     import platform
-    import sys
     if sys.platform in ("ios", "android"):
         return "phone"
     return uuid.uuid5(uuid.NAMESPACE_URL, platform.node() + _dir).hex[:12]
@@ -363,10 +362,73 @@ def _file(st: dict) -> str:
     return os.path.join(mw.col.media.dir(), f"_elemental_{st['id']}.json")
 
 
+_FILE_RE = re.compile(r"_elemental_[0-9a-f]{10}\.json")
+_win_find_api = None
+
+
+def _win_find_files(folder: str) -> list[str] | None:
+    """Windows: let the filesystem filter _elemental_*.json in kernel (avoids enumerating
+    tens of thousands of media files in Python). Returns None to fall back to os.scandir."""
+    pattern = os.path.join(folder, "_elemental_*.json")
+    if len(pattern) >= 248:
+        return None
+    global _win_find_api
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        if _win_find_api is None:
+            class _FindData(ctypes.Structure):
+                _fields_ = [
+                    ("dwFileAttributes", wt.DWORD), ("ftCreationTime", wt.FILETIME),
+                    ("ftLastAccessTime", wt.FILETIME), ("ftLastWriteTime", wt.FILETIME),
+                    ("nFileSizeHigh", wt.DWORD), ("nFileSizeLow", wt.DWORD),
+                    ("dwReserved0", wt.DWORD), ("dwReserved1", wt.DWORD),
+                    ("cFileName", wt.WCHAR * 260), ("cAlternateFileName", wt.WCHAR * 14),
+                ]
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.FindFirstFileW.argtypes = [wt.LPCWSTR, ctypes.POINTER(_FindData)]
+            k32.FindFirstFileW.restype = wt.HANDLE
+            k32.FindNextFileW.argtypes = [wt.HANDLE, ctypes.POINTER(_FindData)]
+            k32.FindNextFileW.restype = wt.BOOL
+            k32.FindClose.argtypes = [wt.HANDLE]
+            k32.FindClose.restype = wt.BOOL
+            _win_find_api = (k32, _FindData, wt.HANDLE(-1).value)
+        k32, FindData, invalid = _win_find_api
+        data = FindData()
+        h = k32.FindFirstFileW(pattern, ctypes.byref(data))
+        if not h:
+            return None
+        if h == invalid:
+            return [] if ctypes.get_last_error() in (2, 3, 18) else None
+        out = []
+        try:
+            while True:
+                name = data.cFileName
+                if _FILE_RE.fullmatch(name):
+                    out.append(os.path.join(folder, name))
+                if not k32.FindNextFileW(h, ctypes.byref(data)):
+                    if ctypes.get_last_error() != 18:
+                        return None
+                    break
+        finally:
+            k32.FindClose(h)
+        return out
+    except Exception:
+        return None
+
+
 def _files() -> list[str]:
     folder = mw.col.media.dir()
-    return [f for f in glob.glob(os.path.join(glob.escape(folder), "_elemental_*.json"))
-            if re.fullmatch(r"_elemental_[0-9a-f]{10}\.json", os.path.basename(f))]
+    if sys.platform == "win32":
+        hit = _win_find_files(folder)
+        if hit is not None:
+            return hit
+    try:
+        with os.scandir(folder) as it:
+            return [e.path for e in it
+                    if e.name.startswith("_elemental_") and _FILE_RE.fullmatch(e.name)]
+    except OSError:
+        return []
 
 
 def _others(st: dict) -> list[dict]:

@@ -41,16 +41,27 @@ _variants = {}          # their colors
 _win = None
 _set = None             # cards opened from elsewhere in Elemental: {"key", "ids"} (open_cards)
 _action = None
+_setup_done = False
 _lock = threading.Lock()
 _mark_pfx = None    # the tag suggestions' parent tag ("base::", lowercased): rows under it get a stripe
 
 ID_MIN_DIGITS = 3       # a tag's last part with at least this many digits is a question ID
 
 
+def _ensure_setup() -> None:
+    if not _setup_done:
+        try:
+            from . import _eb
+            _eb()
+        except Exception:
+            pass
+
+
 def setup(get_config, write_config, families=None, variants=None) -> None:
-    global _get_config, _write_config, _families, _variants
+    global _get_config, _write_config, _families, _variants, _setup_done
     _get_config, _write_config = get_config, write_config
     _families, _variants = families or {}, variants or {}
+    _setup_done = True
     for hook, fn in ((gui_hooks.operation_did_execute, _on_op), (gui_hooks.theme_did_change, _on_theme),
                      (gui_hooks.profile_will_close, let_go)):
         try:
@@ -60,7 +71,8 @@ def setup(get_config, write_config, families=None, variants=None) -> None:
         hook.append(fn)
     try:
         from . import ai_search
-        ai_search.setup(get_config, write_config)
+        if ai_search._get_config is None:
+            ai_search.setup(get_config, write_config)
     except Exception:
         import traceback
         traceback.print_exc()
@@ -132,6 +144,7 @@ def _gold(color: str, against: str, minimum: float) -> str:
 
 
 def theme_key() -> str:
+    _ensure_setup()
     try:
         k = (_get_config() or {}).get("eb_theme") or "elemental"
     except Exception:
@@ -143,6 +156,7 @@ def theme_tokens(key: str, night: bool):
     """The page's colors for a theme family in Anki's current mode; None = Elemental's own look.
     Lines and grey text are mixed from the theme's background and text, so every theme keeps
     the same contrast; suspended rows take the theme's own suspended (gold) color."""
+    _ensure_setup()
     fam = _families.get(key)
     if not fam:
         return None
@@ -190,6 +204,7 @@ def theme_tokens(key: str, night: bool):
 
 def theme_list(night: bool) -> list:
     """Each theme as the picker shows it: name and three swatches (background, accent, suspended)."""
+    _ensure_setup()
     out = [{"key": "elemental", "name": "Elemental",
             "sw": ["#0e1013", "#8199f7", "#e2b443"] if night else ["#ffffff", "#3657d6", "#d9a21b"]}]
     for k, fam in _families.items():
@@ -206,6 +221,7 @@ def _on_theme(*_a) -> None:
 
 
 def enabled() -> bool:
+    _ensure_setup()
     try:
         return bool((_get_config() or {}).get("beta_elemental_browser", False))
     except Exception:
@@ -213,6 +229,7 @@ def enabled() -> bool:
 
 
 def in_toolbar() -> bool:
+    _ensure_setup()
     try:
         from . import touch
         return enabled() and (touch.phone() or bool((_get_config() or {}).get("eb_toolbar", False)))
@@ -1659,6 +1676,7 @@ def _night() -> bool:
 
 def _mode() -> str:
     """The browser's own light/dark setting: "auto" follows Anki."""
+    _ensure_setup()
     try:
         m = (_get_config() or {}).get("eb_mode", "auto")
     except Exception:
@@ -1673,13 +1691,17 @@ def _eb_night() -> bool:
 
 def tagger_on(cfg: dict = None) -> bool:
     """Settings → Elemental Browser → Suggest tags (off until turned on)."""
-    cfg = cfg if cfg is not None else (_get_config() or {})
+    if cfg is None:
+        _ensure_setup()
+        cfg = _get_config() or {}
     return bool(cfg.get("eb_tagger"))
 
 
 def tag_base_setting(cfg: dict = None) -> str:
     """The parent tag suggestions come from (whether or not they're on)."""
-    cfg = cfg if cfg is not None else (_get_config() or {})
+    if cfg is None:
+        _ensure_setup()
+        cfg = _get_config() or {}
     return str(cfg.get("eb_tag_base") or "").strip().strip(":")
 
 
@@ -2983,6 +3005,7 @@ def open_cards(ids, label: str, focus=None, query: str = "", ordered: bool = Tru
     """Show these cards from anywhere in Elemental: here when this browser is on, else in Anki's.
     label names the list; focus is the card to start on; query is what Anki's browser searches
     for instead of the ids; ordered keeps the order given (else the list's usual sort)."""
+    _ensure_setup()
     ids = list(dict.fromkeys(int(c) for c in ids or ()))
     focus = int(focus) if focus else None
     if not ids and not query:
@@ -3033,6 +3056,7 @@ def show(tour=False, cards=None) -> None:
     """Open the browser. tour: True runs its tour again, "filter" shows the tag-filter tip (Try it buttons).
     cards: the list to show (open_cards)."""
     global _win
+    _ensure_setup()
     if mw.col is None or AnkiWebView is None:
         return
     closed = _win is None or not _alive(_win) or not _win.isVisible()

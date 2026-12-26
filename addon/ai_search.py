@@ -803,7 +803,8 @@ class _Index:
             self.dir = d
             meta_p, vec_p = os.path.join(d, "meta.json"), os.path.join(d, "vectors.i8")
             try:
-                meta = json.load(open(meta_p))
+                with open(meta_p, encoding="utf-8") as f:
+                    meta = json.load(f)
                 if meta.get("dim") != DIM or meta.get("model") != model_tag(os.path.basename(d)) or meta.get("tokens") != MAX_TOKENS:
                     raise ValueError("made with another model")
                 n = len(meta["nids"])
@@ -1009,6 +1010,24 @@ def _resting_state() -> str:
     return "ready"
 
 
+def _read_meta(d: str):
+    """{nid: mod} from meta.json on disk when valid and matching vectors.i8, else None."""
+    meta_p, vec_p = os.path.join(d, "meta.json"), os.path.join(d, "vectors.i8")
+    try:
+        with open(meta_p, encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("dim") != DIM or meta.get("model") != model_tag(os.path.basename(d)) or meta.get("tokens") != MAX_TOKENS:
+            return None
+        nids, mods = meta.get("nids"), meta.get("mods")
+        if not (isinstance(nids, list) and isinstance(mods, list) and len(nids) == len(mods)):
+            return None
+        if os.path.getsize(vec_p) != len(nids) * DIM:
+            return None
+        return {int(nid): int(mod) for nid, mod in zip(nids, mods)}
+    except Exception:
+        return None
+
+
 def _index_pass() -> None:
     global _dirty, _last_sync, _idx_key
     key = _target()
@@ -1025,21 +1044,52 @@ def _index_pass() -> None:
             kw["state"] = state
         _set(force=force, **kw)
     try:
+        col = mw.col
+        if col is None or _stop.is_set():
+            return
+        _dirty = False
+        rows = col.db.all("select n.id, n.mod, max(c.queue >= 0) from notes n join cards c on c.nid = n.id group by n.id")
+        cur = {nid: mod for nid, mod, _a in rows}
+        d = _profile_dir(key)
+        have = None
+        with idx.lock:
+            if idx.dir == d and idx.vecs is not None:
+                have = {int(idx.nids[i]): int(idx.mods[i]) for i in range(idx.n)}
+        if have is None:
+            have = _read_meta(d)
+        total = len(rows)
+        if have is not None:
+            gone = {nid for nid in have if nid not in cur}
+            todo = [(nid, mod, act) for nid, mod, act in rows if have.get(nid) != mod]
+            if not todo:
+                ok = True
+                if gone:
+                    np = numpy_mod()
+                    idx.ensure(np, key)
+                    with idx.lock:
+                        ok = idx.n == len(have)
+                    if ok:
+                        idx.drop(np, gone)
+                        idx.save()
+                if ok:
+                    _last_sync = time.time()
+                    if pend:
+                        upd(state="index", done=total, total=total, eta=None, err="", run=0, run0=total)
+                        if not _stop.is_set():
+                            mw.taskman.run_on_main(lambda: _promote(key))
+                    else:
+                        upd(state="ready", done=total, total=total, eta=None, err="", run=0, run0=total)
+                    return
         eng.load(key)
         np = eng.np
         idx.ensure(np, key)
-        _dirty = False
         _last_sync = time.time()
-        col = mw.col
-        rows = col.db.all("select n.id, n.mod, max(c.queue >= 0) from notes n join cards c on c.nid = n.id group by n.id")
-        cur = {nid: mod for nid, mod, _a in rows}
         with idx.lock:
             gone = {int(x) for x in idx.nids[:idx.n] if int(x) not in cur}
             have = {int(idx.nids[i]): int(idx.mods[i]) for i in range(idx.n)}
         idx.drop(np, gone)
         todo = [(nid, mod, act) for nid, mod, act in rows if have.get(nid) != mod]
         todo.sort(key=lambda r: (-(r[2] or 0), r[0]))      # notes with active cards first
-        total = len(rows)
         done = total - len(todo)
         upd(state="index" if todo else "ready", done=done, total=total, eta=None, err="", run=len(todo), run0=done)     # run: notes this pass embeds
         t0, n0, since_save = time.time(), done, 0
