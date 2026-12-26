@@ -76,9 +76,11 @@ Everything lives in one window with a sidebar and a search box. Type what you're
 
 ## Privacy
 
-Everything runs on your own computer. The add-on reads your review history to draw the heatmap. It doesn't change your cards and doesn't send your data anywhere. The only card change is AnKing styling, and only when you click Apply.
+Your review history and cards are read on your own computer. Elemental only changes your cards when you ask it to, like suspending or tagging them in the Elemental Browser, or applying AnKing styling.
 
-The only thing that ever leaves your computer is feedback you choose to send from **Settings → Feedback**. Before you send, you can see exactly what's included: your message, and if you leave the box ticked, your Anki and add-on versions and your list of add-ons. Never your cards or reviews.
+AI search and the Earth theme are optional downloads. AI search runs on your computer, so your cards and files aren't sent anywhere. If you turn on syncing between devices, your exams, journal, tag colors, settings and theme go through your own AnkiWeb account.
+
+If you send feedback from **Settings → Feedback**, it includes your message, your email if you add it, and a random ID for your install. If you leave the box ticked, it also includes version info, which features are on, and your list of add-ons. It never includes your cards or reviews.
 
 ## Feedback
 
