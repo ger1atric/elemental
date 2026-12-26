@@ -12205,13 +12205,55 @@ def _cards_today(ids: str = "") -> tuple:
     return int(done or 0), int(waiting or 0)
 
 
+_DECK_COUNT_CACHE = None  # (col_path, {did: count})
+
+
+def _invalidate_deck_counts(*_args, **_kwargs) -> None:
+    global _DECK_COUNT_CACHE
+    _DECK_COUNT_CACHE = None
+
+
+def _on_deck_count_op(changes, _handler) -> None:
+    """Clear the cached per-deck card totals when cards, decks, queues, or notetypes change."""
+    if changes is None or any(getattr(changes, k, False) for k in ("card", "deck", "study_queues", "notetype")):
+        _invalidate_deck_counts()
+
+
+def _deck_total_cards(deck_ids) -> int:
+    """Total card count across deck_ids from a cached GROUP BY did map."""
+    global _DECK_COUNT_CACHE
+    col = mw.col
+    if col is None or col.db is None:
+        return 0
+    path = getattr(col, "path", None)
+    if _DECK_COUNT_CACHE is None or _DECK_COUNT_CACHE[0] != path:
+        rows = col.db.all("SELECT did, count() FROM cards GROUP BY did")
+        _DECK_COUNT_CACHE = (path, {int(did): int(cnt) for did, cnt in (rows or ())})
+    counts = _DECK_COUNT_CACHE[1]
+    return sum(counts.get(int(i), 0) for i in deck_ids)
+
+
+for _h, _f in ((getattr(gui_hooks, "operation_did_execute", None), _on_deck_count_op),
+               (gui_hooks.sync_did_finish, _invalidate_deck_counts),
+               (gui_hooks.profile_will_close, _invalidate_deck_counts),
+               (gui_hooks.profile_did_open, _invalidate_deck_counts)):
+    if _h is None:
+        continue
+    try:
+        _h.remove(_f)
+    except Exception:
+        pass
+    _h.append(_f)
+
+
 def _calm_overview_html(cfg, table: str) -> str:
     deck = mw.col.decks.current()
     did = deck["id"]
     counts = list(mw.col.sched.counts())
-    ids = ",".join(str(int(i)) for i in get_deck_and_children_ids(did))
+    deck_ids = get_deck_and_children_ids(did)
+    ids = ",".join(str(int(i)) for i in deck_ids)
     done, waiting = _cards_today(ids)
-    total = int(mw.col.db.scalar(f"SELECT count() FROM cards WHERE did IN ({ids})") or 0)
+    total = _deck_total_cards(deck_ids)
     left = sum(counts[:3])
     secs = None
     if left:
