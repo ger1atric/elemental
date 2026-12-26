@@ -129,43 +129,105 @@ def _release_notes_html(releases, text, subtext, accent, headings=True):
     return "".join(out)
 
 
+def _webp_size(path):
+    """Read (width, height) from a WebP header without decoding pixels."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(30)
+        if len(h) < 30 or h[:4] != b"RIFF" or h[8:12] != b"WEBP":
+            return None
+        chunk = h[12:16]
+        if chunk == b"VP8X":
+            return QSize(1 + int.from_bytes(h[24:27], "little"),
+                         1 + int.from_bytes(h[27:30], "little"))
+        if chunk == b"VP8 " and h[23:26] == b"\x9d\x01\x2a":
+            return QSize(int.from_bytes(h[26:28], "little") & 0x3FFF,
+                         int.from_bytes(h[28:30], "little") & 0x3FFF)
+        if chunk == b"VP8L" and h[20] == 0x2F:
+            bits = int.from_bytes(h[21:25], "little")
+            return QSize((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+    except Exception:
+        pass
+    return None
+
+
 class _Shot(QWidget):
-    """A screenshot in a release note: as wide as the card, rounded corners, a hairline border."""
+    """A screenshot in a release note: as wide as the card, rounded corners, a hairline border.
+    Only probes dimensions on construction; full pixmap decoding is deferred until first paint."""
 
     def __init__(self, path, border):
         super().__init__()
-        self.pix = QPixmap(path)
-        if self.pix.isNull():
-            self.pix = QPixmap.fromImage(pictures.read(path) or QImage())
+        self._path = path
+        self._pix = None
+        self._size = self._probe_size(path)
         self.border = QColor(border)
         sp = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         sp.setHeightForWidth(True)
         self.setSizePolicy(sp)
         self.setMinimumWidth(200)
 
+    @staticmethod
+    def _probe_size(path):
+        if not path or not os.path.exists(path):
+            return QSize()
+        sz = _webp_size(path) if path.lower().endswith(".webp") else None
+        if sz is not None and sz.isValid() and sz.width() > 0 and sz.height() > 0:
+            return sz
+        sz = QImageReader(path).size()
+        if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+            return sz
+        small = os.path.join(os.path.dirname(path), pictures.SMALL,
+                             os.path.splitext(os.path.basename(path))[0] + ".jpg")
+        if os.path.exists(small):
+            sz = QImageReader(small).size()
+            if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                return sz
+        return QSize()
+
+    def _load(self):
+        if self._pix is None:
+            pm = QPixmap(self._path)
+            if pm.isNull():
+                pm = QPixmap.fromImage(pictures.read(self._path) or QImage())
+            self._pix = pm
+            if not pm.isNull() and pm.size() != self._size:
+                self._size = pm.size()
+                self.updateGeometry()
+        return self._pix
+
+    @property
+    def pix(self):
+        return self._load()
+
     def ok(self):
-        return not self.pix.isNull()
+        if self._size.isValid() and self._size.width() > 0 and self._size.height() > 0:
+            return True
+        return not self._load().isNull()
 
     def hasHeightForWidth(self):
         return True
 
     def heightForWidth(self, w):
-        return round(w * self.pix.height() / max(1, self.pix.width()))
+        sz = self._size if self._size.isValid() else self._load().size()
+        return round(w * sz.height() / max(1, sz.width()))
 
     def sizeHint(self):
         return QSize(480, self.heightForWidth(480))
 
     def paintEvent(self, _e):
+        pix = self._load()
+        if pix.isNull():
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        h = r.width() * self.pix.height() / max(1, self.pix.width())
+        h = r.width() * pix.height() / max(1, pix.width())
         r.setHeight(min(r.height(), h))
         path = QPainterPath()
         path.addRoundedRect(r, 8, 8)
         p.setClipPath(path)
-        p.drawPixmap(r, self.pix, QRectF(self.pix.rect()))
+        p.drawPixmap(r, pix, QRectF(pix.rect()))
         p.setClipping(False)
         p.setPen(QPen(self.border, 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -6652,22 +6714,26 @@ class HeatmapSettingsDialog(QDialog):
             sync()
 
         scaled = {}         # path -> the photo cropped to the preview (at 2x, for sharp screens)
-        shown = {"path": None}
+        shown = {"path": None, "visible": False}
 
         def draw_preview():
+            if not shown["visible"]:
+                return
             path = shown["path"]
-            if path not in scaled:
-                img = QImage()
-                if path:
-                    r = QImageReader(path)      # scaled while it's read: much quicker than reading it whole
-                    size = r.size()
-                    if size.isValid():
-                        r.setScaledSize(size.scaled(PW * 2, PH * 2, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
-                        img = r.read()
-                    else:
-                        img = pictures.read(path, PW * 2, PH * 2) or img
-                scaled[path] = None if img.isNull() else img
-            img = scaled[path]
+            img = None
+            if self.chk_bg_enabled.isChecked():
+                if path not in scaled:
+                    raw = QImage()
+                    if path:
+                        r = QImageReader(path)      # scaled while it's read: much quicker than reading it whole
+                        size = r.size()
+                        if size.isValid():
+                            r.setScaledSize(size.scaled(PW * 2, PH * 2, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
+                            raw = r.read()
+                        else:
+                            raw = pictures.read(path, PW * 2, PH * 2) or raw
+                    scaled[path] = None if raw.isNull() else raw
+                img = scaled[path]
             pm = QPixmap(PW * 2, PH * 2)
             pm.setDevicePixelRatio(2)
             pm.fill(Qt.GlobalColor.transparent)
@@ -6694,6 +6760,11 @@ class HeatmapSettingsDialog(QDialog):
         def show_preview(path):
             shown["path"] = path
             draw_preview()
+
+        def _on_preview_shown():
+            shown["visible"] = True
+            draw_preview()
+        _when_first_shown(self.bg_preview, _on_preview_shown)
 
         def sync(*_):
             on = self.chk_bg_enabled.isChecked()
