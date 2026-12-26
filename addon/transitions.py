@@ -32,6 +32,11 @@ low-power mode. Every animation here ends on its own (the Qt web view leaks memo
 frame drawn)."""
 from __future__ import annotations
 
+import os as _os
+import sys as _sys
+
+_WIN = _sys.platform == "win32"
+
 STATES = ("deckBrowser", "overview", "review")
 FADE_MS = 180          # the old screen fading out
 SWITCH_MS = 400        # ... and to another theme or background photo
@@ -42,6 +47,10 @@ MAX_WAIT_MS = 700      # a page that never says it's ready gets the fade anyway
 PHOTO_WAIT_MS = 250    # the longest the page waits for its photo
 SETTLE_MS = 120        # the longest the last two frames are waited for
 HANDOVER_MS = 40       # window painted -> shown, and shown -> the widget under it goes
+HANDOVER_LIMIT_MS = 120  # Windows: live event-loop wait for first paint before falling back to widget
+# Windows: Chromium's NativeWindowOcclusionTracker marks QWebEngineView occluded behind a
+# layered window at alpha 255 (1.0), throttling rAF/loading; alpha 254 looks opaque without occluding.
+_WIN_OPAQUE = 254.0 / 255.0
 EASE = (0.2, 0.7, 0.2, 1.0)
 ORIGIN = "50% 220px"
 
@@ -53,7 +62,6 @@ _wired = set()         # ids of the web views whose loadFinished is connected
 _win = None            # the picture's own window, kept for reuse (hidden between changes)
 _stats = []            # the last changes' timings, for transition_debug.log
 LOG_KEEP = 30
-import os as _os
 _log_dir = _os.path.join(_os.path.dirname(__file__), "user_files")
 
 
@@ -94,11 +102,11 @@ def _blank(img) -> bool:
     return len(seen) <= 1
 
 
-def _fade_anim(owner, ms, apply, done, frames):
+def _fade_anim(owner, ms, apply, done, frames, start=1.0):
     from aqt.qt import QVariantAnimation, QEasingCurve, QPointF
     import time
     a = QVariantAnimation(owner)
-    a.setStartValue(1.0)
+    a.setStartValue(float(start))
     a.setEndValue(0.0)
     a.setDuration(ms)
     curve = QEasingCurve(QEasingCurve.Type.BezierSpline)
@@ -117,8 +125,7 @@ def _fade_anim(owner, ms, apply, done, frames):
 def _window_ok(mw) -> bool:
     """Its own window on macOS and Windows, not in full screen (a window of its own could
     land on another Space there) and not on Linux (Wayland won't place one)."""
-    import sys
-    if sys.platform not in ("darwin", "win32"):
+    if _sys.platform not in ("darwin", "win32"):
         return False
     try:
         return not mw.isFullScreen()
@@ -128,8 +135,7 @@ def _window_ok(mw) -> bool:
 
 def _no_show_animation(widget) -> None:
     """macOS fades this kind of window in by itself; turn that off (NSWindow animationBehavior)."""
-    import sys
-    if sys.platform != "darwin":
+    if _sys.platform != "darwin":
         return
     try:
         from aqt.qt import QGuiApplication
@@ -166,9 +172,10 @@ def _make_window(owner):
             self.pm, self.anim, self.painted = None, None, None
 
         def start(self, pm, rect, painted):
-            """Show it at opacity 0; painted() is called once the picture is drawn in it."""
+            """Show it at opacity 0 (1/255 on Windows so DWM still dispatches paintEvent);
+            painted() is called once the picture is drawn in it."""
             self.pm, self.anim, self.painted = pm, None, painted
-            self.setWindowOpacity(0.0)
+            self.setWindowOpacity(1.0 / 255.0 if _WIN else 0.0)
             self.setGeometry(rect)
             _no_show_animation(self)
             self.show()
@@ -186,7 +193,8 @@ def _make_window(owner):
                 fn()
 
         def fade(self, ms, done, frames):
-            self.anim = _fade_anim(self, ms, self.setWindowOpacity, done, frames)
+            self.anim = _fade_anim(self, ms, self.setWindowOpacity, done, frames,
+                                   start=_WIN_OPAQUE if _WIN else 1.0)
 
         def drop(self):
             if self.anim is not None:
@@ -208,7 +216,7 @@ def _make_snap(parent, pm):
         def __init__(self):
             super().__init__(parent)
             self.pm, self.op, self.fading, self.anim, self.frames, self.mode = pm, 1.0, False, None, [], "widget"
-            self.win, self.waiting, self.gone = None, False, False
+            self.win, self.waiting, self.win_painted, self.gone = None, False, False, False
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
             self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -218,25 +226,52 @@ def _make_snap(parent, pm):
             self.repaint()          # on screen now, before anything under it changes
 
         def paintEvent(self, _e):
+            if self.pm is None:
+                return
             p = QPainter(self)
             p.setOpacity(self.op)
             p.drawPixmap(0, 0, self.pm)
             p.end()
 
         def _set(self, v):
+            if self.gone:
+                return
             self.op = float(v)
             self.update()
 
         # widget -> window: painted at opacity 0, shown, and only then is the widget hidden
         def to_window(self, win):
-            self.win, self.waiting = win, True
-            win.start(self.pm, QRect(parent.mapToGlobal(QPoint(0, 0)), parent.size()),
-                      lambda: QTimer.singleShot(HANDOVER_MS, self._show_window))
+            self.win, self.waiting, self.win_painted = win, True, False
+            win.start(self.pm, QRect(parent.mapToGlobal(QPoint(0, 0)), parent.size()), self._on_win_painted)
+            # Arm the fallback only after the event loop resumes so synchronous HTML build doesn't burn it
+            if _WIN and not self.win_painted:
+                QTimer.singleShot(0, self._arm_handover_timeout)
 
-        def _show_window(self):
+        def _arm_handover_timeout(self):
+            if self.gone or self.fading or not self.waiting or self.win_painted:
+                return
+            QTimer.singleShot(HANDOVER_LIMIT_MS, self._handover_timeout)
+
+        def _on_win_painted(self):
             if self.gone or self.fading or not self.waiting:
                 return
-            self.win.setWindowOpacity(1.0)
+            self.win_painted = True
+            QTimer.singleShot(HANDOVER_MS, self._show_window)
+
+        def _handover_timeout(self):
+            if self.gone or self.fading or not self.waiting or self.win_painted:
+                return
+            # The overlay window didn't paint in time: stay in-widget rather than stalling until MAX_WAIT_MS
+            self.waiting = False
+            if self.win is not None:
+                self.win.drop()
+                self.win = None
+            release("picture")
+
+        def _show_window(self):
+            if self.gone or self.fading or not self.waiting or self.win is None:
+                return
+            self.win.setWindowOpacity(_WIN_OPAQUE if _WIN else 1.0)
             QTimer.singleShot(HANDOVER_MS, self._hide_widget)
 
         def _hide_widget(self):
@@ -248,7 +283,7 @@ def _make_snap(parent, pm):
 
         def fade(self, ms, done):
             self.fading = True
-            if self.mode == "window":
+            if self.mode == "window" and self.win is not None:
                 self.win.fade(ms, done, self.frames)
                 return
             if self.win is not None:        # the window wasn't ready in time: fade here
@@ -262,6 +297,7 @@ def _make_snap(parent, pm):
                 self.anim.stop()
             if self.win is not None:
                 self.win.drop()
+            self.pm = None
             self.hide()
             self.deleteLater()
 
