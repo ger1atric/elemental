@@ -23,7 +23,6 @@ body:not(.calm) .svg-container.gx-on { margin-top: 35px; }    /* the classic car
   font-size: 11px; line-height: 14px; white-space: nowrap; color: var(--txt); }
 .gx-name b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .gx-name span { opacity: .65; flex: none; }
-#heatmap-legend.gx-under { margin: 10px 0 0; }
 @media (prefers-reduced-motion: reduce) { .gx-m, .gx-m i { transition: none; } }
 """
 
