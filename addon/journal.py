@@ -35,6 +35,7 @@ in "journal_days".
 
 from __future__ import annotations
 
+import bisect
 import datetime
 
 from aqt import mw
@@ -76,13 +77,18 @@ def scope(cfg: dict) -> dict:
         limits[chosen] = lim(chosen)
     else:
         chosen = 0
-        for d in col.decks.all_names_and_ids():
-            if col.decks.is_filtered(d.id):
+        if hasattr(col.decks, "all"):
+            decks = [(int(d["id"]), d["name"], bool(d.get("dyn"))) for d in col.decks.all()]
+        else:
+            decks = [(d.id, d.name, None) for d in col.decks.all_names_and_ids()]
+        by_name = {name: did for did, name, _dyn in decks}
+        for did, name, dyn in decks:
+            if (col.decks.is_filtered(did) if dyn is None else dyn):
                 continue
-            top = d.name.split("::")[0]
-            top_id = col.decks.id_for_name(top) if "::" in d.name else d.id
+            top = name.split("::", 1)[0]
+            top_id = (by_name.get(top) or col.decks.id_for_name(top)) if "::" in name else did
             if top_id:
-                groups[d.id] = top_id
+                groups[did] = top_id
         for g in set(groups.values()):
             limits[g] = lim(g)
     key = (chosen, tuple(sorted(limits.items())), len(groups))
@@ -148,54 +154,102 @@ def compute(conn, rollover: int, today: datetime.date, groups: dict, limits: dic
                 new_done[(c[1], d)] = new_done.get((c[1], d), 0) + 1
                 new_any.add(d)
 
-    rev_left, new_left = {}, {}         # (group, day) -> cards still waiting at the day's end
-
-    def wait(store, c, a, b):
-        nid, g = c[0], c[1]
-        for o in range(max(a, 0), min(b, today_o - 1) + 1):
-            if (nid, o) not in note_days:
-                store[(g, o)] = store.get((g, o), 0) + 1
-
-    # reviews: the days each card sat due and unanswered
-    def after_last(cid):
-        due = real_due.get(cid)         # Anki's due day now (review cards only; none if suspended)
-        if due is not None and today_o - due <= HIDDEN_AFTER:
-            wait(rev_left, cards[cid], due, today_o - 1)
-
-    prev = None                         # (cid, day, interval) since the card's last answer
-    for cid, rid, rtype, ivl, last in rows:
-        c = cards.get(cid)
-        if c is None:
-            continue
-        d = day_of_secs(rid // 1000)
-        if prev is not None and prev[0] != cid:
-            after_last(prev[0])
-            prev = None
-        if prev is not None and prev[2] > 0 and rtype in (0, 1, 2, 3):
-            # due the day of the last answer plus the interval the card had by now (a postpone,
-            # advance or reschedule since moved it, and lastIvl shows it)
-            due = prev[1] + (last if (last > 0 and rtype in (1, 3)) else prev[2])
-            if due < d <= due + HIDDEN_AFTER:
-                wait(rev_left, c, due, d - 1)
-        if rtype == 5 and prev is not None:
-            # FSRS's reschedule: a new interval counted from the last answer, not from today
-            prev = (cid, prev[1], ivl)
-        else:
-            prev = (cid, d, ivl)        # an answer, or Set due date / Forget (counted from today)
-    if prev is not None:
-        after_last(prev[0])
     trusted = sched_today is not None
+    rev_left = {}                       # (group, day) -> review cards still waiting at the day's end
+    if trusted and rev_any:
+        def wait_rev(c, a, b):
+            nid, g = c[0], c[1]
+            for o in range(max(a, 0), min(b, today_o - 1) + 1):
+                if o in rev_any and (nid, o) not in note_days:
+                    rev_left[(g, o)] = rev_left.get((g, o), 0) + 1
+
+        # reviews: the days each card sat due and unanswered
+        def after_last(cid):
+            due = real_due.get(cid)     # Anki's due day now (review cards only; none if suspended)
+            if due is not None and today_o - due <= HIDDEN_AFTER:
+                wait_rev(cards[cid], due, today_o - 1)
+
+        prev = None                     # (cid, day, interval) since the card's last answer
+        for cid, rid, rtype, ivl, last in rows:
+            c = cards.get(cid)
+            if c is None:
+                continue
+            d = day_of_secs(rid // 1000)
+            if prev is not None and prev[0] != cid:
+                after_last(prev[0])
+                prev = None
+            if prev is not None and prev[2] > 0 and rtype in (0, 1, 2, 3):
+                # due the day of the last answer plus the interval the card had by now (a postpone,
+                # advance or reschedule since moved it, and lastIvl shows it)
+                due = prev[1] + (last if (last > 0 and rtype in (1, 3)) else prev[2])
+                if due < d <= due + HIDDEN_AFTER:
+                    wait_rev(c, due, d - 1)
+            if rtype == 5 and prev is not None:
+                # FSRS's reschedule: a new interval counted from the last answer, not from today
+                prev = (cid, prev[1], ivl)
+            else:
+                prev = (cid, d, ivl)    # an answer, or Set due date / Forget (counted from today)
+        if prev is not None:
+            after_last(prev[0])
+
     unstudied_suspended = sum(1 for cid, c in cards.items() if c[2] == -1 and cid not in first_seen)
     new_trusted = unstudied_suspended <= SUSPENDED_MAX * max(1, len(cards))
 
-    # new cards: waiting from the day added until the day first studied (or still, if new now)
-    for cid, c in cards.items():
-        start = day_of_secs(cid // 1000)
-        if cid in first_seen:
-            if first_seen[cid] > start:
-                wait(new_left, c, start, first_seen[cid] - 1)
-        elif c[2] == 0:                 # never studied and still new (not suspended)
-            wait(new_left, c, start, today_o - 1)
+    # new cards: waiting from the day added until the day first studied (or still, if new now).
+    # Count only on days with a new card studied (new_days) via a difference array, subtracting
+    # sibling-buried days — O(cards * log D) instead of O(cards * span_days).
+    new_left = {}
+    if new_trusted and new_any:
+        new_days = sorted(o for o in new_any if 0 <= o < today_o)
+        if new_days:
+            n_days = len(new_days)
+            day_set = set(new_days)
+            note_new_days = {}
+            for nid, o in note_days:
+                if o in day_set:
+                    note_new_days.setdefault(nid, []).append(o)
+            for nd in note_new_days.values():
+                if len(nd) > 1:
+                    nd.sort()
+            diff = {}
+            buried = {}
+            for cid, c in cards.items():
+                start = day_of_secs(cid // 1000)
+                if cid in first_seen:
+                    end = first_seen[cid] - 1
+                    if end < start:
+                        continue
+                elif c[2] == 0:         # never studied and still new (not suspended)
+                    end = today_o - 1
+                else:
+                    continue
+                a = max(start, 0)
+                b = min(end, today_o - 1)
+                if a > b:
+                    continue
+                lo = bisect.bisect_left(new_days, a)
+                hi = bisect.bisect_right(new_days, b)
+                if lo < hi:
+                    g = c[1]
+                    arr = diff.get(g)
+                    if arr is None:
+                        arr = diff[g] = [0] * (n_days + 1)
+                    arr[lo] += 1
+                    arr[hi] -= 1
+                    nd = note_new_days.get(c[0])
+                    if nd:
+                        i0 = bisect.bisect_left(nd, a)
+                        i1 = bisect.bisect_right(nd, b)
+                        for idx in range(i0, i1):
+                            o = nd[idx]
+                            buried[(g, o)] = buried.get((g, o), 0) + 1
+            for g, arr in diff.items():
+                run = 0
+                for i, o in enumerate(new_days):
+                    run += arr[i]
+                    v = run - buried.get((g, o), 0)
+                    if v > 0:
+                        new_left[(g, o)] = v
 
     def finished(days_any, left, done, which):
         out = set()
@@ -273,32 +327,37 @@ def note_today(cfg: dict, tree, today: datetime.date, write_config) -> None:
     limits; cards you failed still coming back don't matter) after at least one answer of that
     kind today. Saved for good in "journal_days" under the scope."""
     col = mw.col
+    chosen = int(cfg.get("journal_deck", 0) or 0)
+    if chosen and not col.decks.get(chosen, default=False):
+        chosen = 0
+    node = _find(tree, chosen) if chosen else tree
+    if node is None:
+        return
+    ds = today.isoformat()
+    days = cfg.get("journal_days") or {}
+    mine = days.get(str(chosen)) or {}
+    have = set(mine.get(ds) or ())
+    need_rev = (not node.review_count) and ("reviews" not in have)
+    need_new = (not node.new_count) and ("new" not in have)
+    if not need_rev and not need_new:
+        return
     sc = scope(cfg)
-    node = tree
-    if sc["deck"]:
-        node = _find(tree, sc["deck"])
-        if node is None:
-            return
     dids = ",".join(str(int(d)) for d in sc["groups"]) or "0"
     start = (int(col.sched.day_cutoff) - 86400) * 1000
     got = []
-    if not node.review_count and col.db.scalar(
+    if need_rev and col.db.scalar(
             f"SELECT 1 FROM revlog r JOIN cards c ON c.id = r.cid WHERE r.type IN (1, 3) AND r.id >= {start} "
             f"AND (c.did IN ({dids}) OR c.odid IN ({dids})) LIMIT 1"):
         got.append("reviews")
-    if not node.new_count and col.db.scalar(
+    if need_new and col.db.scalar(
             f"SELECT 1 FROM revlog r JOIN cards c ON c.id = r.cid WHERE r.type = 0 AND r.id >= {start} "
             f"AND (c.did IN ({dids}) OR c.odid IN ({dids})) "
             f"AND NOT EXISTS (SELECT 1 FROM revlog p WHERE p.cid = r.cid AND p.id < r.id) LIMIT 1"):
         got.append("new")
     if not got:
         return
-    days = dict(cfg.get("journal_days") or {})
-    mine = dict(days.get(str(sc["deck"])) or {})
-    ds = today.isoformat()
-    have = set(mine.get(ds) or [])
-    if have.issuperset(got):
-        return                          # already counted today: it stays counted
+    days = dict(days)
+    mine = dict(mine)
     mine[ds] = sorted(have | set(got))
     if len(mine) > 2000:
         for k in sorted(mine)[:len(mine) - 2000]:
