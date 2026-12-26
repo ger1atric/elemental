@@ -4472,7 +4472,7 @@ class HeatmapSettingsDialog(QDialog):
             self._pack_timer.start()
         if mac_wallpapers.busy():
             self._mac_timer.start(150)
-        outer.addLayout(self._rotation_row())
+        outer.addLayout(self._rotation_row(box))
         return box
 
     # ── this Mac's own wallpapers (mac_wallpapers) ──────────────────
@@ -4666,12 +4666,12 @@ class HeatmapSettingsDialog(QDialog):
             _rotation_redraw()
             background._redraw_toolbar()
 
-    def _rotation_row(self):
+    def _rotation_row(self, parent=None):
         """Rotate themes: when (Off / every few days / each time Anki opens) and which themes."""
         v = QVBoxLayout()
         v.setSpacing(6)
         v.setContentsMargins(0, 4, 0, 0)
-        line = QFrame()
+        line = QFrame(parent)
         line.setFrameShape(QFrame.Shape.HLine)
         line.setObjectName("hmRule")
         v.addWidget(line)
@@ -4684,12 +4684,12 @@ class HeatmapSettingsDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(6)
-        grid.addWidget(QLabel(f"<b>{tx('Rotate themes')}</b>"), 0, 0)
+        grid.addWidget(QLabel(f"<b>{tx('Rotate themes')}</b>", parent), 0, 0)
         self.rot_mode = _Segmented([(tx("Off"), "off"), (tx("Every day"), "days"), (tx("Each time Anki opens"), "launch")],
-                                   self._rot_mode_val)
+                                   self._rot_mode_val, parent)
         grid.addWidget(self.rot_mode, 0, 1, Qt.AlignmentFlag.AlignLeft)
 
-        self.rot_days_row = QWidget()
+        self.rot_days_row = QWidget(parent)
         dr = QHBoxLayout(self.rot_days_row)
         dr.setContentsMargins(4, 0, 0, 0)
         dr.setSpacing(0)
@@ -4716,9 +4716,9 @@ class HeatmapSettingsDialog(QDialog):
         dr.addWidget(self.rot_days_more)
         grid.addWidget(self.rot_days_row, 0, 2, Qt.AlignmentFlag.AlignLeft)
 
-        self.rot_pool_label = QLabel(tx("Themes"))
+        self.rot_pool_label = QLabel(tx("Themes"), parent)
         self.rot_pool = _Segmented([(tx("Photo themes"), "photo"), (tx("All themes"), "all"), (tx("Chosen"), "chosen")],
-                                   self._rot_pool_val)
+                                   self._rot_pool_val, parent)
         grid.addWidget(self.rot_pool_label, 1, 0, Qt.AlignmentFlag.AlignRight)
         grid.addWidget(self.rot_pool, 1, 1, 1, 2, Qt.AlignmentFlag.AlignLeft)
         grid.setColumnStretch(3, 1)
@@ -4858,7 +4858,7 @@ class HeatmapSettingsDialog(QDialog):
         avg_idx = {"week": 0, "month": 1, "year": 2, "all": 3, "custom": 4}.get(current_avg, 2)
         self.avg_combo.setCurrentIndex(avg_idx)
         avg_layout.addWidget(self.avg_combo)
-        self.avg_start = QDateEdit()
+        self.avg_start = QDateEdit(heatmap_group)
         self.avg_start.setCalendarPopup(True)
         self.avg_start.setDisplayFormat({"en": "MMM d, yyyy", "de": "dd.MM.yyyy", "zh": "yyyy-MM-dd"}.get(lang.code, "dd/MM/yyyy"))
         self.avg_start.setMaximumDate(QDate.currentDate())
@@ -5882,7 +5882,7 @@ class HeatmapSettingsDialog(QDialog):
         self.adv_group.setCheckable(True)
         self.adv_group.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.adv_group.setText(tx("Advanced settings"))
-        self._adv_body = adv_body = QWidget()
+        self._adv_body = adv_body = QWidget(fsrs_group)
         adv_body.setObjectName("hmCardBody")
         adv_layout = QVBoxLayout()
         adv_layout.setContentsMargins(16, 2, 0, 4)
@@ -6802,9 +6802,9 @@ class HeatmapSettingsDialog(QDialog):
         bl.addLayout(right, 1)
         layout.addWidget(body)
 
-        self.bg_copy = QPushButton()
+        self.bg_copy = QPushButton(widget)
         layout.addWidget(self.bg_copy, 0, Qt.AlignmentFlag.AlignLeft)
-        self.bg_note = QLabel()
+        self.bg_note = QLabel(widget)
         self.bg_note.setWordWrap(True)
         self.bg_note.setStyleSheet("color: gray;")
         layout.addWidget(self.bg_note)
@@ -7216,7 +7216,7 @@ class HeatmapSettingsDialog(QDialog):
         fold_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         fold_btn.setArrowType(Qt.ArrowType.RightArrow)
         fold_btn.setText(tx("Customize colors"))
-        fold_body = QWidget()
+        fold_body = QWidget(theme_group)
         fold_body.setObjectName("hmCardBody")
         fbl = QVBoxLayout(fold_body)
         fbl.setContentsMargins(0, 0, 0, 0)
