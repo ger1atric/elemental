@@ -48,6 +48,7 @@ PHOTO_WAIT_MS = 250    # the longest the page waits for its photo
 SETTLE_MS = 120        # the longest the last two frames are waited for
 HANDOVER_MS = 40       # window painted -> shown, and shown -> the widget under it goes
 HANDOVER_LIMIT_MS = 120  # Windows: live event-loop wait for first paint before falling back to widget
+BOTTOM_GRACE_MS = 120  # after the page is ready: release "bottom" if bottomWeb never started loading
 # Windows: Chromium's NativeWindowOcclusionTracker marks QWebEngineView occluded behind a
 # layered window at alpha 255 (1.0), throttling rAF/loading; alpha 254 looks opaque without occluding.
 _WIN_OPAQUE = 254.0 / 255.0
@@ -56,9 +57,10 @@ ORIGIN = "50% 220px"
 
 _get_config = None
 _snap = None           # the picture over the window
-_pending = None        # the change waiting: {"tok", "state", "fwd", "css", "ready", "holds", "settling"}
+_pending = None        # {"tok", "state", "fwd", "css", "ready", "holds", "settling", "web_watch", "web_started", "bottom_watch", "bottom_started", ...}
 _token = 0
-_wired = set()         # ids of the web views whose loadFinished is connected
+_scale_tok = 0         # latest scaling transition token, so END_JS cleanup can't clobber a newer scale
+_wired = set()         # (id(web), signal_name, slot_name) tuples already connected
 _win = None            # the picture's own window, kept for reuse (hidden between changes)
 _stats = []            # the last changes' timings, for transition_debug.log
 LOG_KEEP = 30
@@ -328,8 +330,15 @@ def _drop_snap() -> None:
 
 
 def _will_change(new_state, old_state) -> None:
+    global _pending
     if new_state != old_state and new_state in STATES and old_state in STATES:
         _put_up(new_state, old_state)
+    elif new_state not in STATES and (_pending is not None or _snap is not None):
+        had_css = bool(_pending and _pending.get("css"))
+        _pending = None
+        _drop_snap()
+        if had_css:
+            _eval_end_js()
 
 
 def cover() -> None:
@@ -378,19 +387,27 @@ def _put_up(new_state, old_state, views: int = 0, ms: int = 0) -> None:
             # not in its own window for a new look: that would go over Settings as it closes
             _snap = _new_snap(mw, cw, pm, window=not same)
         _wire(mw.web, _loaded)
+        web_watch = _wire_signal(mw.web, "loadStarted", _web_started)
         holds = {f"view {i}" for i in range(views)}
         bottom = getattr(mw, "bottomWeb", None)
+        bottom_watch = False
         if not views and bottom is not None and _wire(bottom, _bottom_loaded):
+            bottom_watch = _wire_signal(bottom, "loadStarted", _bottom_started)
             holds.add("bottom")
         if _snap.waiting:
             holds.add("picture")
         top = getattr(mw, "toolbarWeb", None)
+        top_watch = False
         if same and not views and top is not None and _wire(top, _top_loaded):
+            top_watch = _wire_signal(top, "loadStarted", _top_started)
             holds.add("top")
         _token += 1
         tok = _token
         _pending = {"tok": tok, "state": new_state, "fwd": STATES.index(new_state) > STATES.index(old_state),
                     "css": bool(views), "ready": bool(views), "holds": holds, "settling": False,
+                    "web_watch": web_watch, "web_started": False,
+                    "bottom_watch": bottom_watch, "bottom_started": False,
+                    "top_watch": top_watch, "top_started": False,
                     "same": same, "ms": ms or (SWITCH_MS if same else FADE_MS)}
         _stat(tok, {"tok": tok, "at": time.strftime("%H:%M:%S"), "change": "after a break" if views else f"{old_state}>{new_state}",
                     "t0": t0,
@@ -403,11 +420,16 @@ def _put_up(new_state, old_state, views: int = 0, ms: int = 0) -> None:
 
 
 def _wire(web, slot) -> bool:
-    if (id(web), slot.__name__) in _wired:
+    return _wire_signal(web, "loadFinished", slot)
+
+
+def _wire_signal(web, sig_name: str, slot) -> bool:
+    key = (id(web), sig_name, slot.__name__)
+    if key in _wired:
         return True
     try:
-        web.loadFinished.connect(slot)
-        _wired.add((id(web), slot.__name__))
+        getattr(web, sig_name).connect(slot)
+        _wired.add(key)
         return True
     except Exception:
         return False
@@ -418,15 +440,21 @@ def active() -> bool:
     return _pending is not None
 
 
-def hold(name: str) -> None:
-    """Keep the picture up until release(name) (or the time limit)."""
+def hold(name: str):
+    """Keep the picture up until release(name, tok) (or the time limit). Returns the active
+    transition token, or None when no change is pending."""
     if _pending is not None:
         _pending["holds"].add(name)
+        return _pending["tok"]
+    return None
 
 
-def release(name: str) -> None:
+_ANY = object()
+
+
+def release(name: str, tok=_ANY) -> None:
     p = _pending
-    if p is not None:
+    if p is not None and (tok is _ANY or p["tok"] == tok):
         p["holds"].discard(name)
         _try(p)
 
@@ -464,16 +492,41 @@ def _settle(tok) -> None:
 
 def _ready(tok) -> None:
     p = _pending
-    if p is not None and p["tok"] == tok:
+    if p is not None and p["tok"] == tok and not p["ready"]:
         p["ready"] = True
         _try(p)
+        if _pending is p:
+            need_bottom = p["bottom_watch"] and "bottom" in p["holds"] and not p["bottom_started"]
+            need_top = p["top_watch"] and "top" in p["holds"] and not p["top_started"]
+            if need_bottom or need_top:
+                from aqt.qt import QTimer
+                QTimer.singleShot(BOTTOM_GRACE_MS, lambda: _check_bars(tok))
+
+
+def _check_bars(tok) -> None:
+    """Release "bottom"/"top" if the bar never started loading for this transition."""
+    p = _pending
+    if p is None or p["tok"] != tok:
+        return
+    if p["bottom_watch"] and "bottom" in p["holds"] and not p["bottom_started"]:
+        release("bottom", tok)
+    if _pending is p and p["top_watch"] and "top" in p["holds"] and not p["top_started"]:
+        release("top", tok)
+
+
+def _web_started() -> None:
+    p = _pending
+    if p is not None:
+        p["web_started"] = True
 
 
 def _loaded(_ok=True) -> None:
     """Backup for a page whose ready message didn't come. Not for review: its page finishes
-    loading before its card is in."""
+    loading before its card is in. Ignore aborted or stale loads from a previous screen."""
+    if not _ok:
+        return
     p = _pending
-    if p is None or p["state"] == "review" or _finished_page():
+    if p is None or (p["web_watch"] and not p["web_started"]) or p["state"] == "review" or _finished_page():
         return
     _ready(p["tok"])
 
@@ -505,12 +558,32 @@ def late_ready() -> None:
         _ready(p["tok"])
 
 
+def _bottom_started() -> None:
+    p = _pending
+    if p is not None:
+        p["bottom_started"] = True
+
+
 def _bottom_loaded(_ok=True) -> None:
-    release("bottom")
+    if not _ok:
+        return
+    p = _pending
+    if p is not None and (p["bottom_started"] or not p["bottom_watch"]):
+        release("bottom", p["tok"])
+
+
+def _top_started() -> None:
+    p = _pending
+    if p is not None:
+        p["top_started"] = True
 
 
 def _top_loaded(_ok=True) -> None:
-    release("top")
+    if not _ok:
+        return
+    p = _pending
+    if p is not None and (p["top_started"] or not p["top_watch"]):
+        release("top", p["tok"])
 
 
 def _on_js(handled, message, _context):
@@ -531,8 +604,7 @@ def _on_js(handled, message, _context):
     if isinstance(message, str) and message.startswith("hmtx:shown:"):
         try:
             tok, view = message.split(":")[2:4]
-            if _pending is not None and _pending["tok"] == int(tok):
-                release("view " + view)
+            release("view " + view, int(tok))
         except Exception:
             pass
         return (True, None)
@@ -639,9 +711,22 @@ FRAMES_JS = ("(function(t){var last=performance.now(),n=0,mx=0,end=last+%d;"
 END_JS = "document.documentElement.classList.remove('hm-tx', 'hm-tx-go')"
 
 
+def _eval_end_js() -> None:
+    try:
+        from aqt import mw
+        mw.web.eval(END_JS)
+    except Exception:
+        pass
+
+
+def _end_scale(tok: int) -> None:
+    if _scale_tok == tok and not (_pending is not None and _pending["css"] and not _pending["same"]):
+        _eval_end_js()
+
+
 def _reveal(tok, cause="ready") -> None:
     """Fade now (ready with nothing held, or the time limit)."""
-    global _pending
+    global _pending, _scale_tok
     p = _pending
     if p is None or p["tok"] != tok:
         return
@@ -651,11 +736,21 @@ def _reveal(tok, cause="ready") -> None:
         from aqt import mw
         from aqt.qt import QTimer
         t0 = next((s["t0"] for s in _stats if s.get("tok") == tok), None)
-        _stat(tok, {"wait_ms": None if t0 is None else round((time.perf_counter() - t0) * 1000), "cause": cause,
-                    "mode": getattr(_snap, "mode", None)})
+        info = {"wait_ms": None if t0 is None else round((time.perf_counter() - t0) * 1000), "cause": cause,
+                "mode": getattr(_snap, "mode", None)}
+        if cause in ("limit", "settle limit"):
+            info["holds"] = sorted(p["holds"])
+            info["ready"] = bool(p["ready"])
+            info["settling"] = bool(p["settling"])
+            if "bottom" in p["holds"]:
+                info["bottom_started"] = bool(p["bottom_started"])
+            if "top" in p["holds"]:
+                info["top_started"] = bool(p["top_started"])
+        _stat(tok, info)
         if p["css"] and not p["same"]:
+            _scale_tok = tok
             mw.web.eval(GO_JS + FRAMES_JS % (SCALE_MS + 40, tok))
-            QTimer.singleShot(SCALE_MS + 80, lambda: _pending is None and mw.web.eval(END_JS))
+            QTimer.singleShot(SCALE_MS + 80, lambda: _end_scale(tok))
         if _snap is not None:
             snap = _snap
 
