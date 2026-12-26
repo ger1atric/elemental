@@ -2932,8 +2932,15 @@ class _BrowserPreview(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("hmBrowserPreview")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self.table = None
+        self.delegate = None
+        self._pending = None
+
+    def _ensure_table(self):
+        if self.table is not None:
+            return
         self.table = QTableWidget(len(self.ROWS), 3)
         self.table.setHorizontalHeaderLabels([tx("Sort Field"), tx("Card"), tx("Tags")])
         for r, (field, card, tags, _state) in enumerate(self.ROWS):
@@ -2958,10 +2965,21 @@ class _BrowserPreview(QFrame):
         self.table.setColumnWidth(1, 108)
         self.table.setColumnWidth(2, 170)
         hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        lay.addWidget(self.table)
-        self.delegate = None
+        self._lay.addWidget(self.table)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.table is None:
+            self._ensure_table()
+            if self._pending is not None:
+                self.apply(*self._pending)
 
     def apply(self, colors, spacing, icons, tags, dots=False):
+        self._pending = (colors, spacing, icons, tags, dots)
+        if self.table is None:
+            h = self.HEIGHTS.get(spacing, 38)
+            self.setFixedHeight(36 + h * len(self.ROWS))
+            return
         rows = self.ROWS
         for r, cols in enumerate(self.DOTS):
             self.table.item(r, 0).setData(tag_colors.ROLE, list(cols) if dots else None)
