@@ -47,7 +47,7 @@ ICONS = {
 
 _made = set()         # icon files known to be there
 _nav_icons = {}       # (name, color, on_color) -> QIcon
-_pix_cache = {}       # (name, color, width, px) -> QPixmap
+_svg_icons = {}       # (name, color, width) -> QIcon (DPR-independent)
 
 
 def _svg(name, color, width=1.8):
@@ -81,20 +81,21 @@ def nav_icon(name, color, on_color):
         ic.addFile(_svg(name, on_color), QSize(16, 16), QIcon.Mode.Selected)
     except Exception:
         pass
-    _nav_icons[key] = ic
+    if not ic.isNull():
+        _nav_icons[key] = ic
     return ic
 
 
 def icon_pixmap(name, color, px, width=1.8):
-    """Cached QPixmap rendered from a sidebar/row SVG icon."""
-    key = (name, color, width, px)
-    cached = _pix_cache.get(key)
-    if cached is not None:
-        return cached
-    p = icon_path(name, color, width)
-    pm = QIcon(p).pixmap(px, px) if p else QPixmap()
-    _pix_cache[key] = pm
-    return pm
+    """Render a sidebar/row SVG icon via a DPR-independent cached QIcon."""
+    key = (name, color, width)
+    ic = _svg_icons.get(key)
+    if ic is None:
+        p = icon_path(name, color, width)
+        ic = QIcon(p) if p else QIcon()
+        if not ic.isNull():
+            _svg_icons[key] = ic
+    return ic.pixmap(px, px) if not ic.isNull() else QPixmap()
 
 
 def check_box_icons(night, accent):

@@ -129,6 +129,23 @@ def _release_notes_html(releases, text, subtext, accent, headings=True):
     return "".join(out)
 
 
+_WEBP_DECODE_OK = None
+
+
+def _webp_can_decode():
+    """Whether Qt or mac_images can decode WebP in this build (cached once)."""
+    global _WEBP_DECODE_OK
+    if _WEBP_DECODE_OK is None:
+        if sys.platform in ("ios", "darwin"):
+            _WEBP_DECODE_OK = True
+        else:
+            try:
+                _WEBP_DECODE_OK = b"webp" in QImageReader.supportedImageFormats()
+            except Exception:
+                _WEBP_DECODE_OK = False
+    return _WEBP_DECODE_OK
+
+
 def _webp_size(path):
     """Read (width, height) from a WebP header without decoding pixels."""
     try:
@@ -170,7 +187,7 @@ class _Shot(QWidget):
     def _probe_size(path):
         if not path or not os.path.exists(path):
             return QSize()
-        sz = _webp_size(path) if path.lower().endswith(".webp") else None
+        sz = _webp_size(path) if path.lower().endswith(".webp") and _webp_can_decode() else None
         if sz is not None and sz.isValid() and sz.width() > 0 and sz.height() > 0:
             return sz
         sz = QImageReader(path).size()
@@ -2937,6 +2954,13 @@ class _BrowserPreview(QFrame):
         self.table = None
         self.delegate = None
         self._pending = None
+        self._col_widths = (108, 170)
+
+    def set_column_widths(self, c1, c2):
+        self._col_widths = (c1, c2)
+        if self.table is not None:
+            self.table.setColumnWidth(1, c1)
+            self.table.setColumnWidth(2, c2)
 
     def _ensure_table(self):
         if self.table is not None:
@@ -2962,8 +2986,8 @@ class _BrowserPreview(QFrame):
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(1, 108)
-        self.table.setColumnWidth(2, 170)
+        self.table.setColumnWidth(1, self._col_widths[0])
+        self.table.setColumnWidth(2, self._col_widths[1])
         hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._lay.addWidget(self.table)
 
@@ -3100,6 +3124,77 @@ def _settings_compact(widget) -> bool:
 def _settings_phone_width(widget) -> int:
     scr = widget.screen() or QApplication.primaryScreen()
     return scr.availableGeometry().width()
+
+
+_SYNC_PEER_RE = re.compile(r"_elemental_[0-9a-f]{10}\.json")
+
+
+def _count_sync_peers(media_dir: str, own_file: str) -> int:
+    """Count valid v==1 peer device_sync files in media_dir without touching mw or shared globals."""
+    if not media_dir:
+        return 0
+    files = None
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class _FindData(ctypes.Structure):
+                _fields_ = [
+                    ("dwFileAttributes", wt.DWORD), ("ftCreationTime", wt.FILETIME),
+                    ("ftLastAccessTime", wt.FILETIME), ("ftLastWriteTime", wt.FILETIME),
+                    ("nFileSizeHigh", wt.DWORD), ("nFileSizeLow", wt.DWORD),
+                    ("dwReserved0", wt.DWORD), ("dwReserved1", wt.DWORD),
+                    ("cFileName", wt.WCHAR * 260), ("cAlternateFileName", wt.WCHAR * 14),
+                ]
+
+            pattern = os.path.join(media_dir, "_elemental_*.json")
+            if len(pattern) < 255:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.FindFirstFileW.argtypes = [wt.LPCWSTR, ctypes.POINTER(_FindData)]
+                k32.FindFirstFileW.restype = wt.HANDLE
+                k32.FindNextFileW.argtypes = [wt.HANDLE, ctypes.POINTER(_FindData)]
+                k32.FindNextFileW.restype = wt.BOOL
+                k32.FindClose.argtypes = [wt.HANDLE]
+                k32.FindClose.restype = wt.BOOL
+                invalid = wt.HANDLE(-1).value
+                data = _FindData()
+                h = k32.FindFirstFileW(pattern, ctypes.byref(data))
+                if h and h == invalid:
+                    if ctypes.get_last_error() in (2, 3, 18):
+                        files = []
+                elif h:
+                    found = []
+                    try:
+                        while True:
+                            name = data.cFileName
+                            if _SYNC_PEER_RE.fullmatch(name):
+                                found.append(os.path.join(media_dir, name))
+                            if not k32.FindNextFileW(h, ctypes.byref(data)):
+                                if ctypes.get_last_error() == 18:
+                                    files = found
+                                break
+                    finally:
+                        k32.FindClose(h)
+        except Exception:
+            files = None
+    if files is None:
+        try:
+            with os.scandir(media_dir) as it:
+                files = [e.path for e in it if e.name.startswith("_elemental_") and _SYNC_PEER_RE.fullmatch(e.name)]
+        except OSError:
+            return 0
+    n = 0
+    for f in files:
+        if f == own_file:
+            continue
+        try:
+            with open(f, encoding="utf-8") as fh:
+                if json.load(fh).get("v") == 1:
+                    n += 1
+        except Exception:
+            pass
+    return n
 
 
 class HeatmapSettingsDialog(QDialog):
@@ -3418,6 +3513,7 @@ class HeatmapSettingsDialog(QDialog):
             if self._sync_status_cache is not None:
                 _apply_sync_note(now, *self._sync_status_cache)
                 return
+            # Perform all fast Anki / device_sync state checks on the main thread before scanning disk.
             try:
                 if not mw.pm.sync_auth():
                     self._sync_status_cache = ("account", 0)
@@ -3427,27 +3523,36 @@ class HeatmapSettingsDialog(QDialog):
                     self._sync_status_cache = ("media", 0)
                     _apply_sync_note(now, "media", 0)
                     return
+                on_saved = device_sync._on(self.cfg)
+                st = device_sync._load()
+                if not on_saved or on_saved - set(st["joined"]):
+                    self._sync_status_cache = ("waiting", 0)
+                    _apply_sync_note(now, "waiting", 0)
+                    return
+                if now != self._sync_was and any(a and not b for a, b in zip(now, self._sync_was)):
+                    _apply_sync_note(now, "waiting", 0)
+                    return
+                media_dir = mw.col.media.dir() if mw.col is not None else ""
+                own_file = device_sync._file(st) if media_dir else ""
             except Exception:
-                pass
-            if now != self._sync_was and any(a and not b for a, b in zip(now, self._sync_was)):
-                _apply_sync_note(now, "waiting", 0)
+                _apply_sync_note(now, "on", 0)
                 return
-            # device_sync.status(True) scans collection.media/ for other devices' files;
-            # run it off the UI thread so opening Settings doesn't stall on large media folders.
-            sync_note.setText(tx("On."))
+
+            # Scan collection.media/ off the UI thread using only immutable paths (zero mw/global races).
+            sync_note.setText("")
 
             def _bg():
                 try:
-                    return device_sync.status(True)
+                    return ("on", _count_sync_peers(media_dir, own_file))
                 except Exception:
-                    return None
+                    return ("on", 0)
 
             def _done(fut):
                 try:
                     res = fut.result()
                 except Exception:
-                    return
-                if res is None or gen != self._sync_gen:
+                    res = ("on", 0)
+                if gen != self._sync_gen:
                     return
                 self._sync_status_cache = res
                 try:
@@ -3461,7 +3566,7 @@ class HeatmapSettingsDialog(QDialog):
                 except TypeError:       # Anki before 2.1.45
                     mw.taskman.run_in_background(_bg, _done)
             except Exception:
-                res = device_sync.status(True)
+                res = _bg()
                 self._sync_status_cache = res
                 _apply_sync_note(now, *res)
         for lab in (sync_own, sync_note):
@@ -3629,7 +3734,6 @@ class HeatmapSettingsDialog(QDialog):
             if callable(parts):
                 self._lazy_parts[idx] = (parts, raw)
                 v.addStretch()
-                _when_first_shown(body, lambda n=idx: self._populate_page(n))
             else:
                 lazy_items = []
                 to_rowify = []
@@ -3646,7 +3750,6 @@ class HeatmapSettingsDialog(QDialog):
                     self._pending_rowify[idx] = to_rowify
                 if lazy_items:
                     self._lazy_parts[idx] = (lambda items=lazy_items: [fn() for fn in items], raw)
-                    _when_first_shown(body, lambda n=idx: self._populate_page(n))
                 v.addStretch()
                 if raw:
                     _tidy_page(body)
@@ -3694,14 +3797,11 @@ class HeatmapSettingsDialog(QDialog):
 
         help_text.attach(self)
         # Putting a page in the window styles everything on it (half of the time this window took
-        # to open): the page you see goes in now, the others one at a time once it's up (_mount).
+        # to open): only the page you see mounts now; the others mount on demand in _on_nav / _on_search.
         self._waiting = {}
         for n in range(len(self._pages)):
             self._waiting[n] = QWidget()
             self.stack.addWidget(self._waiting[n])
-        self._mounter = QTimer(self)
-        self._mounter.setInterval(30)
-        self._mounter.timeout.connect(self._mount_next)
         self.finished.connect(self._drop_waiting)
 
         # Scrolling the page with the pointer over a dropdown, number box or slider
@@ -3723,7 +3823,7 @@ class HeatmapSettingsDialog(QDialog):
         self.nav.setCurrentItem(self._pages[last][0])
 
     def _populate_page(self, n):
-        """Build lazy page content (e.g. Version history, AnKing, AI card) on first show or search."""
+        """Build lazy page content (e.g. Version history, AnKing, AI card) before mounting."""
         spec = self._lazy_parts.pop(n, None)
         if spec is None:
             return
@@ -3740,14 +3840,6 @@ class HeatmapSettingsDialog(QDialog):
             at += 1
         if raw:
             _tidy_page(body)
-        from . import help_text as _ht
-        _ht.attach(self, root=body)
-        if self._phone_width:
-            try:
-                from . import settings_phone
-                settings_phone.fit(body, self._phone_width)
-            except Exception:
-                _log_exc()
 
     def _mount(self, n):
         """Put page n in the window, in its placeholder's spot."""
@@ -3755,6 +3847,7 @@ class HeatmapSettingsDialog(QDialog):
         if ph is None:
             return
         page, body = self._pages[n][1], self._pages[n][2]
+        self._populate_page(n)
         for part in self._pending_rowify.pop(n, ()):
             self._rowify(part)
         # A description that opens its card: room above it and a line under it
@@ -3803,18 +3896,15 @@ class HeatmapSettingsDialog(QDialog):
 
     def _drop_waiting(self, _r=None):
         """Closed before every page was in: those have no window to be deleted with."""
-        self._mounter.stop()
-        for n in self._waiting:
+        self._sync_gen += 1
+        for n in list(self._waiting):
             scroll, body = self._pages[n][1], self._pages[n][2]
             if scroll.widget() is None:
                 body.deleteLater()
             scroll.deleteLater()
-
-    def _mount_next(self):
-        if self._waiting:
-            self._mount(min(self._waiting))
-        else:
-            self._mounter.stop()
+        self._waiting.clear()
+        self._pending_rowify.clear()
+        self._lazy_parts.clear()
 
     def _go_compact(self, sidebar, rv):
         """A narrow screen (a phone, e.g. Anki on iOS through Kioku): no sidebar. A bar on top
@@ -3959,11 +4049,11 @@ class HeatmapSettingsDialog(QDialog):
         if len(found) > 1:
             v.addWidget(QLabel(tx("Note types:")))
         for nt, n in found:
-            chk = QCheckBox(nt["name"] + "  ·  " + txn(n, "{n} notes", "{n} notes"))
+            chk = QCheckBox(nt["name"] + "  ·  " + txn(n, "{n} notes", "{n} notes"), card)
             chk.setChecked(True)
+            v.addWidget(chk)
             chk.setVisible(len(found) > 1)
             self.ak_types[nt["id"]] = chk
-            v.addWidget(chk)
         if len(found) == 1:
             nt, n = found[0]
             one = QLabel(txn(n, "For <b>{name}</b> · {n} notes", "For <b>{name}</b> · {n} notes", name=nt["name"]))
@@ -4313,8 +4403,6 @@ class HeatmapSettingsDialog(QDialog):
     def _on_search(self, text):
         for n in list(self._waiting):
             self._mount(n)
-        for n in list(self._lazy_parts):
-            self._populate_page(n)
         q = text.strip().lower()
         self._matches = {}
         strong = set()      # pages where the word is in a visible label, not just a tooltip or list item
@@ -4462,11 +4550,11 @@ class HeatmapSettingsDialog(QDialog):
             if mac_wallpapers.ON:
                 self._mac_row_update()
             self._theme_strips[stack.currentIndex()].show_key(self._theme_key)
-        self.theme_tabs.picked.connect(tab)
-        tab(self.theme_tabs.value())
         outer.addWidget(stack)
         if mac_wallpapers.ON:
             outer.addWidget(self._mac_row)
+        self.theme_tabs.picked.connect(tab)
+        tab(self.theme_tabs.value())
         for card in self._theme_cards:
             card.set_selected(card.key == self._theme_key)
         if photo_packs.busy():
@@ -5578,10 +5666,6 @@ class HeatmapSettingsDialog(QDialog):
                     self.journal_deck_combo.addItem(d_name.replace("::", " › "), d_id)
         except Exception:
             pass
-        if self.journal_deck_combo.count() > 25:
-            self.journal_deck_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            self.journal_deck_combo.setMinimumContentsLength(22)
-            self.journal_deck_combo.setMaximumWidth(300)
         self.journal_deck_combo.setCurrentIndex(max(0, self.journal_deck_combo.findData(int(self.cfg.get("journal_deck", 0) or 0))))
         j_scope.addWidget(self.journal_deck_combo)
         j_scope.addStretch()
@@ -6407,7 +6491,13 @@ class HeatmapSettingsDialog(QDialog):
 
         self.day_topic_tag.currentTextChanged.connect(lambda _t: example())
         self.day_topic_level.valueChanged.connect(lambda _v: example())
-        example()
+        has_prefix = bool(self.day_topic_tag.currentText().strip().strip(":"))
+        self.day_topic_level.setEnabled(has_prefix)
+        self.stats_topic_level.setEnabled(has_prefix)
+        if has_prefix:
+            _when_first_shown(self.day_topic_example, example)
+        else:
+            example()
         layout.addStretch()
         widget.setLayout(layout)
         return widget

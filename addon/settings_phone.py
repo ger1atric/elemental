@@ -251,8 +251,11 @@ def fit(body: QWidget, width: int) -> None:
         elif isinstance(w, QLineEdit) and w.text().startswith("#"):         # a color: all of it in view
             w.setFixedWidth(QFontMetrics(w.font()).horizontalAdvance("#DDDDDD") + 26)
         elif w.objectName() == "hmBrowserPreview":      # its first column is what's left over
-            w.table.setColumnWidth(1, 88)
-            w.table.setColumnWidth(2, 100)
+            if hasattr(w, "set_column_widths"):
+                w.set_column_widths(88, 100)
+            elif getattr(w, "table", None) is not None:
+                w.table.setColumnWidth(1, 88)
+                w.table.setColumnWidth(2, 100)
         elif w.objectName() == "hmSegBox" and w.minimumSizeHint().width() > _room(w, body, width) - 28:
             _segments(w)
         elif isinstance(w, (QCheckBox, QPushButton)) and w.text() and not w.isHidden():
