@@ -3552,7 +3552,7 @@ class HeatmapSettingsDialog(QDialog):
             (tx("HELP"), tx("Support Elemental"), "support", tx("Elemental is free. Here's how you can help."),
              [more.thumb_card(pal, SL.icon_path, lambda: self._thumb_given()),
               *([more.realm_card(pal, _Shot)] if more.show_realm() else [])], True),
-            (tx("HELP"), tx("Version history"), "history", tx("What each update added."), self.create_history_page(night), True),
+            (tx("HELP"), tx("Version history"), "history", tx("What each update added."), lambda: self.create_history_page(night), True),
         ]
 
         pages = [p for p in pages if p]
@@ -3599,6 +3599,7 @@ class HeatmapSettingsDialog(QDialog):
 
         self.stack = QStackedWidget()
         self._pages = []        # (nav item, scroll area, body, section header item)
+        self._lazy_parts = {}   # page index -> (parts_fn, raw) populated on first show or search
         header_items = {}
         for section, title, ic, sub, parts, raw in pages:
             if section and section not in header_items:
@@ -3621,21 +3622,26 @@ class HeatmapSettingsDialog(QDialog):
             d.setObjectName("hmPageSub")
             d.setWordWrap(True)
             v.addWidget(d)
-            for part in parts:
-                if not raw and isinstance(part, QGroupBox):
-                    if not part.property("hmRowsDone"):
-                        rowify(part)
-                    part.setTitle(part.title().upper())
-                v.addWidget(part)
-            v.addStretch()
-            if raw:
-                _tidy_page(body)
+            idx = len(self._pages)
+            if callable(parts):
+                self._lazy_parts[idx] = (parts, raw)
+                v.addStretch()
+                _when_first_shown(body, lambda n=idx: self._populate_page(n))
+            else:
+                for part in parts:
+                    if not raw and isinstance(part, QGroupBox):
+                        if not part.property("hmRowsDone"):
+                            rowify(part)
+                        part.setTitle(part.title().upper())
+                    v.addWidget(part)
+                v.addStretch()
+                if raw:
+                    _tidy_page(body)
             scroll = QScrollArea()
             scroll.setObjectName("hmPage")
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            scroll.setWidget(body)
             if touch.phone():
                 from . import settings_phone
                 settings_phone.swipe(scroll)
@@ -3715,12 +3721,35 @@ class HeatmapSettingsDialog(QDialog):
         self.nav.setCurrentItem(self._pages[last][0])
         self._mounter.start()
 
+    def _populate_page(self, n):
+        """Build lazy page content (e.g. Version history) on first show or search."""
+        spec = self._lazy_parts.pop(n, None)
+        if spec is None:
+            return
+        make_parts, raw = spec
+        body = self._pages[n][2]
+        v = body.layout()
+        at = max(0, v.count() - 1)      # before the trailing stretch
+        for part in make_parts():
+            v.insertWidget(at, part)
+            at += 1
+        if raw:
+            _tidy_page(body)
+        if self._phone_width:
+            try:
+                from . import settings_phone
+                settings_phone.fit(body, self._phone_width)
+            except Exception:
+                _log_exc()
+
     def _mount(self, n):
         """Put page n in the window, in its placeholder's spot."""
         ph = self._waiting.pop(n, None)
         if ph is None:
             return
-        page = self._pages[n][1]
+        page, body = self._pages[n][1], self._pages[n][2]
+        if page.widget() is None:
+            page.setWidget(body)
         self.stack.insertWidget(n, page)
         self.stack.removeWidget(ph)
         ph.deleteLater()
@@ -3751,7 +3780,10 @@ class HeatmapSettingsDialog(QDialog):
         """Closed before every page was in: those have no window to be deleted with."""
         self._mounter.stop()
         for n in self._waiting:
-            self._pages[n][1].deleteLater()
+            scroll, body = self._pages[n][1], self._pages[n][2]
+            if scroll.widget() is None:
+                body.deleteLater()
+            scroll.deleteLater()
 
     def _mount_next(self):
         if self._waiting:
@@ -4256,6 +4288,8 @@ class HeatmapSettingsDialog(QDialog):
     def _on_search(self, text):
         for n in list(self._waiting):
             self._mount(n)
+        for n in list(self._lazy_parts):
+            self._populate_page(n)
         q = text.strip().lower()
         self._matches = {}
         strong = set()      # pages where the word is in a visible label, not just a tooltip or list item
@@ -4990,12 +5024,7 @@ class HeatmapSettingsDialog(QDialog):
 
         layout.addStretch()
         widget.setLayout(layout)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidget(widget)
-        return scroll
+        return widget
 
     def create_reminders_tab(self):
         """Reminders: the pill under your decks that rolls through these, in this order.
@@ -5556,13 +5585,7 @@ class HeatmapSettingsDialog(QDialog):
         layout.addWidget(custom_modes_group)
 
         widget.setLayout(layout)
-
-        # Wrap in scroll area since content is long
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidget(widget)
-        return scroll
+        return widget
 
     def create_graphs_tab(self):
         widget = QWidget()
@@ -6017,12 +6040,7 @@ class HeatmapSettingsDialog(QDialog):
 
         layout.addStretch()
         widget.setLayout(layout)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidget(widget)
-        return scroll
+        return widget
 
     def _open_backtest_dialog(self):
         """The forecast check for the deck chosen above ("Most recent": the deck you last
@@ -6901,10 +6919,6 @@ class HeatmapSettingsDialog(QDialog):
         return widget
 
     def create_browser_tab(self):
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-
         widget = QWidget()
         layout = QVBoxLayout()
 
@@ -7211,8 +7225,7 @@ class HeatmapSettingsDialog(QDialog):
 
         layout.addStretch()
         widget.setLayout(layout)
-        scroll.setWidget(widget)
-        return scroll
+        return widget
 
     def _load_theme_to_custom(self):
         """Load selected preset theme colors into custom color inputs.
