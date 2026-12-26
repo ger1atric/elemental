@@ -12246,7 +12246,181 @@ for _h, _f in ((getattr(gui_hooks, "operation_did_execute", None), _on_deck_coun
     _h.append(_f)
 
 
+_CALM_OV_GEN = 0
+_CALM_OV_EST_CACHE = {}   # (path, did, counts, cutoff, est_on, desk, finish_clock, model_ref) -> (ts, secs)
+_CALM_OV_EST_TTL = 60.0
+_CALM_OV_EST_MAX = 256
+_CALM_OV_PENDING = None   # (gen, path, did, txt, fade)
+
+_CALM_OV_FIN_JS = r"""(function (gen, txt, fade) {
+  var el = document.getElementById('hm-ov-fin');
+  if (!el) return;
+  var g = el.dataset.gen;
+  if (g && Number(g) !== gen) return;
+  var waiting = el.classList.contains('wait');
+  if (txt) {
+    if (!waiting && el.textContent === txt && el.style.display !== 'none') return;
+    if (fade && waiting) {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity .16s ease';
+    }
+    el.textContent = txt;
+    el.classList.remove('wait');
+    el.style.display = '';
+    if (fade && waiting) {
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () { el.style.opacity = '1'; });
+      });
+    }
+  } else {
+    el.textContent = '';
+    el.classList.remove('wait');
+    el.style.display = 'none';
+  }
+})(%d, %s, %s);"""
+
+
+def _calm_ov_secs_from_est(est):
+    if not est:
+        return None
+    return sum(est[k]["mean"] for k in ("reviews", "new") if est[k]["n"]) or None
+
+
+def _calm_ov_fallback_secs(left: int, cutoff: int, path: str | None = None):
+    if not left:
+        return None
+    since = (cutoff - 14 * 86400) * 1000
+    if path is not None:
+        conn = time_left.estimator.connect(path)
+        try:
+            row = conn.execute("SELECT avg(time) FROM revlog WHERE id > ? AND time > 0", (since,)).fetchone()
+            ms = row[0] if row else None
+        finally:
+            conn.close()
+    else:
+        ms = mw.col.db.scalar("SELECT avg(time) FROM revlog WHERE id > ? AND time > 0", since)
+    return left * ms / 1000 if ms else None
+
+
+def _calm_ov_cache_put(key, secs) -> None:
+    if len(_CALM_OV_EST_CACHE) >= _CALM_OV_EST_MAX:
+        _CALM_OV_EST_CACHE.clear()
+    _CALM_OV_EST_CACHE[key] = (time.monotonic(), secs)
+
+
+def _inject_calm_ov_fin(web, gen: int, txt: str, fade: bool) -> None:
+    if web is None:
+        return
+    try:
+        web.eval(_CALM_OV_FIN_JS % (int(gen), json.dumps(txt), "true" if fade else "false"))
+    except Exception:
+        pass
+
+
+def _calm_ov_inject_on_load(web) -> None:
+    p = _CALM_OV_PENDING
+    if p is None or web is not getattr(mw, "web", None) or mw.state != "overview":
+        return
+    gen, path, did, txt, fade = p
+    if gen != _CALM_OV_GEN or mw.col is None or getattr(mw.col, "path", None) != path:
+        return
+    try:
+        if int(mw.col.decks.current()["id"]) != did:
+            return
+    except Exception:
+        return
+    _inject_calm_ov_fin(web, gen, txt, fade)
+
+
+def _calm_ov_on_state(new_state, old_state) -> None:
+    global _CALM_OV_GEN, _CALM_OV_PENDING
+    if old_state == "overview" and new_state != "overview":
+        _CALM_OV_GEN += 1
+        _CALM_OV_PENDING = None
+
+
+def _calm_ov_clear_cache(*_args, **_kwargs) -> None:
+    global _CALM_OV_GEN, _CALM_OV_PENDING
+    _CALM_OV_GEN += 1
+    _CALM_OV_PENDING = None
+    _CALM_OV_EST_CACHE.clear()
+
+
+for _h, _f in ((gui_hooks.state_will_change, _calm_ov_on_state),
+               (gui_hooks.webview_did_inject_style_into_page, _calm_ov_inject_on_load),
+               (gui_hooks.sync_did_finish, _calm_ov_clear_cache),
+               (gui_hooks.profile_will_close, _calm_ov_clear_cache),
+               (gui_hooks.profile_did_open, _calm_ov_clear_cache)):
+    try:
+        _h.remove(_f)
+    except Exception:
+        pass
+    _h.append(_f)
+
+
+def _start_calm_ov_estimate(gen: int, cache_key, path: str, did: int, left: int, cutoff: int,
+                            prep, finish_clock: bool, fade: bool, had_cached: bool) -> bool:
+    col_ref = mw.col
+
+    def work():
+        est = time_left.estimate_run(prep)
+        s = _calm_ov_secs_from_est(est)
+        if not s:
+            s = _calm_ov_fallback_secs(left, cutoff, path=path)
+        return s
+
+    def done(fut) -> None:
+        global _CALM_OV_PENDING
+        if gen != _CALM_OV_GEN:
+            try:
+                fut.exception()
+            except Exception:
+                pass
+            return
+        ok = True
+        try:
+            s = fut.result()
+        except Exception:
+            _log_exc()
+            if had_cached:
+                return
+            s = None
+            ok = False
+        if mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
+            return
+        if ok:
+            _calm_ov_cache_put(cache_key, s)
+        if mw.state != "overview":
+            return
+        try:
+            if int(mw.col.decks.current()["id"]) != did:
+                return
+        except Exception:
+            return
+        txt = calm_home.finish_text(s, finish_clock)
+        _CALM_OV_PENDING = (gen, path, did, txt, fade)
+        _inject_calm_ov_fin(getattr(mw, "web", None), gen, txt, fade)
+
+    try:
+        mw.taskman.run_in_background(work, done, uses_collection=False)
+        return True
+    except TypeError:
+        try:
+            mw.taskman.run_in_background(work, done)
+            return True
+        except Exception:
+            _log_exc()
+            return False
+    except Exception:
+        _log_exc()
+        return False
+
+
 def _calm_overview_html(cfg, table: str) -> str:
+    global _CALM_OV_GEN, _CALM_OV_PENDING
+    _CALM_OV_GEN += 1
+    gen = _CALM_OV_GEN
+    _CALM_OV_PENDING = None
     deck = mw.col.decks.current()
     did = deck["id"]
     counts = list(mw.col.sched.counts())
@@ -12255,21 +12429,46 @@ def _calm_overview_html(cfg, table: str) -> str:
     done, waiting = _cards_today(ids)
     total = _deck_total_cards(deck_ids)
     left = sum(counts[:3])
+    finish_clock = not time_left.show_left()
     secs = None
+    fin_pending = False
     if left:
-        try:
-            est = time_left.estimate(did, counts) if time_left._conf().get("time_estimate_enabled") else None
-        except Exception:
-            est = None
-        if est:
-            secs = sum(est[k]["mean"] for k in ("reviews", "new") if est[k]["n"]) or None
-        if not secs:
-            ms = mw.col.db.scalar("SELECT avg(time) FROM revlog WHERE id > ? AND time > 0",
-                                  (mw.col.sched.day_cutoff - 14 * 86400) * 1000)
-            secs = left * ms / 1000 if ms else None
+        path = getattr(mw.col, "path", None)
+        cutoff = int(mw.col.sched.day_cutoff)
+        tl_cfg = time_left._conf()
+        est_on = bool(tl_cfg.get("time_estimate_enabled"))
+        desk = bool(tl_cfg.get("time_desk_time", True))
+        model_ref = getattr(time_left, "_model_gen", id(getattr(time_left, "_model", None)))
+        cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, finish_clock, model_ref)
+        cached = _CALM_OV_EST_CACHE.get(cache_key)
+        fresh = cached is not None and (time.monotonic() - cached[0]) < _CALM_OV_EST_TTL
+        if fresh:
+            secs = cached[1]
+        elif est_on:
+            had_cached = cached is not None
+            if had_cached:
+                secs = cached[1]
+            try:
+                prep = time_left.estimate_prep(did, counts)
+            except Exception:
+                prep = None
+            if prep is not None:
+                fade = bool(brand.motion_ok(lowpower.motion(cfg)))
+                started = _start_calm_ov_estimate(gen, cache_key, path, int(did), left, cutoff,
+                                                  prep, finish_clock, fade, had_cached)
+                if started:
+                    fin_pending = not had_cached
+                elif not had_cached:
+                    secs = _calm_ov_fallback_secs(left, cutoff)
+            elif not had_cached:
+                secs = _calm_ov_fallback_secs(left, cutoff)
+        else:
+            secs = _calm_ov_fallback_secs(left, cutoff)
+            _calm_ov_cache_put(cache_key, secs)
     m = re.search(r"class=later-count[^>]*>\s*(\d+)", table)
-    return calm_home.overview_html(cfg, deck["name"], total, counts, done, secs, not time_left.show_left(),
-                                   int(m.group(1)) if m else None, waiting)
+    return calm_home.overview_html(cfg, deck["name"], total, counts, done, secs, finish_clock,
+                                   int(m.group(1)) if m else None, waiting,
+                                   fin_id="hm-ov-fin", fin_pending=fin_pending, fin_gen=gen)
 
 
 def _deck_heatmap_html(cfg):
