@@ -50,6 +50,7 @@ _cur = None             # the card on screen: {"cid", "q0", "a0", "away", "since
                         # edit: 1 = editor or browser opened, 2 = lookup key pressed;
                         # scroll: you scrolled it (stored as edit's SCROLLED bit)
 _today = []             # rows answered since the last day cutoff: (cid, t_ms, q, a, away, edit)
+_schema_ok = set()      # paths whose WAL/table/indexes have been ensured this session
 
 
 def setup(enabled, lookup_key=lambda: "", scroll_out=lambda: False) -> None:
@@ -106,20 +107,19 @@ def _open() -> None:
         name = re.sub(r"[^\w-]", "_", mw.pm.name or "profile")
         os.makedirs(_dir, exist_ok=True)
         _path = os.path.join(_dir, f"focus_log_{name}.sqlite")
-        db = _connect()
-        try:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("CREATE TABLE IF NOT EXISTS log (cid INTEGER, t INTEGER, q REAL, a REAL, "
-                       "away REAL, edit INTEGER)")
-            db.execute("CREATE INDEX IF NOT EXISTS log_t ON log (t)")
-            db.execute("CREATE INDEX IF NOT EXISTS log_cid ON log (cid, t)")     # the model fit's join
-            db.execute("DELETE FROM log WHERE t < ?", (int((time.time() - KEEP_DAYS * 86400) * 1000),))
-            db.commit()
-            since = int((mw.col.sched.day_cutoff - 86400) * 1000)
-            _today = list(db.execute("SELECT cid, t, q, a, away, edit FROM log WHERE t >= ?", (since,)))
-        finally:
-            db.close()
-        _submit(_fold, _path)
+        since = int((mw.col.sched.day_cutoff - 86400) * 1000)
+        if os.path.exists(_path):
+            db = _connect()
+            try:
+                _today = list(db.execute("SELECT cid, t, q, a, away, edit FROM log WHERE t >= ?", (since,)))
+            except sqlite3.OperationalError:
+                _today = []
+            finally:
+                db.close()
+        else:
+            _today = []
+            _schema_ok.discard(_path)
+        _submit(_maintain, _path)
     except Exception:
         _path = None
 
@@ -154,9 +154,22 @@ def _checkpoint(db, wait: bool = False) -> None:
         pass
 
 
+def _ensure_schema(db: sqlite3.Connection) -> None:
+    mode = (db.execute("PRAGMA journal_mode").fetchone() or ("",))[0]
+    if str(mode).lower() != "wal":
+        db.execute("PRAGMA journal_mode=WAL")
+    db.execute("CREATE TABLE IF NOT EXISTS log (cid INTEGER, t INTEGER, q REAL, a REAL, "
+               "away REAL, edit INTEGER)")
+    db.execute("CREATE INDEX IF NOT EXISTS log_t ON log (t)")
+    db.execute("CREATE INDEX IF NOT EXISTS log_cid ON log (cid, t)")     # the model fit's join
+
+
 def _write(path: str, row) -> None:
     db = _connect(path)
     try:
+        if path not in _schema_ok:
+            _ensure_schema(db)
+            _schema_ok.add(path)
         db.execute("INSERT INTO log VALUES (?, ?, ?, ?, ?, ?)", row)
         db.commit()
         if _wal_size(path) > WAL_LIMIT:
@@ -165,8 +178,29 @@ def _write(path: str, row) -> None:
         db.close()
 
 
+def _maintain(path: str) -> None:
+    """On the writer thread at profile open: ensure schema, prune old rows, and fold WAL."""
+    if not path:
+        return
+    try:
+        db = _connect(path)
+    except sqlite3.Error:
+        return
+    try:
+        _ensure_schema(db)
+        _schema_ok.add(path)
+        db.execute("DELETE FROM log WHERE t < ?", (int((time.time() - KEEP_DAYS * 86400) * 1000),))
+        db.commit()
+        if _wal_size(path) > 0:
+            _checkpoint(db, wait=False)
+    except sqlite3.Error:
+        pass
+    finally:
+        db.close()
+
+
 def _fold(path: str) -> None:
-    """At profile open and close: fold back whatever the -wal file holds."""
+    """At profile close: fold back whatever the -wal file holds."""
     if not path or _wal_size(path) == 0:
         return
     try:
