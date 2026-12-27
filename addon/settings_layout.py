@@ -6,10 +6,12 @@ The settings themselves are built as before, by the tabs in __init__.py; this on
 widgets into rows, so every control keeps its own signals and how it saves."""
 import os
 import re
+import traceback
 
-from aqt.qt import (QAbstractButton, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QEvent, QFormLayout,
-                    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QIcon, QLabel, QLayout, QLineEdit, QObject,
-                    QPixmap, QPushButton, QScrollArea, QSize, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget, Qt)
+from aqt.qt import (QAbstractButton, QAbstractItemView, QButtonGroup, QCheckBox, QColor, QComboBox, QEvent,
+                    QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QIcon, QLabel, QLayout, QLineEdit, QObject,
+                    QPainter, QPixmap, QPushButton, QRectF, QScrollArea, QSize, QSizePolicy, QSlider, QStyle,
+                    QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget, Qt)
 
 from . import lang
 from .lang import num, tx, txn
@@ -41,6 +43,7 @@ ICONS = {
     "chev": '<path d="M9 6l6 6-6 6"/>',
     "down": '<path d="M7 10l5 5 5-5"/>',
     "up": '<path d="M7 14l5-5 5 5"/>',
+    "check": '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
     "search": '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>',
 }
 
@@ -941,3 +944,82 @@ class StepPills(QWidget):
                 self._draw()
                 return True
         return False
+
+
+# ── the lists that drop down from combo boxes ───────────────────────
+class _MenuRow(QStyledItemDelegate):
+    """A row of a combo box's list: rounded when the pointer is on it, a check on the chosen one."""
+
+    def __init__(self, combo, pal):
+        super().__init__(combo)
+        self.combo, self.pal = combo, pal
+        self.check = QIcon(icon_path("check", pal["accent"], 2.4))
+
+    @staticmethod
+    def _line(index):
+        return index.data(Qt.ItemDataRole.AccessibleDescriptionRole) == "separator"
+
+    def sizeHint(self, option, index):
+        if self._line(index):
+            return QSize(0, 9)
+        return QSize(self.combo.view().fontMetrics().horizontalAdvance(str(index.data() or "")) + 52, 28)
+
+    def paint(self, p, option, index):
+        r = option.rect
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._line(index):
+            p.fillRect(r.x() + 8, r.center().y(), r.width() - 16, 1, QColor(self.pal["border2"]))
+            p.restore()
+            return
+        on = bool(option.state & QStyle.StateFlag.State_Enabled)
+        if on and option.state & QStyle.StateFlag.State_Selected:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(self.pal["accent_soft"]))
+            p.drawRoundedRect(QRectF(r).adjusted(0, 1, 0, -1), 6, 6)
+        p.setFont(option.font)
+        p.setPen(QColor(self.pal["text"] if on else self.pal["faint"]))
+        words = r.adjusted(10, 0, -32, 0)
+        p.drawText(words, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                   option.fontMetrics.elidedText(str(index.data() or ""), Qt.TextElideMode.ElideRight, words.width()))
+        if index.row() == self.combo.currentIndex():
+            self.check.paint(p, r.right() - 23, r.center().y() - 6, 14, 14)
+        p.restore()
+
+
+class ComboMenus(QObject):
+    """Gives a combo box's list the window's look, just before it first opens."""
+
+    def __init__(self, pal, parent=None):
+        super().__init__(parent)
+        self.pal = pal
+
+    def eventFilter(self, combo, e):
+        if e.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress) and not combo.property("hmMenu"):
+            combo.setProperty("hmMenu", True)
+            try:
+                self.dress(combo)
+            except Exception:
+                traceback.print_exc()
+        return False
+
+    def dress(self, combo):
+        c, view = self.pal, combo.view()
+        combo.setItemDelegate(_MenuRow(combo, c))
+        combo.setMaxVisibleItems(14)
+        view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        view.setStyleSheet(
+            f"QAbstractItemView {{ background: {c['card']}; color: {c['text']}; border: 1px solid {c['border2']}; border-radius: 10px; padding: 4px; outline: 0; }}"
+            "QScrollBar:vertical { width: 8px; background: transparent; margin: 2px 0px; }"
+            f"QScrollBar::handle:vertical {{ background: {c['scroll']}; border-radius: 4px; min-height: 28px; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }")
+        view.setMinimumWidth(min(420, max(view.sizeHintForColumn(0) + 12, 0)))
+        box = view.window()
+        if box is not combo.window():       # the list's own window: only the rounded list shows
+            box.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+            box.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            box.setObjectName("hmMenuBox")
+            box.setStyleSheet("#hmMenuBox { background: transparent; border: none; }")

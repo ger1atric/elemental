@@ -2224,6 +2224,7 @@ def _settings_css(night):
     c = dict(_settings_palette(night))
     c["down"] = _sl.icon_path("down", c["sub"], 2.2)
     c["up"] = _sl.icon_path("up", c["sub"], 2.2)
+    c["list"] = "" if touch.phone() else "combobox-popup: 0;"      # a list under the box (settings_layout.ComboMenus)
     try:
         sw = _switch_icons(night, c["accent"])
         cb = _sl.check_box_icons(night, c["accent"])
@@ -2307,7 +2308,7 @@ QToolButton#hmStepAdd {{ border: 1px dashed {border2}; border-radius: 11px; back
 QToolButton#hmStepAdd:hover {{ background: {hover}; }}
 QToolButton#hmStepAdd:disabled {{ color: {faint}; }}
 QLineEdit#hmStepEdit {{ border: 1px solid {accent}; border-radius: 11px; padding: 1px 8px; background: {card}; color: {text}; font-size: 12px; }}
-QComboBox {{ border: 1px solid {border2}; border-radius: 7px; padding: 3px 22px 3px 9px; background: {card}; color: {text}; min-height: 19px; }}
+QComboBox {{ border: 1px solid {border2}; border-radius: 7px; padding: 3px 22px 3px 9px; background: {card}; color: {text}; min-height: 19px; {list} }}
 QComboBox:hover {{ background: {hover}; }}
 QComboBox:disabled {{ color: {faint}; }}
 QComboBox::drop-down {{ border: none; width: 20px; subcontrol-origin: padding; subcontrol-position: center right; }}
@@ -2864,7 +2865,7 @@ class _MoreCard(QWidget):
     def __init__(self, size, scale, paths, title, sub, night, on_click):
         super().__init__()
         self.W, self.H, self.scale = *size, scale
-        self.paths, self.title, self.sub, self.night, self.on_click = paths[:6], title, sub, night, on_click
+        self.paths, self.title, self.sub, self.night, self.on_click = paths[:3], title, sub, night, on_click
         self.setFixedSize(round(self.W * scale), round(self.H * scale))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.over = False
@@ -2888,7 +2889,12 @@ class _MoreCard(QWidget):
             self.on_click()
         self._down = False
 
+    def set_info(self, paths, title, sub):
+        self.paths, self.title, self.sub = paths[:3], title, sub
+        self.update()
+
     def paintEvent(self, e):
+        # three of the photos side by side, with the name where the other cards have theirs
         W, H = self.W, self.H
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -2898,29 +2904,35 @@ class _MoreCard(QWidget):
         clip.addRoundedRect(QRectF(1.5, 1.5, W - 3, H - 3), 10, 10)
         p.save()
         p.setClipPath(clip)
-        p.fillRect(QRectF(0, 0, W, H), QColor("#17191f" if self.night else "#ffffff"))
-        p.setOpacity(.34 if self.over else .24)
-        w, h = (W - 4) / 3, (H - 2) / 2
-        for n, path in enumerate(self.paths):
-            img = _theme_thumb(path, round(w * self.scale * 2), round(h * self.scale * 2))
+        p.fillRect(QRectF(0, 0, W, H), QColor("#262629" if self.night else "#ffffff"))
+        n = max(1, len(self.paths))
+        w = (W - 3 - 2 * (n - 1)) / n
+        for i, path in enumerate(self.paths):
+            box = QRectF(1.5 + i * (w + 2), 1.5, w, H - 3)
+            img = _theme_thumb(path, round(W * self.scale * 2), round(H * self.scale * 2))
             if img is None or img.isNull():
                 continue
-            k = min(img.width() / w, img.height() / h)
-            p.drawImage(QRectF(n % 3 * (w + 2), n // 3 * (h + 2), w, h), img,
-                        QRectF((img.width() - w * k) / 2, (img.height() - h * k) / 2, w * k, h * k))
+            k = min(img.width() / box.width(), img.height() / box.height())
+            iw, ih = box.width() * k, box.height() * k
+            p.drawImage(box, img, QRectF((img.width() - iw) / 2, (img.height() - ih) / 2, iw, ih))
+        dim = QLinearGradient(0, H * .35, 0, H)
+        dim.setColorAt(0, QColor(0, 0, 0, 0))
+        dim.setColorAt(1, QColor(0, 0, 0, 175))
+        p.fillRect(QRectF(0, 0, W, H), dim)
+        if self.over:
+            p.fillRect(QRectF(0, 0, W, H), QColor(255, 255, 255, 22))
         p.restore()
         p.setPen(QPen(QColor("#3a3a3e" if self.night else "#dcdce1"), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(QRectF(1.5, 1.5, W - 3, H - 3), 10, 10)
-        for text, size, weight, y, h, color in (
-                (self.title, 13, QFont.Weight.DemiBold, H / 2 - (18 if self.sub else 9), 18, "#ffffff" if self.night else "#1d1d1f"),
-                (self.sub, 10.5, QFont.Weight.Normal, H / 2 + 1, 15, "#c9ccd4" if self.night else "#55555c")):
+        for text, size, weight, side in ((self.title, 12, QFont.Weight.DemiBold, Qt.AlignmentFlag.AlignLeft),
+                                         (self.sub, 11, QFont.Weight.Normal, Qt.AlignmentFlag.AlignRight)):
             f = p.font()
-            f.setPixelSize(round(size))
+            f.setPixelSize(size)
             f.setWeight(weight)
             p.setFont(f)
-            p.setPen(QColor(color))
-            p.drawText(QRectF(8, y, W - 16, h), Qt.AlignmentFlag.AlignCenter, text)
+            p.setPen(QColor(255, 255, 255, 255 if size == 12 else 215))
+            p.drawText(QRectF(12, H - 24, W - 24, 16), side | Qt.AlignmentFlag.AlignVCenter, text)
         p.end()
 
 
@@ -2973,6 +2985,7 @@ class _ThemeStrip(QWidget):
         row.addWidget(self.right)
         self._home = None
         self._wrapping = False
+        self._closing = None        # (animation, its last step), while a removed card's gap closes
         bar = self.scroll.horizontalScrollBar()
         bar.valueChanged.connect(self._moved)
         bar.rangeChanged.connect(lambda *_a: self._moved(bar.value()))
@@ -3044,6 +3057,150 @@ class _ThemeStrip(QWidget):
                 bar.setValue(bar.value() - d.y())
                 return True
         return super().eventFilter(obj, e)
+
+    # ── cards taken out, and the row made again: neither moves what's in view ──
+    CLOSE_MS = 240
+
+    def _lay_out(self):
+        """Lay the row out now, so its places and the scroll range are right at once."""
+        inner = self.scroll.widget()
+        lay = inner.layout()
+        lay.invalidate()
+        inner.resize(max(lay.sizeHint().width(), self.scroll.viewport().width()), inner.height())
+        lay.activate()
+
+    def _in_view(self, cards):
+        v = self.scroll.horizontalScrollBar().value()
+        return [c for c in cards if c.x() + c.width() > v and c.x() < v + self.scroll.viewport().width()]
+
+    def drop(self, key):
+        """Take key's card out: it fades and its gap closes, the cards before it staying put."""
+        self._settle()
+        gone = [c for c in self.cards if c.key == key]
+        if not gone:
+            return
+        bar, lay = self.scroll.horizontalScrollBar(), self.scroll.widget().layout()
+        seen, hit = self._in_view([c for c in self.cards if c.key != key]), self._in_view(gone)
+        before = [c for c in seen if hit and c.x() < hit[0].x()]
+        anchor = before[-1] if before else seen[0] if seen else None
+        at = anchor.x() - bar.value() if anchor else 0
+        step, gaps = gone[0].width() + self.SPACING, []
+        for c in gone:
+            i = lay.indexOf(c)
+            lay.takeAt(i)
+            gap = QSpacerItem(step, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+            lay.insertSpacerItem(i, gap)
+            gaps.append(gap)
+            c.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            c.lower()
+            if c in hit:
+                fade = QGraphicsOpacityEffect(c)
+                c.setGraphicsEffect(fade)
+            else:
+                c.hide()
+        self.cards = [c for c in self.cards if c.key != key]
+        self.keys = [k for k in self.keys if k != key]
+        self.n = len(self.keys)
+        self.main = self.cards[self.n:2 * self.n] if self.loop else self.cards
+
+        def close(t):
+            self._wrapping = True       # not to the next copy until it's done
+            try:
+                for gap in gaps:
+                    gap.changeSize(round(step * (1 - t)), 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+                self._lay_out()
+                if anchor:
+                    bar.setValue(anchor.x() - at)
+                for c, gap in zip(gone, gaps):
+                    if c in hit:
+                        c.move(gap.geometry().x(), c.y())
+                        c.graphicsEffect().setOpacity(max(0.0, 1 - 2 * t))
+            finally:
+                self._wrapping = False
+
+        try:
+            still = lowpower.motion(get_config()) == "off"
+        except Exception:
+            still = False
+
+        def end():
+            self._closing = None
+            close(1.0)
+            for gap in gaps:
+                lay.removeItem(gap)
+            for c in gone:
+                c.hide()
+                c.deleteLater()
+            self._lay_out()
+            if self.loop and self._set_width() < self.scroll.viewport().width():
+                self._unloop(still)
+            self._moved(bar.value())
+        if still or not self.isVisible():
+            return end()
+        a = QVariantAnimation(self)
+        a.setDuration(self.CLOSE_MS)
+        a.setStartValue(0.0)
+        a.setEndValue(1.0)
+        a.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        a.valueChanged.connect(lambda t: close(float(t)))
+        a.finished.connect(end)
+        a.finished.connect(a.deleteLater)
+        self._closing = (a, end)
+        a.start()
+
+    def _settle(self):
+        """Finish closing a gap now."""
+        if self._closing:
+            a, end = self._closing
+            a.blockSignals(True)
+            a.stop()
+            a.deleteLater()
+            end()
+
+    def _unloop(self, still=True):
+        """Too short to loop now: one copy stays, the one in view. The cards may change places,
+        so the row as it was fades out over it."""
+        spots, view = self.where(), self.scroll.viewport()
+        if not still and self.isVisible():
+            was = QLabel(view)
+            was.setPixmap(view.grab())
+            was.setGeometry(view.rect())
+            was.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            fade = QGraphicsOpacityEffect(was)
+            was.setGraphicsEffect(fade)
+            a = QVariantAnimation(was)
+            a.setDuration(self.CLOSE_MS)
+            a.setStartValue(1.0)
+            a.setEndValue(0.0)
+            a.valueChanged.connect(lambda v: fade.setOpacity(float(v)))
+            a.finished.connect(was.deleteLater)
+            was.show()
+            a.start()
+        copies = [self.cards[i:i + self.n] for i in range(0, len(self.cards), self.n)]
+        keep = max(copies, key=lambda cs: len(self._in_view(cs)))
+        lay = self.scroll.widget().layout()
+        for c in self.cards:
+            if c not in keep:
+                lay.removeWidget(c)
+                c.hide()
+                c.deleteLater()
+        self.loop, self.cards, self.main = False, keep, keep
+        self._lay_out()
+        self.put(spots)
+
+    def where(self):
+        """What's in view: [(key, how far into the view)], the nearest to the middle first."""
+        v, mid = self.scroll.horizontalScrollBar().value(), self.scroll.viewport().width() / 2
+        return sorted(((c.key, c.x() - v) for c in self._in_view(self.cards)),
+                      key=lambda s: abs(s[1] + self.cards[0].width() / 2 - mid))
+
+    def put(self, spots):
+        """Scroll to where() of the row this one replaces."""
+        for key, x in spots:
+            card = next((c for c in self.main if c.key == key), None)
+            if card is not None:
+                self.scroll.horizontalScrollBar().setValue(card.x() - x)
+                return
 
     def show_key(self, key):
         """Center the card for key (its middle copy), once the row is laid out."""
@@ -4096,6 +4253,7 @@ class HeatmapSettingsDialog(QDialog):
         # Scrolling the page with the pointer over a dropdown, number box or slider
         # scrolls the page instead of changing that setting, unless you clicked into it.
         self._wheel_guard = _WheelGuard(self)
+        self._combo_menus = SL.ComboMenus(_settings_palette(night), self)
 
         if _settings_compact(self):
             self._go_compact(sidebar, rv)
@@ -4167,6 +4325,8 @@ class HeatmapSettingsDialog(QDialog):
             for w in page.findChildren(kind):
                 w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 w.installEventFilter(self._wheel_guard)
+                if kind is QComboBox and not touch.phone():
+                    w.installEventFilter(self._combo_menus)
         # macOS sizes number boxes for the digits alone, cutting off units like "39 wks":
         # make each one wide enough for its widest value, unit included.
         for box in page.findChildren(QAbstractSpinBox):
@@ -4870,51 +5030,86 @@ class HeatmapSettingsDialog(QDialog):
             out += self._rot_chosen if self._rot_pool_val == "chosen" else [k for k, t in themes.THEMES.items() if t.get("photo")]
         return out
 
+    def _more_info(self):
+        """Get more's pictures and words: what isn't here yet."""
+        kinds = [photo_window.missing(photo_window.theme_keys()), photo_window.missing(photo_window.photo_keys())]
+        left = kinds[0] or kinds[1]
+        sub = txn(len(left), "{n} theme", "{n} themes") if kinds[0] else txn(len(left), "{n} photo", "{n} photos") if left else ""
+        show = [k for k in left if k not in photo_packs.PACKS] or list(photo_packs.PHOTOS)
+        return [background.card_file(k) for k in show], tx("Get more") if left else tx("Manage"), sub
+
     def _fill_photos(self):
         """The row of photo themes, made again when one is downloaded or removed."""
         night, old = self._night, self._theme_strips[0]
         keys = [k for k, t in themes.THEMES.items() if t.get("photo") and not (t.get("mac") and mac_wallpapers.ON)
                 and (theme_rotation._here(k) or k == self._theme_key)]
         keys.sort(key=lambda k: k not in photo_packs.PACKS)
-        kinds = [photo_window.missing(photo_window.theme_keys()), photo_window.missing(photo_window.photo_keys())]
-        left = kinds[0] or kinds[1]
-        sub = txn(len(left), "{n} theme", "{n} themes") if kinds[0] else txn(len(left), "{n} photo", "{n} photos") if left else ""
-        show = [k for k in left if k not in photo_packs.PACKS] or list(photo_packs.PHOTOS)
 
         def make(key):
             if key == _MoreCard.key:
-                return _MoreCard((210, 120), 1.25, [background.card_file(k) for k in show], tx("Get more") if left else tx("Manage"),
-                                 sub, night, self._more_photos)
+                return _MoreCard((210, 120), 1.25, *self._more_info(), night, self._more_photos)
             card = self._photo_card(key, (210, 120), window=False, scale=1.25)
             card.on_hover = lambda k: self._show_credit(k)
             self._theme_cards.append(card)
             return card
-        at = None
-        if old is not None:
-            at = old.scroll.horizontalScrollBar().value()
-            self._theme_cards = [c for c in self._theme_cards if c not in old.cards]
-            self._theme_stack.removeWidget(old)
+        self._swap_strip(0, _ThemeStrip(make, keys + [_MoreCard.key]))
+        if old is None:
+            self._theme_strips[0].show_key(self._theme_key)
+
+    def _swap_strip(self, n, strip):
+        """Put a row in the stack. If it replaces one, it opens where that one was, and the stack
+        never shows another row in between."""
+        stack, old = self._theme_stack, self._theme_strips[n]
+        self._theme_strips[n] = strip
+        if old is None:
+            stack.insertWidget(n, strip)
+            return
+        self._theme_cards = [c for c in self._theme_cards if c not in old.cards]
+        both = isinstance(old, _ThemeStrip) and isinstance(strip, _ThemeStrip)
+        if both:
+            old._settle()
+        spots, shown = old.where() if both else [], stack.currentWidget() is old
+        stack.setUpdatesEnabled(False)
+        try:
+            strip.setGeometry(old.geometry())
+            stack.insertWidget(n, strip)
+            if shown:
+                stack.setCurrentWidget(strip)
+            stack.removeWidget(old)
+            old.hide()
             old.deleteLater()
-        strip = self._theme_strips[0] = _ThemeStrip(make, keys + [_MoreCard.key])
-        self._theme_stack.insertWidget(0, strip)
-        if at is None:
-            strip.show_key(self._theme_key)
-        else:
-            QTimer.singleShot(0, lambda: strip.scroll.horizontalScrollBar().setValue(at))
+            if both:
+                strip.setGeometry(old.geometry())
+                strip.layout().activate()
+                strip._lay_out()
+                strip.put(spots)
+        finally:
+            stack.setUpdatesEnabled(True)
+        if both:
+            QTimer.singleShot(0, lambda: strip.put(spots))      # again if the row changed size
 
     def _more_photos(self):
         """Get more: every photo theme and photo, to download or remove."""
+        was = self._theme_key
         dlg = self._photo_window = photo_window.PhotoWindow(self, self._photo_card, _settings_css(self._night))
         dlg.exec()
         self._photo_window = None
         dlg.deleteLater()
-        self._theme_strips[0].show_key(self._theme_key)
+        if self._theme_key != was:
+            self._theme_strips[0].show_key(self._theme_key)
 
-    def _photos_changed(self):
-        """A photo was downloaded or removed: the row, the Photo menu and the rotation follow."""
-        on = self.theme_tabs.value()
-        self._fill_photos()
-        self._theme_stack.setCurrentIndex(("photo", "color", "mac").index(on))
+    def _photos_changed(self, gone=None):
+        """A photo was downloaded or removed (gone: from the row itself): the row, the Photo menu
+        and the rotation follow."""
+        strip = self._theme_strips[0]
+        if gone in strip.keys:
+            self._theme_cards = [c for c in self._theme_cards if not (c.key == gone and c in strip.cards)]
+            strip.drop(gone)
+            for card in strip.cards:
+                if card.key == _MoreCard.key:
+                    card.set_info(*self._more_info())
+        else:
+            self._fill_photos()
         if hasattr(self, "_fill_sources"):
             self._fill_sources()
         self._rot_chosen = [k for k in self._rot_chosen if theme_rotation._here(k)]
@@ -4951,7 +5146,7 @@ class HeatmapSettingsDialog(QDialog):
         photo_packs.remove(key)
         dlg = getattr(self, "_photo_window", None)
         if dlg is None:
-            self._photos_changed()
+            self._photos_changed(key)
         elif redraw:
             dlg.tick()
         if saved:
@@ -4975,11 +5170,7 @@ class HeatmapSettingsDialog(QDialog):
             card.set_selected(key == self._theme_key)
             self._theme_cards.append(card)
             return card
-        if old is not None:
-            self._theme_cards = [c for c in self._theme_cards if c not in old.cards]
-            self._theme_stack.removeWidget(old)
-            old.deleteLater()
-        else:
+        if old is None:
             self._mac_row = QWidget()
             h = QHBoxLayout(self._mac_row)
             h.setContentsMargins(4, 2, 4, 2)
@@ -4998,8 +5189,7 @@ class HeatmapSettingsDialog(QDialog):
             strip.setStyleSheet("color: gray")
             strip.setAlignment(Qt.AlignmentFlag.AlignCenter)
             strip.cards, strip.show_key = [], lambda _key: None
-        self._theme_strips[2] = strip
-        self._theme_stack.insertWidget(2, strip)
+        self._swap_strip(2, strip)
 
     def _mac_links(self):
         color = "#0a84ff" if self._night else "#007aff"
@@ -5061,7 +5251,6 @@ class HeatmapSettingsDialog(QDialog):
                         card.set_downloaded(background.builtin_file(key), background.scenes(key))
                 else:                       # from a file
                     self._fill_mac()
-                    self._theme_stack.setCurrentIndex(("photo", "color", "mac").index(self.theme_tabs.value()))
                     self._theme_strips[2].show_key(key)
                 if self._mac_from == self._theme_key:       # still where it was: pick the new one
                     self._pick_theme(key)
@@ -5134,8 +5323,6 @@ class HeatmapSettingsDialog(QDialog):
         self._rot_chosen = [k for k in self._rot_chosen if k != key]
         mac_wallpapers.remove(key)
         self._fill_mac()
-        self._theme_stack.setCurrentIndex(2)
-        self._theme_strips[2].show_key(key)
         self._show_credit()
         if saved:
             _rotation_redraw()
