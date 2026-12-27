@@ -81,11 +81,27 @@ def setup(get_config, write_config, addon_name: str) -> None:
     _add_menu()
 
 
-def _on_op(changes, _handler) -> None:
+def _db_col_stamp():
+    try:
+        if mw.col is None:
+            return None
+        row = mw.col.db.first("SELECT mod, scm FROM col")
+        return (int(row[0]), int(row[1])) if row and row[0] is not None and row[1] is not None else None
+    except Exception:
+        return None
+
+
+def _on_op(changes, handler) -> None:
     """Card or deck-preset edits (suspend, bury, reschedule, limits) can change due-card
-    costs without touching revlog; deck collapse/expand does not set these flags."""
+    costs without touching revlog; deck collapse/expand does not set these flags.
+    Anki's synthetic mw.reset() after sync passes handler=None even on a no-op sync:
+    keep _db_cache when (col.mod, col.scm) is unchanged."""
     global _db_cache
     if getattr(changes, "card", False) or getattr(changes, "deck_config", False):
+        if handler is None and _db_cache is not None:
+            cached_stamp = _db_cache[2]
+            if cached_stamp is not None and _db_col_stamp() == cached_stamp:
+                return
         _db_cache = None
 
 
@@ -737,7 +753,8 @@ def finish_roll() -> str:
     return _FINISH_ROLL % (json.dumps(_h.escape(last[2])), json.dumps(_h.escape(_seen_when[2])))
 
 
-_db_cache = None        # (key, (cells, inline, beside, w, n, last_today)) for deck_browser redraws
+_db_cache = None        # (key, payload, col_stamp) for deck_browser redraws
+_ROW_ID_RE = re.compile(r"<tr class='deck[^']*' id='(\d+)'")
 
 
 def _tree_sig(node) -> tuple:
@@ -770,14 +787,17 @@ def deck_browser(browser, content, done: bool = False) -> str:
     tree = getattr(getattr(browser, "_render_data", None), "tree", None)
     if m is None or not m.table1 or tree is None:
         return ""
+    calm = cfg.get("home_layout") in ("aether", "calm") and cfg.get("modern_deck_theme", True)
+    want_col = bool(cfg.get("time_deck_column"))
     try:
         cutoff, today = int(mw.col.sched.day_cutoff), int(mw.col.sched.today)
         desk = _desk()
         cal_key = str(_calib_load().get("key", ""))
         rev_max = mw.col.db.scalar("SELECT MAX(id) FROM revlog")
-        cache_key = (mw.col.path, _model_gen, cutoff, today, desk, _tree_sig(tree), rev_max, cal_key, lang.code)
+        col_stamp = _db_col_stamp()
+        cache_key = (mw.col.path, _model_gen, cutoff, today, desk, _tree_sig(tree), rev_max, cal_key, lang.code, col_stamp)
         if _db_cache is not None and _db_cache[0] == cache_key:
-            cells, inline, beside, w, n, last_today = _db_cache[1]
+            payload = _db_cache[1]
         else:
             factor = m.wall if desk else 1.0
             conn = _db()
@@ -802,18 +822,43 @@ def deck_browser(browser, content, done: bool = False) -> str:
             table = _calibration()
             p, left = _progress(m, None, cutoff, today, ds, factor, (total_work, total_new))
             fix = lambda c: estimator.corrected(estimator.summarize(c, factor), p, left, table)
-            fixed = {did: (fix(w), fix(n)) for did, (w, n) in raw.items()}
-            cells = {did: _time_cell(w, n) for did, (w, n) in fixed.items()}
-            inline = {did: _time_inline(w, n) for did, (w, n) in fixed.items()}
-            beside = {did: _time_beside(w, n) for did, (w, n) in fixed.items()}
             w, n = fix(shown[0]), fix(shown[1])
-            last_today = ((w["mean"] if w["n"] else 0) + (n["mean"] if n["n"] else 0)) or None
-            _db_cache = (cache_key, (cells, inline, beside, w, n, last_today))
+            tot_today = ((w["mean"] if w["n"] else 0) + (n["mean"] if n["n"] else 0)) or None
+            payload = {
+                "raw": raw, "factor": factor, "p": p, "left": left, "table": table,
+                "fixed": {}, "cells": {}, "inline": {}, "beside": {},
+                "w": w, "n": n, "last_today": tot_today,
+            }
+            _db_cache = (cache_key, payload, col_stamp)
+        w, n, last_today = payload["w"], payload["n"], payload["last_today"]
+        cells, inline, beside = payload["cells"], payload["inline"], payload["beside"]
+        if want_col:
+            raw, fixed = payload["raw"], payload["fixed"]
+            factor, p, left, table = payload["factor"], payload["p"], payload["left"], payload["table"]
+            for s_did in _ROW_ID_RE.findall(content.tree or ""):
+                did = int(s_did)
+                if did not in raw:
+                    continue
+                pair = fixed.get(did)
+                if pair is None:
+                    rw, rn = raw[did]
+                    pair = (
+                        estimator.corrected(estimator.summarize(rw, factor), p, left, table),
+                        estimator.corrected(estimator.summarize(rn, factor), p, left, table),
+                    )
+                    fixed[did] = pair
+                if did not in inline:
+                    inline[did] = _time_inline(pair[0], pair[1])
+                if calm:
+                    if did not in beside:
+                        beside[did] = _time_beside(pair[0], pair[1])
+                else:
+                    if did not in cells:
+                        cells[did] = _time_cell(pair[0], pair[1])
     except Exception:
         return ""
 
-    calm = cfg.get("home_layout") in ("aether", "calm") and cfg.get("modern_deck_theme", True)
-    if cfg.get("time_deck_column") and calm:
+    if want_col and calm:
         # Aether layout: no column; the time sits at the right of the deck's name (shown on hover
         # and for the current deck), with the narrow-screen line under it
         def add_beside(mo):
@@ -825,7 +870,7 @@ def deck_browser(browser, content, done: bool = False) -> str:
 
         content.tree = re.sub(r"(<tr class='deck[^']*' id='(\d+)'.*?)(<td align=center class=opts>)",
                               add_beside, content.tree, flags=re.S)
-    elif cfg.get("time_deck_column"):
+    elif want_col:
         html = content.tree.replace(
             "<th class=optscol></th>", "<th class='count rt-th'>" + tx("Time") + "</th><th class=optscol></th>", 1)
 

@@ -66,7 +66,7 @@ def use(which: str | None = None) -> None:
 def _fill(s: str, kw: dict) -> str:
     for k, v in kw.items():         # not str.format: a value may hold braces, and a bad translation mustn't stop a page
         s = s.replace("{" + k + "}", str(v))
-    return re.sub(r"(?<!\.)\.\.(?!\.)", ".", s)       # "... am 28. Dez." + "."
+    return re.sub(r"(?<!\.)\.\.(?!\.)", ".", s) if ".." in s else s       # "... am 28. Dez." + "."
 
 
 def tx(s: str, **kw) -> str:
