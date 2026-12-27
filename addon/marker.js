@@ -254,10 +254,10 @@
       var s = localStorage.getItem(KEY);
       if (!s) return;
       var p = JSON.parse(s);
-      var mx = Math.max(0, window.innerWidth - host.offsetWidth);
-      var my = Math.max(0, window.innerHeight - host.offsetHeight);
-      host.style.setProperty("left", Math.max(0, Math.min(mx, p.left)) + "px", "important");
-      host.style.setProperty("top", Math.max(0, Math.min(my, p.top)) + "px", "important");
+      var mx = Math.max(PAD, window.innerWidth - host.offsetWidth - PAD);
+      var my = Math.max(PAD, window.innerHeight - host.offsetHeight - PAD);
+      host.style.setProperty("left", Math.max(PAD, Math.min(mx, p.left)) + "px", "important");
+      host.style.setProperty("top", Math.max(PAD, Math.min(my, p.top)) + "px", "important");
       host.style.setProperty("right", "auto", "important");
       host.style.setProperty("bottom", "auto", "important");
     } catch (_) {}
@@ -274,8 +274,8 @@
       var r = host.getBoundingClientRect(), ox = ev.clientX - r.left, oy = ev.clientY - r.top;
       g.style.cursor = "grabbing";
       function mv(e2) {
-        var nx = Math.max(0, Math.min(window.innerWidth - host.offsetWidth, e2.clientX - ox));
-        var ny = Math.max(0, Math.min(window.innerHeight - host.offsetHeight, e2.clientY - oy));
+        var nx = Math.max(PAD, Math.min(Math.max(PAD, window.innerWidth - host.offsetWidth - PAD), e2.clientX - ox));
+        var ny = Math.max(PAD, Math.min(Math.max(PAD, window.innerHeight - host.offsetHeight - PAD), e2.clientY - oy));
         host.style.setProperty("left", nx + "px", "important");
         host.style.setProperty("top", ny + "px", "important");
         host.style.setProperty("right", "auto", "important");
