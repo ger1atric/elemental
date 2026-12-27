@@ -194,6 +194,34 @@ def _pick(n: int, facts: dict, day: str, steps=STEPS, counts: bool = True, best:
     return {"kind": "step", "n": unplayed[-1]}
 
 
+def _deck_prog_last(did: int, day: str) -> int:
+    """Highest deck-progress step already played today for did, or 0."""
+    was_day, _, was_step = moments.get(f"deck_prog_{int(did)}").partition("|")
+    return int(was_step) if was_day == day and was_step.isdigit() else 0
+
+
+def _deck_scope(cfg: dict, facts: dict):
+    """Deck filter scope for today_count, matching _main_heatmap_args(cfg)."""
+    if "heatmap_deck_filter_enabled" in cfg:
+        if cfg.get("heatmap_deck_filter_enabled"):
+            filtered = cfg.get("heatmap_filtered_decks") or []
+            if filtered:
+                return list(filtered)
+        return None
+    return facts.get("deck_ids")
+
+
+def _next_count_step(steps: list, day: str) -> int:
+    """Smallest unplayed card-count milestone for today (matching steps_upto)."""
+    for s in steps:
+        if not moments.played(f"cards_{s}", day):
+            return s
+    n = (max(steps) // 1000 + 1) * 1000
+    while moments.played(f"cards_{n}", day):
+        n += 1000
+    return n
+
+
 def prog_pick(did: int, done: int, total: int, day: str, steps=PROG_STEPS):
     """The deck progress chip for done of total cards, marking it played; or None."""
     if total < PROG_MIN or done <= 0:
@@ -201,19 +229,17 @@ def prog_pick(did: int, done: int, total: int, day: str, steps=PROG_STEPS):
     passed = [s for s in steps if done * 100 >= s * total]
     if not passed:
         return None
-    key = f"deck_prog_{int(did)}"
-    was_day, _, was_step = moments.get(key).partition("|")
-    last = int(was_step) if was_day == day and was_step.isdigit() else 0
-    if passed[-1] <= last:
+    if passed[-1] <= _deck_prog_last(did, day):
         return None
-    moments.mark(key, f"{day}|{passed[-1]}")
+    moments.mark(f"deck_prog_{int(did)}", f"{day}|{passed[-1]}")
     return {"kind": "prog", "pct": passed[-1], "left": total - done}
 
 
-def _deck_progress():
+def _deck_progress(did=None):
     """(deck id, done, total) for the deck being studied, like Live Stats' Cards today."""
     from . import review_pill
-    did = review_pill._current_deck_id()
+    if did is None:
+        did = review_pill._current_deck_id()
     prog = review_pill._progress(did) if did else None
     return (did, prog[0], prog[1]) if prog else None
 
@@ -265,20 +291,42 @@ def _run_question(gen: int) -> None:
 def _check_question() -> None:
     try:
         cfg = _get_config()
+        if not isinstance(cfg, dict):
+            return
         mode = lowpower.motion(cfg)
+        if mode == "off":
+            return
         day = str(mw.col.sched.today)
         what = None
         counts, best = enabled(cfg), best_notify_enabled(cfg)
         steps = count_steps(cfg) if counts else []
-        if (counts and steps) or best:
-            facts = (_facts() if _facts else None) or {}
-            n = today_count(facts.get("deck_ids"))
-            if n >= min(steps + ([BEST_MIN] if best else [])):
-                what = _pick(n, facts, day, steps, counts, best)
+        need_counts = bool(counts and steps)
+        facts = (_facts() if _facts else None) or {} if (need_counts or best) else {}
+        best_rec = (best_before(facts.get("hist") or {}, facts.get("today_str") or "")
+                    if best and not moments.played("best_chip", day) else None)
+        need_best = best_rec is not None
+        scope = None
+        n = None
+        if need_counts or need_best:
+            scope = _deck_scope(cfg, facts)
+            n = today_count(scope)
+            thresholds = []
+            if need_counts:
+                thresholds.append(_next_count_step(steps, day))
+            if need_best:
+                thresholds.append(best_rec[0] + 1)
+            if thresholds and n >= min(thresholds):
+                what = _pick(n, facts, day, steps, need_counts, need_best)
         if not what and progress_enabled(cfg):
-            dp = _deck_progress()
-            if dp:
-                what = prog_pick(dp[0], dp[1], dp[2], day, prog_steps(cfg))
+            if not (scope is None and n == 0):
+                psteps = prog_steps(cfg)
+                if psteps:
+                    from . import review_pill
+                    did = review_pill._current_deck_id()
+                    if did and _deck_prog_last(did, day) < psteps[-1]:
+                        dp = _deck_progress(did)
+                        if dp:
+                            what = prog_pick(dp[0], dp[1], dp[2], day, psteps)
         if what:
             mw.reviewer.web.eval(chip_js(what, mode))
     except Exception:
