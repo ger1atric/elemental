@@ -1474,7 +1474,7 @@ def preview_page(payload: dict | None, corner: str, night: bool, photo: tuple | 
         body = '<div class="empty">' + tx("Switch on Retention or When you'll finish to see the pill.") + "</div>"
         script = ""
     else:
-        payload = dict(payload, corner=_POSITIONS.get(corner, _POSITIONS["top-right"]), draggable=False)
+        payload = dict(payload, corner=_POSITIONS.get(corner, _POSITIONS["top-right"]), draggable=False, preview=True)
         script = (f"<script>{_MARKER_JS}\nwindow.RTMarker.update(window.__hmLastPayload = {json.dumps(payload)});\n"
                   # hold the hover panel open for the preview
                   "(function(){var h=document.querySelector('ret-marker');if(!h||!h.shadowRoot)return;"

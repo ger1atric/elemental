@@ -95,9 +95,25 @@
   ].join("\n");
 
   var host = null, hud = null, pill = null, panel = null, base = "", root = null, mode = "", closing = null, ticker = 0, fits = null, finger = false, beside = false, news = "", wide = 0;
+  var lastPillHtml = null, lastPillTitle = null, lastBase = null, lastPomo = "", lastDraggable = false, lastSize = "", panelHtml = "", flushedPanelHtml = null;
+
+  function setClass(el, cls, on) {
+    on = !!on;
+    if (el.classList.contains(cls) !== on) el.classList.toggle(cls, on);
+  }
+
+  function flushPanel() {
+    if (!panel || flushedPanelHtml === panelHtml) return false;
+    panel.innerHTML = panelHtml;
+    flushedPanelHtml = panelHtml;
+    setClass(panel, "live", !!panel.querySelector(".pomo-act"));
+    return true;
+  }
 
   function ensure() {
     if (host && host.isConnected) return;
+    lastPillHtml = null; lastPillTitle = null; lastBase = null; lastPomo = "";
+    lastDraggable = false; lastSize = ""; panelHtml = ""; flushedPanelHtml = null;
     host = document.createElement("ret-marker");
     host.id = "ret-marker";
     root = host.attachShadow({ mode: "open" });
@@ -124,6 +140,7 @@
       var r = host.getBoundingClientRect();
       hud.classList.toggle("up", r.top + r.height / 2 > window.innerHeight / 2);
       hud.classList.toggle("left", r.left + r.width / 2 < window.innerWidth / 2);
+      if (panelHtml && flushPanel()) tickPomo();
       if (panel.childNodes.length) hud.classList.add("open");
     });
     // Leaving the pill closes the panel, unless the mouse goes on into a panel with a link
@@ -197,7 +214,10 @@
   }
   // News keeps the pill's width, so nothing beside it moves; a longer line may widen it a little.
   var NEWS = 340;
-  function roomy(w) { pill.style.maxWidth = Math.max(wide, w) + "px"; }
+  function roomy(w) {
+    var mw = Math.max(wide, w) + "px";
+    if (pill.style.maxWidth !== mw) pill.style.maxWidth = mw;
+  }
   function checkFit() {
     if (mode !== "bar" || beside || !host || !host.isConnected) return;
     pill.classList.remove("noxt");
@@ -206,7 +226,8 @@
     // As wide as there's room for, and never narrower than the numbers were
     for (var w = NEWS - 10; !ok && news && wide; w -= 10) { roomy(w); ok = hasRoom(); if (w <= wide) break; }
     if (!ok && pill.querySelector(".xt")) { pill.classList.add("noxt"); ok = hasRoom(); }    // another add-on's part gives way first
-    host.style.setProperty("visibility", ok ? "visible" : "hidden", "important");
+    var vis = ok ? "visible" : "hidden";
+    if (host.style.visibility !== vis) host.style.setProperty("visibility", vis, "important");
     if (ok !== fits) { fits = ok; send("heatmap:ls:fit:" + (ok ? 1 : 0)); }
   }
   window.addEventListener("resize", checkFit);
@@ -416,41 +437,76 @@
       ensure();
       if (mode !== (p.mode || "")) { mode = p.mode || ""; fits = null; clearTimeout(closing); close(); }
       if (!ticker) ticker = setInterval(tickPomo, 1000);
-      hud.classList.toggle("sheet", mode === "sheet");
-      if (mode === "sheet") hud.classList.toggle("left", !!p.left);
-      base = "position:fixed !important; z-index:2147482000 !important; margin:0 !important;" +
-             "pointer-events:none !important;" + p.corner;
-      host.setAttribute("style", base);
+      setClass(hud, "sheet", mode === "sheet");
+      if (mode === "sheet") setClass(hud, "left", !!p.left);
+      var nextBase = "position:fixed !important; z-index:2147482000 !important; margin:0 !important;" +
+                     "pointer-events:none !important;" + p.corner;
+      var draggable = !!p.draggable;
+      var styleChanged = nextBase !== lastBase;
+      var dragChanged = draggable !== lastDraggable;
+      base = nextBase;
+      if (styleChanged || (dragChanged && !draggable)) {
+        lastBase = nextBase;
+        host.setAttribute("style", base);
+      }
       if (beside !== !!p.notch) { beside = !!p.notch; fits = beside || null; }
-      host.classList.toggle("notch", beside);
-      host.classList.toggle("tight", !!p.tight);
-      host.classList.toggle("small", !!p.small);
+      setClass(host, "notch", beside);
+      setClass(host, "tight", !!p.tight);
+      setClass(host, "small", !!p.small);
       push(!!p.push);
-      host.classList.toggle("light", !p.night);
-      host.classList.toggle("lite", !!p.lite);
+      setClass(host, "light", !p.night);
+      setClass(host, "lite", !!p.lite);
       var was = news;
       news = p.news || "";
       if (news && !was) wide = pill.offsetWidth;        // 0 the first time it's drawn
-      pill.style.minWidth = news && wide ? wide + "px" : "";
-      if (news) roomy(NEWS); else pill.style.maxWidth = "";
-      pill.classList.toggle("nin", !!news && news !== was);
-      pill.classList.toggle("nout", !news && !!was);
-      pill.innerHTML = (p.paused ? '<span class="pz"><i></i><i></i></span>' : "") + p.pill;
-      pill.classList.toggle("drift", p.focus === "drift");
-      pill.classList.toggle("paused", !!p.paused);
-      pill.classList.remove("brk", "click");
-      if (p.pomo) p.pomo.split(" ").forEach(function (c) { pill.classList.add(c); });
-      pill.title = p.pomo_title || "";
-      panel.innerHTML = p.panel;
-      panel.classList.toggle("live", !!panel.querySelector(".pomo-act"));
-      if (!p.panel) hud.classList.remove("open");
+      var nextMinW = news && wide ? wide + "px" : "";
+      if (pill.style.minWidth !== nextMinW) pill.style.minWidth = nextMinW;
+      if (news) roomy(NEWS); else if (pill.style.maxWidth) pill.style.maxWidth = "";
+      setClass(pill, "nin", !!news && news !== was);
+      setClass(pill, "nout", !news && !!was);
+      var nextPill = (p.paused ? '<span class="pz"><i></i><i></i></span>' : "") + (p.pill || "");
+      var pillChanged = nextPill !== lastPillHtml;
+      if (pillChanged) {
+        pill.innerHTML = nextPill;
+        lastPillHtml = nextPill;
+      }
+      setClass(pill, "drift", p.focus === "drift");
+      setClass(pill, "paused", !!p.paused);
+      var nextPomo = p.pomo || "";
+      if (nextPomo !== lastPomo) {
+        if (lastPomo) lastPomo.split(" ").forEach(function (c) { if (c) pill.classList.remove(c); });
+        if (nextPomo) nextPomo.split(" ").forEach(function (c) { if (c) pill.classList.add(c); });
+        lastPomo = nextPomo;
+      }
+      var nextTitle = p.pomo_title || "";
+      if (nextTitle !== lastPillTitle) {
+        pill.title = nextTitle;
+        lastPillTitle = nextTitle;
+      }
+      panelHtml = p.panel || "";
+      if (!panelHtml) {
+        if (flushedPanelHtml) flushPanel();
+        hud.classList.remove("open");
+      } else if (hud.classList.contains("open") || p.preview) {
+        flushPanel();
+      }
       if (mode === "bar") { watchBar(); checkFit(); }
       // The pill redraws more than once per card: play each answer's ring once.
       if (p.ring && window.__rtRingId !== p.ring.id) {
         window.__rtRingId = p.ring.id;
         if (mode !== "sheet" && !(mode === "bar" && !fits)) playRing(p.ring.kind, p.ring.style);
       }
-      if (p.draggable) { addGrip(); applySaved(); }
+      var size = window.innerWidth + "x" + window.innerHeight;
+      var sizeChanged = size !== lastSize;
+      lastSize = size;
+      if (draggable) {
+        if (pillChanged || !pill.querySelector(".grip")) addGrip();
+        if (styleChanged || dragChanged || pillChanged || sizeChanged) applySaved();
+      } else if (dragChanged) {
+        var oldGrip = pill.querySelector(".grip");
+        if (oldGrip) oldGrip.remove();
+      }
+      lastDraggable = draggable;
       tickPomo();
     },
     // the pill in the top bar was hovered (on) or left. A panel with a link to click waits a
@@ -459,13 +515,18 @@
       if (mode !== "sheet" || !host || !host.isConnected) return;
       clearTimeout(closing);
       if (on === "tap") on = !hud.classList.contains("open");
-      if (on) { if (panel.childNodes.length) hud.classList.add("open"); }
+      if (on) {
+        if (panelHtml && flushPanel()) tickPomo();
+        if (panel.childNodes.length) hud.classList.add("open");
+      }
       else if (panel.classList.contains("live")) closing = setTimeout(close, 350);
       else close();
     },
     isOpen: function () { return !!hud && !!host && host.isConnected && hud.classList.contains("open"); },
     remove: function () {
       clearInterval(ticker); ticker = 0; fits = null; news = ""; wide = 0;
+      lastPillHtml = null; lastPillTitle = null; lastBase = null; lastPomo = "";
+      lastDraggable = false; lastSize = ""; panelHtml = ""; flushedPanelHtml = null;
       if (host && host.parentNode) host.parentNode.removeChild(host);
       host = null;
     }
