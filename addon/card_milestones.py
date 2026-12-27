@@ -49,6 +49,12 @@ _pending_gen = 0        # bumped on reviewer end / profile reset to discard stal
 _pending_cid = None     # latest card.id from reviewer_did_show_question
 _pending_col = None     # mw.col identity when _on_question ran
 _last_card_deck = None  # (card.id, card.did) captured synchronously on question show
+_today_cache = None     # ((col_path, int(day_cutoff), scope_key), count) or None
+
+
+def _invalidate_today_count(*_args) -> None:
+    global _today_cache
+    _today_cache = None
 
 
 def _cancel_pending() -> None:
@@ -66,6 +72,59 @@ def _on_reviewer_end() -> None:
 
 def _on_profile_reset(*_args) -> None:
     _cancel_pending()
+    _invalidate_today_count()
+
+
+def _on_op(changes, _handler=None) -> None:
+    if changes is None or any(getattr(changes, k, False) for k in (
+        "card", "deck", "study_queues", "importer", "mtime"
+    )):
+        _invalidate_today_count()
+
+
+def _on_answer(reviewer, card, ease: int) -> None:
+    global _today_cache, _last_card_deck
+    prev_card_deck = _last_card_deck
+    _last_card_deck = None
+    if _today_cache is None:
+        return
+    try:
+        col = mw.col
+        if col is None:
+            _today_cache = None
+            return
+        key, count = _today_cache
+        c_path, c_cutoff, c_scope = key
+        path = getattr(col, "path", "") or ""
+        cutoff = int(col.sched.day_cutoff)
+        if path != c_path or cutoff != c_cutoff:
+            _today_cache = None
+            return
+        if c_scope is None:
+            _today_cache = (key, count + 1)
+            return
+        if card is None or getattr(card, "did", None) is None:
+            _today_cache = None
+            return
+        did = int(card.did)
+        cid = getattr(card, "id", None)
+        if prev_card_deck is not None and cid is not None and prev_card_deck[0] == cid:
+            if prev_card_deck[1] != did:
+                # Card changed decks on answer (e.g. graduated out of a filtered deck):
+                # all of its today revlog rows now belong to the new deck in SQL.
+                _today_cache = None
+                return
+        else:
+            decks = getattr(col, "decks", None)
+            if decks is not None and hasattr(decks, "get_current_id") and hasattr(decks, "is_filtered"):
+                cur_did = decks.get_current_id()
+                if cur_did is not None and decks.is_filtered(cur_did):
+                    _today_cache = None
+                    return
+        if did in c_scope:
+            _today_cache = (key, count + 1)
+    except Exception:
+        _today_cache = None
 
 
 def setup(get_config, facts) -> None:
@@ -73,7 +132,10 @@ def setup(get_config, facts) -> None:
     _get_config, _facts = get_config, facts
     for name, fn in (
         ("reviewer_did_show_question", _on_question),
+        ("reviewer_did_answer_card", _on_answer),
         ("reviewer_will_end", _on_reviewer_end),
+        ("operation_did_execute", _on_op),
+        ("sync_did_finish", _invalidate_today_count),
         ("profile_will_close", _on_profile_reset),
         ("profile_did_open", _on_profile_reset),
     ):
@@ -169,12 +231,24 @@ def best_today(facts: dict):
 
 def today_count(deck_ids=None) -> int:
     """Today's answers, counted like the heatmap's today (manual reschedules left out)."""
-    start = (mw.col.sched.day_cutoff - 86400) * 1000
+    global _today_cache
+    col = mw.col
+    if col is None:
+        return 0
+    path = getattr(col, "path", "") or ""
+    cutoff = int(col.sched.day_cutoff)
+    scope = frozenset(int(d) for d in deck_ids) if deck_ids else None
+    key = (path, cutoff, scope)
+    if _today_cache is not None and _today_cache[0] == key:
+        return _today_cache[1]
+    start = (cutoff - 86400) * 1000
     where = ""
-    if deck_ids:
-        dl = ",".join(str(int(d)) for d in deck_ids)
+    if scope:
+        dl = ",".join(str(d) for d in sorted(scope))
         where = f" AND (SELECT c.did FROM cards c WHERE c.id = r.cid) IN ({dl})"
-    return int(mw.col.db.scalar(f"SELECT count() FROM revlog r WHERE r.id >= {int(start)} AND r.type < 4{where}") or 0)
+    n = int(col.db.scalar(f"SELECT count() FROM revlog r WHERE r.id >= {int(start)} AND r.type < 4{where}") or 0)
+    _today_cache = (key, n)
+    return n
 
 
 def _pick(n: int, facts: dict, day: str, steps=STEPS, counts: bool = True, best: bool = True):
