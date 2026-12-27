@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 
 from aqt import mw, gui_hooks
+from aqt.qt import QTimer
 
 from . import moments, lowpower
 from .icons import icon
@@ -43,12 +44,47 @@ PROG_MIN = 20           # no deck progress chips on a day with fewer cards than 
 
 _get_config = None
 _facts = None           # () -> the deck list's latest numbers (today's count, history, decks)
+_pending = False        # a coalesced QTimer.singleShot(0, ...) is already queued
+_pending_gen = 0        # bumped on reviewer end / profile reset to discard stale timers
+_pending_cid = None     # latest card.id from reviewer_did_show_question
+_pending_col = None     # mw.col identity when _on_question ran
+_last_card_deck = None  # (card.id, card.did) captured synchronously on question show
+
+
+def _cancel_pending() -> None:
+    global _pending, _pending_gen, _pending_cid, _pending_col, _last_card_deck
+    _pending_gen += 1
+    _pending = False
+    _pending_cid = None
+    _pending_col = None
+    _last_card_deck = None
+
+
+def _on_reviewer_end() -> None:
+    _cancel_pending()
+
+
+def _on_profile_reset(*_args) -> None:
+    _cancel_pending()
 
 
 def setup(get_config, facts) -> None:
     global _get_config, _facts
     _get_config, _facts = get_config, facts
-    gui_hooks.reviewer_did_show_question.append(_on_question)
+    for name, fn in (
+        ("reviewer_did_show_question", _on_question),
+        ("reviewer_will_end", _on_reviewer_end),
+        ("profile_will_close", _on_profile_reset),
+        ("profile_did_open", _on_profile_reset),
+    ):
+        hook = getattr(gui_hooks, name, None)
+        if hook is None:
+            continue
+        try:
+            hook.remove(fn)
+        except Exception:
+            pass
+        hook.append(fn)
 
 
 def clean_steps(vals, lo: int, hi: int) -> list:
@@ -183,6 +219,50 @@ def _deck_progress():
 
 
 def _on_question(card) -> None:
+    """Defer milestone/progress checks off the synchronous question-show critical path."""
+    global _pending, _pending_cid, _pending_col, _last_card_deck
+    try:
+        cid = getattr(card, "id", None) if card is not None else None
+        did = getattr(card, "did", None) if card is not None else None
+        _last_card_deck = (int(cid), int(did)) if cid is not None and did is not None else None
+        _pending_cid = cid
+        _pending_col = mw.col
+        if _pending:
+            return
+        _pending = True
+        gen = _pending_gen
+        QTimer.singleShot(0, lambda g=gen: _run_question(g))
+    except Exception:
+        _pending = False
+
+
+def _run_question(gen: int) -> None:
+    global _pending
+    if gen != _pending_gen:
+        return
+    _pending = False
+    try:
+        if mw.state != "review":
+            return
+        col = mw.col
+        if col is None or col is not _pending_col:
+            return
+        reviewer = getattr(mw, "reviewer", None)
+        if reviewer is None or getattr(reviewer, "web", None) is None:
+            return
+        card = getattr(reviewer, "card", None)
+        if card is None:
+            return
+        if _pending_cid is not None and getattr(card, "id", None) != _pending_cid:
+            return
+        if getattr(reviewer, "state", None) == "answer":
+            return
+        _check_question()
+    except Exception:
+        pass
+
+
+def _check_question() -> None:
     try:
         cfg = _get_config()
         mode = lowpower.motion(cfg)
