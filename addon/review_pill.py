@@ -575,8 +575,9 @@ def _build_payload() -> dict | None:
     panel += [o["panel"] for o in others if o.get("panel")]
     panel = "".join(f'<div class="sec">{p}</div>' for p in panel)
     from . import focus_log
+    low = _low_power()
     return {"pill": news or pill, "news": news, "slim": slim, "slimmer": slimmer, "panel": panel, "night": night, "focus": "drift" if drift else "",
-            "ring": None if _low_power() else _ring(cfg), "paused": focus_log.marked(), "lite": _low_power(),
+            "ring": None if low else _ring(cfg), "paused": focus_log.marked(), "lite": low or not _bg_in_review(),
             "pomo": pomo_bits["cls"] if pomo_bits else "", "pomo_title": pomo_bits["title"] if pomo_bits else ""}
 
 
@@ -689,6 +690,15 @@ RING_FRESH_MS = 5000        # ring only for an answer this recent (not after und
 def _low_power() -> bool:
     """Low-power mode (lowpower.py): no blur behind the pill, no ring after each answer."""
     return lowpower.chosen(_raw().get("low_power"))
+
+
+def _bg_in_review() -> bool:
+    """Whether a background photo is currently visible behind the review screen."""
+    try:
+        from . import background
+        return bool(background.in_review())
+    except Exception:
+        return False
 
 
 def _ring(cfg: dict) -> dict | None:
