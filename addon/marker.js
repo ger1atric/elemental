@@ -498,6 +498,9 @@
           if (oldGrip) oldGrip.remove();
         }
         lastDraggable = draggable;
+      } else {
+        if (lastPillHtml) { pill.innerHTML = ""; lastPillHtml = null; }
+        news = ""; wide = 0; lastDraggable = false;
       }
       panelHtml = p.panel || "";
       if (!panelHtml) {
