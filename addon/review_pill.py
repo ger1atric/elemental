@@ -577,7 +577,8 @@ def _build_payload() -> dict | None:
     from . import focus_log
     low = _low_power()
     return {"pill": news or pill, "news": news, "slim": slim, "slimmer": slimmer, "panel": panel, "night": night, "focus": "drift" if drift else "",
-            "ring": None if low else _ring(cfg), "paused": focus_log.marked(), "lite": low or not _bg_in_review(),
+            "ring": None if low else _ring(cfg), "paused": focus_log.marked(), "lite": low,
+            "noblur": low or not _bg_in_review(),
             "pomo": pomo_bits["cls"] if pomo_bits else "", "pomo_title": pomo_bits["title"] if pomo_bits else ""}
 
 
@@ -693,10 +694,19 @@ def _low_power() -> bool:
 
 
 def _bg_in_review() -> bool:
-    """Whether a background photo is currently visible behind the review screen."""
+    """Whether a visible background photo is currently shown behind the review screen."""
     try:
         from . import background
         return bool(background.in_review())
+    except Exception:
+        return False
+
+
+def _bg_on_bars() -> bool:
+    """Whether a visible background photo is currently shown on the top bar."""
+    try:
+        from . import background
+        return bool(background.on_bars())
     except Exception:
         return False
 
@@ -1091,7 +1101,8 @@ def _bar_remove() -> None:
 
 def _bar_update(payload: dict, position: str) -> None:
     global _bar_page, _bar_on
-    data = dict(payload, mode="bar", panel="", corner=_BAR_CORNERS[position], draggable=False)
+    data = dict(payload, mode="bar", panel="", corner=_BAR_CORNERS[position], draggable=False,
+                noblur=_low_power() or not _bg_on_bars())
     if notch.on():
         data.update(_beside_notch(payload))
     data = json.dumps(data)

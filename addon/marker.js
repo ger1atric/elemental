@@ -28,9 +28,9 @@
     ":host(.light) .hud { --fg: #1a1e26; --fg2: #555d6b; --fg3: #717986; --tr: rgba(20,26,40,.13); --ln: rgba(20,26,40,.09);",
     "  --ok: #1f8a5f; --am: #8f6700; --teal: #0e7d6e; --glass: rgba(255,255,255,.72); --glass2: rgba(255,255,255,.9);",
     "  --edge: rgba(20,26,40,.09); }",
-    ":host(.lite) .hud { --glass: rgba(26,25,32,.96); --glass2: rgba(26,25,32,.98); }",
-    ":host(.lite.light) .hud { --glass: rgba(255,255,255,.97); --glass2: rgba(255,255,255,.99); }",
-    ":host(.lite) .pill, :host(.lite) .panel { -webkit-backdrop-filter: none; backdrop-filter: none; }",
+    ":host(.lite) .hud, :host(.noblur) .hud { --glass: rgba(26,25,32,.96); --glass2: rgba(26,25,32,.98); }",
+    ":host(.lite.light) .hud, :host(.noblur.light) .hud { --glass: rgba(255,255,255,.97); --glass2: rgba(255,255,255,.99); }",
+    ":host(.lite) .pill, :host(.lite) .panel, :host(.noblur) .pill, :host(.noblur) .panel { -webkit-backdrop-filter: none; backdrop-filter: none; }",
     "b { font-weight: 600; color: var(--fg); } svg { display: block; flex: none; }",
     ".pill { position: relative; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px 0 10px;",
     "  border-radius: 12px; box-sizing: border-box; background: var(--glass); border: 1px solid var(--edge);",
@@ -437,8 +437,9 @@
       ensure();
       if (mode !== (p.mode || "")) { mode = p.mode || ""; fits = null; clearTimeout(closing); close(); }
       if (!ticker) ticker = setInterval(tickPomo, 1000);
-      setClass(hud, "sheet", mode === "sheet");
-      if (mode === "sheet") setClass(hud, "left", !!p.left);
+      var isSheet = mode === "sheet";
+      setClass(hud, "sheet", isSheet);
+      if (isSheet) setClass(hud, "left", !!p.left);
       var nextBase = "position:fixed !important; z-index:2147482000 !important; margin:0 !important;" +
                      "pointer-events:none !important;" + p.corner;
       var draggable = !!p.draggable;
@@ -456,32 +457,47 @@
       push(!!p.push);
       setClass(host, "light", !p.night);
       setClass(host, "lite", !!p.lite);
-      var was = news;
-      news = p.news || "";
-      if (news && !was) wide = pill.offsetWidth;        // 0 the first time it's drawn
-      var nextMinW = news && wide ? wide + "px" : "";
-      if (pill.style.minWidth !== nextMinW) pill.style.minWidth = nextMinW;
-      if (news) roomy(NEWS); else if (pill.style.maxWidth) pill.style.maxWidth = "";
-      setClass(pill, "nin", !!news && news !== was);
-      setClass(pill, "nout", !news && !!was);
-      var nextPill = (p.paused ? '<span class="pz"><i></i><i></i></span>' : "") + (p.pill || "");
-      var pillChanged = nextPill !== lastPillHtml;
-      if (pillChanged) {
-        pill.innerHTML = nextPill;
-        lastPillHtml = nextPill;
-      }
-      setClass(pill, "drift", p.focus === "drift");
-      setClass(pill, "paused", !!p.paused);
-      var nextPomo = p.pomo || "";
-      if (nextPomo !== lastPomo) {
-        if (lastPomo) lastPomo.split(" ").forEach(function (c) { if (c) pill.classList.remove(c); });
-        if (nextPomo) nextPomo.split(" ").forEach(function (c) { if (c) pill.classList.add(c); });
-        lastPomo = nextPomo;
-      }
-      var nextTitle = p.pomo_title || "";
-      if (nextTitle !== lastPillTitle) {
-        pill.title = nextTitle;
-        lastPillTitle = nextTitle;
+      setClass(host, "noblur", !!p.noblur);
+      var size = window.innerWidth + "x" + window.innerHeight;
+      var sizeChanged = size !== lastSize;
+      lastSize = size;
+      var pillChanged = false;
+      if (!isSheet) {
+        var was = news;
+        news = p.news || "";
+        if (news && !was) wide = pill.offsetWidth;        // 0 the first time it's drawn
+        var nextMinW = news && wide ? wide + "px" : "";
+        if (pill.style.minWidth !== nextMinW) pill.style.minWidth = nextMinW;
+        if (news) roomy(NEWS); else if (pill.style.maxWidth) pill.style.maxWidth = "";
+        setClass(pill, "nin", !!news && news !== was);
+        setClass(pill, "nout", !news && !!was);
+        var nextPill = (p.paused ? '<span class="pz"><i></i><i></i></span>' : "") + (p.pill || "");
+        pillChanged = nextPill !== lastPillHtml;
+        if (pillChanged) {
+          pill.innerHTML = nextPill;
+          lastPillHtml = nextPill;
+        }
+        setClass(pill, "drift", p.focus === "drift");
+        setClass(pill, "paused", !!p.paused);
+        var nextPomo = p.pomo || "";
+        if (nextPomo !== lastPomo) {
+          if (lastPomo) lastPomo.split(" ").forEach(function (c) { if (c) pill.classList.remove(c); });
+          if (nextPomo) nextPomo.split(" ").forEach(function (c) { if (c) pill.classList.add(c); });
+          lastPomo = nextPomo;
+        }
+        var nextTitle = p.pomo_title || "";
+        if (nextTitle !== lastPillTitle) {
+          pill.title = nextTitle;
+          lastPillTitle = nextTitle;
+        }
+        if (draggable) {
+          if (pillChanged || !pill.querySelector(".grip")) addGrip();
+          if (styleChanged || dragChanged || pillChanged || sizeChanged) applySaved();
+        } else if (dragChanged) {
+          var oldGrip = pill.querySelector(".grip");
+          if (oldGrip) oldGrip.remove();
+        }
+        lastDraggable = draggable;
       }
       panelHtml = p.panel || "";
       if (!panelHtml) {
@@ -494,19 +510,8 @@
       // The pill redraws more than once per card: play each answer's ring once.
       if (p.ring && window.__rtRingId !== p.ring.id) {
         window.__rtRingId = p.ring.id;
-        if (mode !== "sheet" && !(mode === "bar" && !fits)) playRing(p.ring.kind, p.ring.style);
+        if (!isSheet && !(mode === "bar" && !fits)) playRing(p.ring.kind, p.ring.style);
       }
-      var size = window.innerWidth + "x" + window.innerHeight;
-      var sizeChanged = size !== lastSize;
-      lastSize = size;
-      if (draggable) {
-        if (pillChanged || !pill.querySelector(".grip")) addGrip();
-        if (styleChanged || dragChanged || pillChanged || sizeChanged) applySaved();
-      } else if (dragChanged) {
-        var oldGrip = pill.querySelector(".grip");
-        if (oldGrip) oldGrip.remove();
-      }
-      lastDraggable = draggable;
       tickPomo();
     },
     // the pill in the top bar was hovered (on) or left. A panel with a link to click waits a

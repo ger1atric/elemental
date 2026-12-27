@@ -656,21 +656,14 @@ def card_bg_watch(tok=None) -> str:
 CARD_BG_WATCH = card_bg_watch()
 
 
-def toolbar_blur(cfg: dict | None = None) -> bool:
+def toolbar_blur(cfg: dict | None = None, state: str | None = None) -> bool:
     """Whether the floating review toolbar should blur what sits behind it: only when a
-    background photo is shown behind reviews and bars, and low-power mode is off."""
+    visible background photo is shown on the top bar and low-power mode is off."""
     try:
         from . import background, lowpower
         if lowpower.on(cfg):
             return False
-        if cfg is not None:
-            if "background_enabled" in cfg and not cfg["background_enabled"]:
-                return False
-            if "background_in_review" in cfg and not cfg["background_in_review"]:
-                return False
-        on_bars = (cfg["background_on_bars"] if (cfg is not None and "background_on_bars" in cfg)
-                   else background._cfg().get("background_on_bars", True))
-        return bool(on_bars and background.in_review())
+        return bool(background.on_bars(cfg, state=state))
     except Exception:
         return False
 

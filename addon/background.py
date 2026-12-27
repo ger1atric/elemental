@@ -306,9 +306,17 @@ def position() -> str:
     return mine["position"] if mine else "center"
 
 
-def current_path() -> str | None:
+def _merge_cfg(conf: dict | None) -> dict:
+    if conf is None:
+        return _cfg()
+    merged = dict(DEFAULTS)
+    merged.update({k: v for k, v in conf.items() if k in DEFAULTS})
+    return merged
+
+
+def current_path(conf: dict | None = None) -> str | None:
     """Path of the photo to show now, relative to the add-on folder (with "/"), or None."""
-    conf = _cfg()
+    conf = _merge_cfg(conf)
     if not conf["background_enabled"]:
         return None
     src = str(conf["background_source"])
@@ -463,9 +471,32 @@ def _start_sky() -> None:
         _sky_timer = None
 
 
-def in_review() -> bool:
-    """The photo shows behind the cards in review."""
-    return bool(_cfg()["background_in_review"] and current_path())
+def in_review(conf: dict | None = None) -> bool:
+    """Whether a visible photo (opacity > 0) shows behind the cards in review."""
+    c = _merge_cfg(conf)
+    if not c["background_in_review"] or not c["background_enabled"]:
+        return False
+    try:
+        if float(c["background_opacity_review"]) <= 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return bool(current_path() if conf is None else current_path(c))
+
+
+def on_bars(conf: dict | None = None, state: str | None = None) -> bool:
+    """Whether a visible photo (opacity > 0) shows on the top bar."""
+    c = _merge_cfg(conf)
+    if not c["background_on_bars"] or not c["background_enabled"]:
+        return False
+    st = getattr(mw, "state", None) if state is None else state
+    key = "background_opacity_review" if c["background_in_review"] and st == "review" else "background_opacity_main"
+    try:
+        if float(c[key]) <= 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return bool(current_path() if conf is None else current_path(c))
 
 
 def current(conf: dict | None = None) -> str | None:
