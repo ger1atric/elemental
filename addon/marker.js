@@ -317,16 +317,38 @@
     var rgb = kind === "focus" ? "0,204,51" : (light ? "190,148,10" : "255,204,0");
     var old = hud.querySelector("canvas.ring");
     if (old) { if (old.finish) old.finish("replaced"); else old.remove(); }
-    var w = pill.offsetWidth + 2 * PAD, h = pill.offsetHeight + 2 * PAD, dpr = window.devicePixelRatio || 1;
+    var dpr = window.devicePixelRatio || 1;
+    var pr = pill.getBoundingClientRect();
+    var cssZoom = pill.currentCSSZoom || (pill.offsetWidth && Math.abs(pr.width - pill.offsetWidth) > 1 && Math.abs(pr.width / pill.offsetWidth - 1) > 0.02 ? pr.width / pill.offsetWidth : 1);
+    if (!cssZoom) cssZoom = 1;
     var cv = document.createElement("canvas");
     cv.className = "ring";
-    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-    cv.style.width = w + "px"; cv.style.height = h + "px";
-    cv.style.left = (pill.offsetLeft - PAD) + "px";
-    cv.style.top = (pill.offsetTop - PAD) + "px";
+    // Anchor via CSS box (not integer offsetLeft/offsetTop/offsetWidth/offsetHeight) so fractional
+    // page zoom (setZoomFactor), CSS zoom, and DPI scaling keep the ring symmetric on all 4 sides.
+    if (host.classList.contains("notch")) {
+      var hr = hud.getBoundingClientRect();
+      var pl = (pr.left - hr.left) / cssZoom, pt = (pr.top - hr.top) / cssZoom;
+      var pw = pr.width ? pr.width / cssZoom : pill.offsetWidth;
+      var ph = pr.height ? pr.height / cssZoom : pill.offsetHeight;
+      cv.style.left = (pl - PAD) + "px";
+      cv.style.top = (pt - PAD) + "px";
+      cv.style.width = (pw + 2 * PAD) + "px";
+      cv.style.height = (ph + 2 * PAD) + "px";
+    } else {
+      cv.style.left = -PAD + "px";
+      cv.style.top = -PAD + "px";
+      cv.style.width = "calc(100% + " + (2 * PAD) + "px)";
+      cv.style.height = "calc(100% + " + (2 * PAD) + "px)";
+    }
     hud.appendChild(cv);
+    var cr = cv.getBoundingClientRect();
+    var w = cr.width ? cr.width / cssZoom : pill.offsetWidth + 2 * PAD;
+    var h = cr.height ? cr.height / cssZoom : pill.offsetHeight + 2 * PAD;
+    var bw = Math.max(1, Math.round((cr.width || w) * dpr));
+    var bh = Math.max(1, Math.round((cr.height || h) * dpr));
+    cv.width = bw; cv.height = bh;
     var ctx = cv.getContext("2d");
-    ctx.scale(dpr, dpr);
+    ctx.scale(bw / w, bh / h);
 
     // the outline: the pill's rounded rectangle, 2 px out; perimeter P, measured clockwise from
     // the left end of the top edge (where the canvas roundRect path starts too)
