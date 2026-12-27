@@ -867,7 +867,7 @@ html body.calm .calm-ov { width: var(--cw) !important; min-width: 0 !important; 
 html body.calm .calm-ovh { display: none; }
 """
 _OV_EXTRA_CSS = r"""
-center > h3:first-child { display: none !important; }
+html body.calm center > h3:first-child { display: none !important; }
 html body.calm .description { width: var(--cw); max-width: calc(100% - 24px); box-sizing: border-box; margin: -4px auto 14px !important;
   padding: 0 4px; text-align: left; font-size: 13px; line-height: 1.45; color: var(--fg2);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Roboto, sans-serif; max-height: 4.4em; overflow: hidden; cursor: pointer; }

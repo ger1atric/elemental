@@ -12083,6 +12083,7 @@ def _render(deck_browser, content):
 
         # Aether layout: a quieter style over the same deck list and heatmap, with a line on top
         calm_html = ""
+        _calm_fallback.discard("deckBrowser")
         if calm_home.enabled(cfg):
             try:
                 tree = deck_browser._render_data.tree
@@ -12111,11 +12112,13 @@ def _render(deck_browser, content):
                     _aether_tour_next = False
                     calm_html += lang.page(calm_home.TOUR)
             except Exception:
+                _calm_fallback.add("deckBrowser")
                 traceback.print_exc()
 
         content.stats = hide_studied_css + counts_js + moments_css + time_html + exam_html + calm_html + heatmap_html + _AFTER_GLASS + existing
 
     except Exception as e:
+        _calm_fallback.add("deckBrowser")
         import traceback
         error_msg = f"<div style='color:red; padding:10px;'>HEATMAP ERROR: {str(e)}<br>{traceback.format_exc()}</div>"
         content.stats += error_msg
@@ -12702,6 +12705,9 @@ def _calm_fold_bar(cfg=None) -> bool:
     return calm_home.enabled(cfg) and bool(cfg.get("home_greeting", True)) and not _bar_has_others
 
 
+_calm_fallback = set()     # screens whose Aether render raised and fell back to classic
+
+
 def _calm_bars(web_content, context):
     """Aether layout: the top bar (icon and name) and the home screens' bottom bars restyled to
     match the page."""
@@ -12715,6 +12721,10 @@ def _calm_bars(web_content, context):
         from aqt.toolbar import TopToolbar
         if isinstance(context, (DeckBrowser, Overview)):
             is_overview = isinstance(context, Overview)
+            screen = "overview" if is_overview else "deckBrowser"
+            if screen in _calm_fallback:
+                _calm_fallback.discard(screen)
+                return
             web_content.head += calm_home.early_css(overview=is_overview)
             web_content.body = calm_home.early_body_js(cfg, greet=not is_overview) + web_content.body
         elif isinstance(context, TopToolbar):
@@ -12993,6 +13003,7 @@ def _render_overview(overview, content):
     cfg = get_config()
 
     # Aether layout: the deck's name, one card (today's ring, the counts, Study), then the heatmap
+    _calm_fallback.discard("overview")
     if calm_home.enabled(cfg):
         try:
             if hasattr(time_left, "_ov_cancel"):
@@ -13002,6 +13013,7 @@ def _render_overview(overview, content):
                              + (_deck_heatmap_html(cfg) if cfg.get('show_overview_heatmap', True) else ""))
             return
         except Exception:
+            _calm_fallback.add("overview")
             _log_exc()      # fall back to the classic screen
 
     _calm_ov_cancel()
