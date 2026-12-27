@@ -6,6 +6,7 @@ import math
 import datetime
 import html as _html
 import json
+import re
 from urllib.parse import quote
 
 from . import lang
@@ -75,6 +76,9 @@ html body.calm .glass-deck-container, html body.calm .hud {
   margin-left: auto !important; margin-right: auto !important; border-radius: 14px !important; border: 1px solid var(--line) !important;
 }
 html body.calm .glass-deck-container { padding: 0 !important; margin-top: 0 !important; margin-bottom: 14px !important; overflow: hidden; }
+@media (min-width: 521px) {
+  html body.calm .glass-deck-container { width: fit-content !important; min-width: min(var(--cw), calc(100% - 24px)) !important; }
+}
 html body.calm .hud { margin-top: 0 !important; padding: 14px 18px 14px !important; }
 html body.calm center > br { display: none !important; }
 
@@ -101,7 +105,7 @@ html body.calm .glass-deck-container table { width: 100% !important; box-sizing:
 html body.calm .glass-deck-container th { font-size: 10.5px !important; font-weight: 600 !important; letter-spacing: .05em !important; text-transform: uppercase !important;
   color: var(--fg3) !important; padding: 8px 8px 4px !important; text-shadow: none !important; opacity: 1 !important; }
 html body.calm .glass-deck-container th:first-child { padding-left: 12px !important; }
-html body.calm th.heatmap-ratio-header { font-size: 0 !important; }
+html body.calm th.heatmap-ratio-header { font-size: 0 !important; width: 44px !important; padding: 0 !important; }
 html body.calm tr.top-level-drag-row td { height: 2px !important; padding: 0 !important; line-height: 0 !important; font-size: 0 !important; }
 html body.calm tr.deck td { height: 36px !important; padding-top: 0 !important; padding-bottom: 0 !important; background: transparent !important;
   border: 0 !important; box-shadow: none !important; }
@@ -326,15 +330,16 @@ JS = r"""(function () {
       if (D.greet && !document.querySelector('.calm-greet')) {
         var g = document.createElement('div'); g.className = 'calm-greet'; g.innerHTML = D.greet;
         box.parentNode.insertBefore(g, box);
-        if (D.hi) hiLines(g.querySelector('.calm-hi'), D.hi);
       }
     }
+    var hiEl = document.querySelector('.calm-greet .calm-hi');
+    if (D.hi && hiEl && !hiEl._hmHi) { hiEl._hmHi = 1; hiLines(hiEl, D.hi); }
     document.querySelectorAll('tr.deck').forEach(function (tr) {
       var any = false;
       tr.querySelectorAll('.stat-badge').forEach(function (s) { if ((parseInt(s.textContent, 10) || 0) > 0) any = true; });
       if (tr.querySelector('.stat-badge')) tr.classList.toggle('calm-quiet', !any);
       var c = tr.querySelector('a.collapse');
-      if (c) c.classList.toggle('open', c.textContent.trim() === '-');
+      if (c) c.classList.toggle('open', /^[-\u2212]$/.test(c.textContent.trim()));
     });
     var sets = document.querySelector('.hud .top .sets'), link = document.querySelector('.stats-link');
     if (sets && link && !document.querySelector('.calm-gear')) {
@@ -342,6 +347,112 @@ JS = r"""(function () {
     }
     document.querySelectorAll('#hm-months div').forEach(sentence);
   }
+  // In-place deck collapse/expand (avoids Anki's full stdHtml() reload, blank canvas flash, and ring rebuild).
+  function deckDepth(tr) {
+    var td = tr && tr.querySelector('td.decktd');
+    if (!td) return -1;
+    var m = td.textContent.match(/^[ \t\r\n]*(\u00a0+)/);
+    return m ? m[1].length : 0;
+  }
+  function setChevron(tr, open) {
+    var c = tr && tr.querySelector('a.collapse');
+    if (!c) return;
+    c.classList.toggle('open', open);
+    c.textContent = open ? '\u2212' : '+';
+  }
+  function animateDeckWidth(mutate) {
+    var box = document.querySelector('.glass-deck-container');
+    if (!box || (window.matchMedia && matchMedia('(max-width: 520px)').matches)) {
+      return mutate();
+    }
+    var from = box.getBoundingClientRect().width;
+    box.style.transition = 'none';
+    box.style.removeProperty('width');
+    var ret = mutate();
+    var to = box.getBoundingClientRect().width;
+    if (Math.abs(to - from) < 1) {
+      box.style.transition = '';
+      return ret;
+    }
+    clearTimeout(box._hmWT);
+    if (!window._hmWResize) {
+      window._hmWResize = 1;
+      window.addEventListener('resize', function () {
+        var el = document.querySelector('.glass-deck-container');
+        if (el && el._hmWT) { clearTimeout(el._hmWT); el._hmWT = 0; el.style.transition = ''; el.style.removeProperty('width'); }
+      });
+    }
+    box.style.setProperty('width', from + 'px', 'important');
+    void box.offsetWidth;
+    box.style.transition = 'width 150ms cubic-bezier(.2, .8, .2, 1)';
+    box.style.setProperty('width', to + 'px', 'important');
+    box._hmWT = setTimeout(function () {
+      box._hmWT = 0;
+      box.style.transition = '';
+      box.style.removeProperty('width');
+    }, 180);
+    return ret;
+  }
+  window.hmDeckToggle = function (did, collapse) {
+    var tr = document.getElementById(String(did));
+    if (!tr) return false;
+    var myDepth = deckDepth(tr);
+    if (myDepth < 0) return false;
+    return animateDeckWidth(function () {
+      var next = tr.nextElementSibling, found = false, hiddenBelow = null;
+      while (next && next.classList.contains('deck')) {
+        var d = deckDepth(next);
+        if (d <= myDepth) break;
+        found = true;
+        if (collapse) {
+          next.style.display = 'none';
+        } else {
+          if (hiddenBelow !== null) {
+            if (d > hiddenBelow) { next.style.display = 'none'; next = next.nextElementSibling; continue; }
+            hiddenBelow = null;
+          }
+          next.style.display = '';
+          var sub = next.querySelector('a.collapse');
+          if (sub && !sub.classList.contains('open')) hiddenBelow = d;
+        }
+        next = next.nextElementSibling;
+      }
+      if (!collapse && !found) return false;
+      setChevron(tr, !collapse);
+      return true;
+    });
+  };
+  window.hmDeckInsert = function (did, html) {
+    var tr = document.getElementById(String(did));
+    if (!tr || !html) return false;
+    var myDepth = deckDepth(tr), next = tr.nextElementSibling;
+    if (next && next.classList.contains('deck') && deckDepth(next) > myDepth) {
+      return window.hmDeckToggle(did, false);
+    }
+    var tmp = document.createElement('tbody');
+    tmp.innerHTML = html;
+    var rows = [].slice.call(tmp.querySelectorAll('tr.deck'));
+    if (!rows.length) { setChevron(tr, true); return false; }
+    var frag = document.createDocumentFragment();
+    rows.forEach(function (r) { frag.appendChild(r); });
+    return animateDeckWidth(function () {
+      tr.parentNode.insertBefore(frag, tr.nextSibling);
+      setChevron(tr, true);
+      if (window.hmFillRows) window.hmFillRows(rows);
+      rows.forEach(function (r) {
+        var any = false;
+        r.querySelectorAll('.stat-badge').forEach(function (s) { if ((parseInt(s.textContent, 10) || 0) > 0) any = true; });
+        if (r.querySelector('.stat-badge')) r.classList.toggle('calm-quiet', !any);
+        var c = r.querySelector('a.collapse');
+        if (c) c.classList.toggle('open', /^[-\u2212]$/.test(c.textContent.trim()));
+      });
+      if (window.$ && $.fn && $.fn.draggable && typeof handleDropEvent === 'function') {
+        $(rows).draggable({ scroll: false, helper: function () { return $(this).clone(false); }, delay: 200, opacity: 0.7 })
+               .droppable({ drop: handleDropEvent, hoverClass: 'drag-hover' });
+      }
+      return true;
+    });
+  };
   // the Sync button beside the greeting: Anki's sync state (dot), and a turn while syncing
   window.hmCalmSync = function (n) {
     var a = document.querySelector('.calm-tb-sync'); if (!a) return;
@@ -781,6 +892,216 @@ def early_body_js(cfg, greet: bool = True) -> str:
     acc = cfg.get("base_color", "#8e44ad")
     acc_js = f"b.style.setProperty('--acc',{_safe_json(acc)});" if isinstance(acc, str) and acc else ""
     return f"<script>(function(){{var b=document.body;if(!b)return;b.classList.add({add_args});{acc_js}}})();</script>"
+
+
+_HMCALM_RE = re.compile(r"<script>window\.hmCalm = (\{[\s\S]*?\});</script>")
+_STUDIED_STYLE = "<style>#studiedToday { display: none !important; }</style>"
+_DECK_ROW_RE = re.compile(r"(<tr\b[^>]*\bclass=(['\"])[^'\"]*\bdeck\b[^'\"]*\2[^>]*>)([\s\S]*?</tr>)")
+_ROW_ID_ATTR_RE = re.compile(r"""\bid=(?:(['"])(?:deck-)?(\d+)\1|(?:deck-)?(\d+))(?=\s|>)""")
+_HEADER_OPTS_RE = re.compile(r"(<th\b[^>]*\boptscol\b[^>]*>)")
+_ROW_OPTS_RE = re.compile(r"(<td\b[^>]*\bopts\b[^>]*>)")
+_SHOW_RATIO_RE = re.compile(r"\bconst\s+showRatio\s*=\s*true\b")
+_FULL_STATS_RE = re.compile(r"\bconst\s+fullDeckStats\s*=\s*(\{[\s\S]*?\});")
+_COUNT_TD_RE = re.compile(
+    r"""(<td\s+align=["']?(?:end|right)["']?\s*>)<span\s+class=["']?(?:new-count|learn-count|review-count|zero-count)["']?\s*>(\d+)</span>((?:<span\s+class=["']?bury-count["']?[^>]*>[^<]*</span>)?)</td>"""
+)
+_COLLAPSE_RE = re.compile(r"(<a\b[^>]*\bclass=(?:(['\"])([^'\"]*\bcollapse\b[^'\"]*)\2|(collapse)\b)[^>]*>)([^<]*)(</a>)")
+_COUNT_BADGE_CLASSES = ("badge-new", "badge-lrn", "badge-due")
+_RING_D = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"'
+
+
+def _ring_svg(stats: dict | None, known: list | None, pill_new: str, pill_learn: str, pill_due: str) -> str:
+    """Match enhanceDeckRows() ringSvg output so rings render on frame 1 with zero jump."""
+    st = stats or {}
+    done = float(st.get("done") or 0)
+    clear = known is not None and not (known[0] + known[1] + known[2])
+    n = 0.0 if clear else float(st.get("n") or 0)
+    lrn = 0.0 if clear else float(st.get("l") or 0)
+    due = 0.0 if clear else float(st.get("d") or 0)
+    total = n + lrn + due + done
+    if total <= 0:
+        return '<svg class="activity-ring-svg" viewBox="0 0 36 36"></svg>'
+    n_pct = (n / total) * 100
+    l_pct = (lrn / total) * 100
+    d_pct = (due / total) * 100
+    done_pct = (done / total) * 100
+    off_n = done_pct
+    off_l = done_pct + n_pct
+    off_d = done_pct + n_pct + l_pct
+    parts = [f'<path class="ring-bg" {_RING_D} />']
+    if done > 0:
+        parts.append(f'<path class="ring-seg" stroke="#2ecc71" stroke-dasharray="{done_pct}, 100" {_RING_D} />')
+    if n > 0:
+        parts.append(f'<path class="ring-seg" stroke="{_html.escape(pill_new, quote=True)}" stroke-dasharray="{n_pct}, 100" stroke-dashoffset="-{off_n}" {_RING_D} />')
+    if lrn > 0:
+        parts.append(f'<path class="ring-seg" stroke="{_html.escape(pill_learn, quote=True)}" stroke-dasharray="{l_pct}, 100" stroke-dashoffset="-{off_l}" {_RING_D} />')
+    if due > 0:
+        parts.append(f'<path class="ring-seg" stroke="{_html.escape(pill_due, quote=True)}" stroke-dasharray="{d_pct}, 100" stroke-dashoffset="-{off_d}" {_RING_D} />')
+    if done >= total - 1e-6:
+        parts.append('<path class="ring-checkmark" d="M12 18.5 l 4 4 l 8.5 -8.5" transform="rotate(90 18 18)" />')
+    return f'<svg class="activity-ring-svg" viewBox="0 0 36 36">{"".join(parts)}</svg>'
+
+
+def hoist_heatmap_style(body: str) -> tuple[str, str]:
+    """Move #heatmap-root's <style> block (and #studiedToday hide rule) out of <body> so they
+    are available in <head> before <body> parses. Placed before early_css(), specificity keeps
+    Aether rules and PLAIN_COUNTS_CSS winning."""
+    hoisted = []
+    if _STUDIED_STYLE in body:
+        body = body.replace(_STUDIED_STYLE, "", 1)
+        hoisted.append(_STUDIED_STYLE)
+    hm_i = body.find('id="heatmap-root"')
+    if hm_i >= 0:
+        st_i = body.find("<style>", hm_i)
+        st_e = body.find("</style>", st_i) if st_i >= 0 else -1
+        if st_i >= 0 and st_e >= 0 and st_i - hm_i < 8000:
+            end = st_e + len("</style>")
+            hoisted.append(body[st_i:end].replace("<style>", '<style id="hm-heatmap-head">', 1))
+            body = body[:st_i] + body[end:]
+    return "".join(hoisted), body
+
+
+def _pre_style_deck_row(m: re.Match, convert_badges: bool, show_ratio: bool,
+                        full_stats: dict | None, pill_colors: tuple[str, str, str]) -> str:
+    open_tag, _quote, inner = m.group(1), m.group(2), m.group(3)
+
+    # Rotate expanded deck chevrons immediately (Anki emits Unicode minus U+2212, entity, or ASCII '-').
+    def _mark_collapse(cm: re.Match) -> str:
+        text = _html.unescape(cm.group(5)).strip()
+        if text not in ("-", "\u2212"):
+            return cm.group(0)
+        tag = cm.group(1)
+        if re.search(r"\bopen\b", cm.group(3) or ""):
+            return cm.group(0)
+        if cm.group(4):
+            tag = re.sub(r"\bclass=collapse\b", 'class="collapse open"', tag, count=1)
+        else:
+            q = cm.group(2)
+            tag = tag.replace(f"class={q}{cm.group(3)}{q}", f"class={q}{cm.group(3)} open{q}", 1)
+        return f"{tag}{cm.group(5)}{cm.group(6)}"
+
+    inner = _COLLAPSE_RE.sub(_mark_collapse, inner, count=1)
+
+    vals = None
+    counts = list(_COUNT_TD_RE.finditer(inner))
+    if len(counts) == 3:
+        vals = [int(c.group(2)) for c in counts]
+        if not any(vals) and not re.search(r"\bcalm-quiet\b", open_tag):
+            open_tag = re.sub(
+                r"(\bclass=(['\"])[^'\"]*\bdeck\b[^'\"]*)(\2)",
+                r"\1 calm-quiet\3",
+                open_tag,
+                count=1,
+            )
+        if convert_badges:
+            out = []
+            pos = 0
+            for idx, cm in enumerate(counts):
+                out.append(inner[pos:cm.start()])
+                val = vals[idx]
+                cls = _COUNT_BADGE_CLASSES[idx] if val > 0 else "badge-dim"
+                out.append(f'{cm.group(1)}<span class="stat-badge {cls}">{val}</span>{cm.group(3)}</td>')
+                pos = cm.end()
+            out.append(inner[pos:])
+            inner = "".join(out)
+
+    # Reserve / pre-render the ring column on frame 1 so columns never shift when initHeatmap() runs.
+    if show_ratio and "heatmap-ring-cell" not in inner:
+        if full_stats is not None:
+            idm = _ROW_ID_ATTR_RE.search(open_tag)
+            did = (idm.group(2) or idm.group(3)) if idm else ""
+            svg = _ring_svg(full_stats.get(did), vals, *pill_colors)
+            ring_td = f'<td class="heatmap-ring-cell" data-hm-ring="1">{svg}</td>'
+        else:
+            ring_td = '<td class="heatmap-ring-cell"></td>'
+        inner = _ROW_OPTS_RE.sub(lambda rm: ring_td + rm.group(1), inner, count=1)
+
+    return open_tag + inner
+
+
+def style_deck_rows(rows_html: str, cfg: dict | None = None, show_ratio: bool = False,
+                    full_stats: dict | None = None, convert_badges: bool = True) -> str:
+    """Apply Aether row styling (collapse chevrons, calm-quiet, count badges, ring cells) to
+    raw Anki deck <tr> HTML. Shared by pre_wrap_deck_browser() and in-place deck expansion."""
+    c = cfg or {}
+    pill_colors = (
+        str(c.get("pill_new_color", "#4a90e2")),
+        str(c.get("pill_learn_color", "#e74c3c")),
+        str(c.get("pill_due_color", "#f1c40f")),
+    )
+    return _DECK_ROW_RE.sub(
+        lambda m: _pre_style_deck_row(m, convert_badges, show_ratio, full_stats, pill_colors),
+        rows_html,
+    )
+
+
+def pre_wrap_deck_browser(body: str, cfg: dict | None = None) -> str:
+    """Wrap Anki's raw deck <table> in .glass-deck-container with .calm-greet, .calm-ovh,
+    .calm-head, count badges, and ratio rings directly in the initial HTML (no reveal gate).
+    Eliminates the classic bordered-table flash, +102px vertical jump, and ring column shift
+    that occurred while waiting for applyDeckGlass() and fix() to run at the end of content.stats."""
+    if "glass-deck-container" in body[: min(len(body), 4000)]:
+        return body
+    hm_match = _HMCALM_RE.search(body)
+    if not hm_match:
+        return body
+    try:
+        data = json.loads(hm_match.group(1))
+    except Exception:
+        return body
+    if not isinstance(data, dict):
+        return body
+
+    # Search only before Elemental's injected content.stats section so we never match another table.
+    limits = [i for i in (body.find("window.hmDeckCounts"), body.find('id="heatmap-root"'), hm_match.start()) if i >= 0]
+    limit = min(limits) if limits else hm_match.start()
+    t_start = body.find("<table", 0, limit)
+    if t_start < 0:
+        return body
+    t_end = body.find("</table>", t_start, limit)
+    if t_end < 0:
+        return body
+    t_end += len("</table>")
+
+    table_html = body[t_start:t_end]
+    # Guard against unexpected nested tables.
+    if table_html.count("<table") != 1:
+        return body
+
+    # Skip pre-converting badges / ring SVGs when window.hmPrevCounts is assigned so drain/grow animations still run.
+    has_prev = "window.hmPrevCounts =" in body
+    convert_badges = not has_prev
+    show_ratio = bool(_SHOW_RATIO_RE.search(body))
+    full_stats = None
+    if show_ratio and not has_prev:
+        fm = _FULL_STATS_RE.search(body)
+        if fm:
+            try:
+                parsed = json.loads(fm.group(1))
+                if isinstance(parsed, dict):
+                    full_stats = parsed
+            except Exception:
+                full_stats = None
+
+    if show_ratio and "heatmap-ratio-header" not in table_html:
+        table_html = _HEADER_OPTS_RE.sub(r'<th class="heatmap-ratio-header"></th>\1', table_html, count=1)
+
+    table_html = style_deck_rows(table_html, cfg=cfg, show_ratio=show_ratio, full_stats=full_stats, convert_badges=convert_badges)
+
+    greet = data.get("greet") or ""
+    phone = data.get("phone") or ""
+    head = data.get("head") or ""
+    greet_html = f'<div class="calm-greet">{greet}</div>' if greet else ""
+    head_html = f'<div class="calm-head">{head}</div>' if head else ""
+    wrapped = f'{greet_html}<div class="glass-deck-container">{phone}{head_html}{table_html}</div>'
+    new_body = body[:t_start] + wrapped + body[t_end:]
+
+    # Drop the duplicate ~25 KB Aether <style> from <body> now that early_css() is already in <head>.
+    dup_style = f"<style>{CSS}{OV_CARD_CSS}{PHONE_CSS}</style>"
+    dup_marker = dup_style + "<script>window.hmCalm ="
+    if dup_marker in new_body:
+        new_body = new_body.replace(dup_marker, "<script>window.hmCalm =", 1)
+    return new_body
 
 
 def html(cfg, left: int, done_today: int, secs, finish_clock: bool, all_done: bool, deck_name: str = "",

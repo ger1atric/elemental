@@ -9719,7 +9719,13 @@ def _on_refresh_timer():
             if status.get("missing"):
                 return
             safe_html = json.dumps(html_body)
-            js = f"var root = document.getElementById('heatmap-root'); if(root) {{ root.outerHTML = {safe_html}; if(window.initHeatmap) window.initHeatmap(); }}"
+            js = (
+                f"var root = document.getElementById('heatmap-root'); if(root) {{ "
+                f"root.outerHTML = {safe_html}; "
+                f"var hh = document.getElementById('hm-heatmap-head'), nr = document.getElementById('heatmap-root'); "
+                f"if(hh && nr) {{ var ns = nr.querySelector('style'); if(ns) {{ hh.textContent = ns.textContent; ns.remove(); }} }} "
+                f"if(window.initHeatmap) window.initHeatmap(); }}"
+            )
             mw.deckBrowser.web.eval(js)
             _drawn_key = key
         except: pass
@@ -11308,7 +11314,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         const tables = document.getElementsByTagName('table');
                         if (tables.length === 0) return;
                         const table = tables[0];
-                        if (table.parentElement.classList.contains('glass-deck-container')) return;
+                        if (table.parentElement.classList.contains('glass-deck-container')) {{ enhanceDeckRows(table); return; }}
                         const wrapper = document.createElement('div');
                         wrapper.className = 'glass-deck-container';
                         table.parentNode.insertBefore(wrapper, table);
@@ -11351,8 +11357,9 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                             // once the page is on screen (moments.py), after a short beat on the old number
                             (window.hmWhenShown || ((f) => f()))(() => setTimeout(() => requestAnimationFrame(step), 300));
                         }};
-                        for (let i = 1; i < rows.length; i++) {{
-                            const row = rows[i];
+                        const fillRowList = (rowList, animate) => {{
+                        for (let i = 0; i < rowList.length; i++) {{
+                            const row = rowList[i];
                             const cells = row.getElementsByTagName('td');
                             if (cells.length < 5) continue;
                             const nameLink = row.querySelector('a.deck');   // narrow screens cut long names short
@@ -11360,7 +11367,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
                             const did = row.id.replace('deck-', '');
                             const known = knownCounts[did];
-                            const before = prevCounts[did];
+                            const before = animate ? prevCounts[did] : null;
 
                             const wrap = (cell, type, knownVal, fromVal) => {{
                                 if (cell.querySelector('.stat-badge')) return;
@@ -11426,7 +11433,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                                 }}
                                 return `<svg class="activity-ring-svg" viewBox="0 0 36 36">${{paths}}</svg>`;
                             }};
-                            ringTd.innerHTML = ringSvg(n, l, d, done);
+                            if (ringTd.dataset.hmRing !== '1') ringTd.innerHTML = ringSvg(n, l, d, done);
 
                             // Back from studying this deck: the ring fills from where it was at
                             // the last deck list (its counts then) to where it is now.
@@ -11448,6 +11455,11 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                                 }}
                             }}
                         }}
+                        }};
+                        window.hmFillRows = (rowList) => fillRowList(rowList, false);
+                        const alreadyEnhanced = table.dataset.hmEnhanced === '1';
+                        table.dataset.hmEnhanced = '1';
+                        fillRowList(Array.prototype.slice.call(rows, 1), !alreadyEnhanced);
                     }}
 
                     function cleanStats() {{
@@ -12138,7 +12150,133 @@ def _aether_tour_end(kind: str) -> None:
         mw.deckBrowser.refresh()
 
 
+_collapse_gen = {}
+
+
+def _calm_expand_rows_html(db, node, cfg) -> str:
+    """Render only the newly expanded descendant rows of `node`, styled with Aether classes
+    and any cached time_left labels (no DB queries, no full stdHtml() reload)."""
+    from aqt.deckbrowser import RenderDeckNodeContext
+    ctx = RenderDeckNodeContext(current_deck_id=db._render_data.current_deck_id)
+    rows_html = "".join(db._render_deck_node(child, ctx) for child in node.children)
+    if cfg.get("time_deck_column"):
+        cache = getattr(time_left, "_db_cache", None)
+        if cache is not None:
+            payload = cache[1]
+            is_dict = isinstance(payload, dict)
+            beside = payload.get("beside", {}) if is_dict else (payload[2] if len(payload) > 2 else {})
+            inline = payload.get("inline", {}) if is_dict else (payload[1] if len(payload) > 1 else {})
+            raw = payload.get("raw", {}) if is_dict else {}
+            if is_dict and raw:
+                # PR 8 populates beside/inline lazily for visible rows only: compute missing expanded rows on demand.
+                try:
+                    from . import estimator
+                    fixed = payload.setdefault("fixed", {})
+                    factor, p, left, table = payload["factor"], payload["p"], payload["left"], payload["table"]
+                    for s_did in _ROW_ID.findall(rows_html):
+                        d_id = int(s_did)
+                        if d_id in beside or d_id not in raw:
+                            continue
+                        pair = fixed.get(d_id)
+                        if pair is None:
+                            rw, rn = raw[d_id]
+                            pair = (
+                                estimator.corrected(estimator.summarize(rw, factor), p, left, table),
+                                estimator.corrected(estimator.summarize(rn, factor), p, left, table),
+                            )
+                            fixed[d_id] = pair
+                        if d_id not in inline:
+                            inline[d_id] = time_left._time_inline(pair[0], pair[1])
+                        beside[d_id] = time_left._time_beside(pair[0], pair[1])
+                except Exception:
+                    _log_exc()
+            if beside or inline:
+                def _add_beside(mo):
+                    d_id = int(mo.group(2))
+                    row = mo.group(1)
+                    if beside.get(d_id):
+                        row = row.replace("</td>", beside[d_id] + inline.get(d_id, "") + "</td>", 1)
+                    return row + mo.group(3)
+                rows_html = re.sub(
+                    r"(<tr class='deck[^']*' id='(\d+)'.*?)(<td align=center class=opts>)",
+                    _add_beside,
+                    rows_html,
+                    flags=re.S,
+                )
+    show_ratio = bool(cfg.get("show_deck_ratio", True) and cfg.get("modern_deck_theme", True))
+    return calm_home.style_deck_rows(rows_html, cfg=cfg, show_ratio=show_ratio, full_stats=None, convert_badges=True)
+
+
+def _calm_handle_collapse(did: int, cfg: dict) -> bool:
+    """Toggle deck collapse state in-place on Aether DeckBrowser without reloading the page."""
+    global _last_rows
+    try:
+        from aqt.deckbrowser import DeckCollapseScope, set_deck_collapsed
+        db = getattr(mw, "deckBrowser", None)
+        if db is None or getattr(db, "_render_data", None) is None:
+            return False
+        node = mw.col.decks.find_deck_in_tree(db._render_data.tree, did)
+        if node is None:
+            return False
+        prev_collapsed = node.collapsed
+        node.collapsed = not prev_collapsed
+        try:
+            _last_rows = _tree_rows(db._render_data.tree)[0]
+        except Exception:
+            pass
+        gen = _collapse_gen.get(did, 0) + 1
+        _collapse_gen[did] = gen
+        op = set_deck_collapsed(
+            parent=mw,
+            deck_id=did,
+            collapsed=node.collapsed,
+            scope=DeckCollapseScope.REVIEWER,
+        )
+
+        def _on_fail(_err):
+            global _last_rows
+            if _collapse_gen.get(did) == gen:
+                node.collapsed = prev_collapsed
+                try:
+                    _last_rows = _tree_rows(db._render_data.tree)[0]
+                except Exception:
+                    pass
+                try:
+                    mw.deckBrowser.refresh()
+                except Exception:
+                    pass
+
+        if hasattr(op, "failure"):
+            op = op.failure(_on_fail)
+        op.run_in_background(initiator=db)
+        if node.collapsed:
+            mw.web.eval(f"window.hmDeckToggle && window.hmDeckToggle({did}, true);")
+        else:
+            def _maybe_insert(ok):
+                try:
+                    if ok or _collapse_gen.get(did) != gen or node.collapsed or mw.state != "deckBrowser":
+                        return
+                    html = _calm_expand_rows_html(db, node, cfg)
+                    mw.web.eval(f"window.hmDeckInsert && window.hmDeckInsert({did}, {json.dumps(html)});")
+                except Exception:
+                    _log_exc()
+            mw.web.evalWithCallback(f"window.hmDeckToggle ? window.hmDeckToggle({did}, false) : false", _maybe_insert)
+        return True
+    except Exception:
+        _log_exc()
+        return False
+
+
 def on_msg(h, m, c):
+    if isinstance(m, str) and m.startswith("collapse:") and getattr(mw, "state", "") == "deckBrowser":
+        cfg = get_config()
+        if calm_home.enabled(cfg):
+            try:
+                did = int(m.split(":", 1)[1])
+            except ValueError:
+                return h
+            if _calm_handle_collapse(did, cfg):
+                return True, None
     if m == "heatmap:settings": open_settings(); return True, None
     if m in ("heatmap:atour:done", "heatmap:atour:classic"):
         try:
@@ -12725,8 +12863,11 @@ def _calm_bars(web_content, context):
             if screen in _calm_fallback:
                 _calm_fallback.discard(screen)
                 return
-            web_content.head += calm_home.early_css(overview=is_overview)
-            web_content.body = calm_home.early_body_js(cfg, greet=not is_overview) + web_content.body
+            hoisted_css, body = calm_home.hoist_heatmap_style(web_content.body)
+            if not is_overview:
+                body = calm_home.pre_wrap_deck_browser(body, cfg=cfg)
+            web_content.head += hoisted_css + calm_home.early_css(overview=is_overview)
+            web_content.body = calm_home.early_body_js(cfg, greet=not is_overview) + body
         elif isinstance(context, TopToolbar):
             was = (_bar_has_others, _bar_extras)
             web_content.body, _bar_extras = calm_home.bar_extras(web_content.body)
