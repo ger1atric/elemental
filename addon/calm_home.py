@@ -751,6 +751,38 @@ def _hello(now, name=""):
     return tx("{hi}, {name}!", hi=hi, name=name) if name else tx("{hi}!", hi=hi)
 
 
+def _safe_json(data) -> str:
+    """JSON for inline <script> blocks (escapes </ to avoid closing the tag early)."""
+    return json.dumps(data).replace("</", "<\\/")
+
+
+def opts(cfg, greet: bool = True) -> dict:
+    """Aether visibility flags shared by early injection, html(), and layer()."""
+    return {
+        "greet": bool(greet and cfg.get("home_greeting", True)),
+        "rings": bool(cfg.get("show_deck_ratio", True)),
+        "notes": True,
+        "trend": bool(cfg.get("show_graph", True)),
+    }
+
+
+def early_css(overview: bool = False) -> str:
+    """Aether <style> block for <head> injection before body markup parses."""
+    ov = OV_CARD_CSS + (_OV_EXTRA_CSS if overview else "")
+    return f'<style id="hm-calm-early">{CSS}{ov}{PHONE_CSS}</style>'
+
+
+def early_body_js(cfg, greet: bool = True) -> str:
+    """Inline <script> prepended to <body> so body.calm, calm-no*, and --acc are set
+    before the deck table or overview HTML parses (no reveal-gate hiding)."""
+    flags = opts(cfg, greet=greet)
+    classes = ["calm"] + [f"calm-no{k}" for k in ("greet", "rings", "notes", "trend") if not flags[k]]
+    add_args = ",".join(_safe_json(c) for c in classes)
+    acc = cfg.get("base_color", "#8e44ad")
+    acc_js = f"b.style.setProperty('--acc',{_safe_json(acc)});" if isinstance(acc, str) and acc else ""
+    return f"<script>(function(){{var b=document.body;if(!b)return;b.classList.add({add_args});{acc_js}}})();</script>"
+
+
 def html(cfg, left: int, done_today: int, secs, finish_clock: bool, all_done: bool, deck_name: str = "",
          icons: str = "", hi: dict | None = None, counts=None, done_cards: int | None = None,
          waiting: int = 0) -> str:
@@ -784,10 +816,9 @@ def html(cfg, left: int, done_today: int, secs, finish_clock: bool, all_done: bo
     data = {
         "phone": phone, "head": head, "greet": greet if cfg.get("home_greeting", True) else "", "hi": hi,
         "acc": cfg.get("base_color", "#8e44ad"),
-        "opts": {"greet": bool(cfg.get("home_greeting", True)), "rings": bool(cfg.get("show_deck_ratio", True)),
-                 "notes": True, "trend": bool(cfg.get("show_graph", True))},
+        "opts": opts(cfg, greet=True),
     }
-    return (f"<style>{CSS}{OV_CARD_CSS}{PHONE_CSS}</style><script>window.hmCalm = {json.dumps(data).replace('</', '<' + chr(92) + '/')};</script>"
+    return (f"<style>{CSS}{OV_CARD_CSS}{PHONE_CSS}</style><script>window.hmCalm = {_safe_json(data)};</script>"
             f"<script>{JS}</script>")
 
 
@@ -835,13 +866,14 @@ html body.calm .calm-ov { width: var(--cw) !important; min-width: 0 !important; 
 /* the same card on the deck list, for all decks: only at phone width (PHONE_CSS) */
 html body.calm .calm-ovh { display: none; }
 """
-OV_CSS = "<style>" + OV_CARD_CSS + r"""
+_OV_EXTRA_CSS = r"""
 center > h3:first-child { display: none !important; }
 html body.calm .description { width: var(--cw); max-width: calc(100% - 24px); box-sizing: border-box; margin: -4px auto 14px !important;
   padding: 0 4px; text-align: left; font-size: 13px; line-height: 1.45; color: var(--fg2);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Roboto, sans-serif; max-height: 4.4em; overflow: hidden; cursor: pointer; }
 html body.calm .description.open { max-height: none; cursor: default; }
-</style>"""
+"""
+OV_CSS = "<style>" + OV_CARD_CSS + _OV_EXTRA_CSS + "</style>"
 
 OV_JS = r"""<script>(function () {
   // the deck's description sits under the card, a few lines until clicked
@@ -925,9 +957,8 @@ def _count_card(counts, done: int, secs, finish_clock: bool, study: str, later: 
 def layer(cfg) -> str:
     """The style layer alone (no deck-list line or greeting): for the deck screen."""
     data = {"head": "", "greet": "", "acc": cfg.get("base_color", "#8e44ad"),
-            "opts": {"greet": False, "rings": bool(cfg.get("show_deck_ratio", True)), "notes": True,
-                     "trend": bool(cfg.get("show_graph", True))}}
-    return f"<style>{CSS}</style><script>window.hmCalm = {json.dumps(data)};</script><script>{JS}</script>"
+            "opts": opts(cfg, greet=False)}
+    return f"<style>{CSS}</style><script>window.hmCalm = {_safe_json(data)};</script><script>{JS}</script>"
 
 
 def overview_html(cfg, deck_full_name: str, total_cards: int, counts, done: int, secs, finish_clock: bool,
