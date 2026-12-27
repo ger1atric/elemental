@@ -37,10 +37,11 @@ from __future__ import annotations
 
 import bisect
 import datetime
+import zlib
 
-from aqt import mw
+from aqt import gui_hooks, mw
 
-from . import estimator
+from . import estimator, startup_cache
 
 from . import lang
 from .lang import num, tx, txn
@@ -52,6 +53,64 @@ SUSPENDED_MAX = 0.02    # share of cards in scope suspended unstudied, beyond wh
 
 _cache = {}         # (collection path, today ISO, scope key) -> (review days, new days) as ISO sets
 _running = set()
+_scope_cache = None  # ((path, chosen, col_mod, col_scm), scope dict)
+_hooks_ready = False
+
+
+def _col_stamp(col):
+    try:
+        row = col.db.first("SELECT mod, scm FROM col")
+        return (int(row[0]), int(row[1])) if row and row[0] is not None and row[1] is not None else None
+    except Exception:
+        return None
+
+
+def _revlog_fp(col, bound_ms: int):
+    try:
+        row = col.db.first(
+            f"SELECT (SELECT MAX(id) FROM revlog WHERE id < {int(bound_ms)}), "
+            f"(SELECT COUNT(*) FROM revlog) - (SELECT COUNT(*) FROM revlog WHERE id >= {int(bound_ms)})"
+        )
+        return (row[0], int(row[1])) if row else None
+    except Exception:
+        return None
+
+
+def _clear_scope_cache(*_args, **_kwargs) -> None:
+    global _scope_cache
+    _scope_cache = None
+
+
+def _on_op_scope(changes, _handler) -> None:
+    if getattr(changes, "deck", False) or getattr(changes, "deck_config", False):
+        _clear_scope_cache()
+
+
+def _on_profile_close(*_args) -> None:
+    global _scope_cache, _nothing
+    _scope_cache = None
+    _nothing = None
+    _cache.clear()
+    _running.clear()
+
+
+def _ensure_hooks() -> None:
+    global _hooks_ready
+    if _hooks_ready:
+        return
+    _hooks_ready = True
+    for name, fn in (
+        ("operation_did_execute", _on_op_scope),
+        ("sync_did_finish", _clear_scope_cache),
+        ("profile_did_open", _clear_scope_cache),
+        ("profile_will_close", _on_profile_close),
+    ):
+        hook = getattr(gui_hooks, name, None)
+        if hook is not None and hasattr(hook, "append"):
+            try:
+                hook.append(fn)
+            except Exception:
+                pass
 
 
 # ──────────────────────────────────────────────────────────────
@@ -60,8 +119,13 @@ _running = set()
 def scope(cfg: dict) -> dict:
     """{deck id: group id} for the decks in scope, {group: (review limit, new limit)}, and a key
     that changes when either does. Main thread (reads Anki's decks)."""
+    global _scope_cache
+    _ensure_hooks()
     col = mw.col
     chosen = int(cfg.get("journal_deck", 0) or 0)
+    stamp = _col_stamp(col)
+    if stamp is not None and _scope_cache is not None and _scope_cache[0] == (col.path, chosen, stamp):
+        return _scope_cache[1]
     groups, limits = {}, {}
 
     def lim(did):
@@ -92,7 +156,10 @@ def scope(cfg: dict) -> dict:
         for g in set(groups.values()):
             limits[g] = lim(g)
     key = (chosen, tuple(sorted(limits.items())), len(groups))
-    return {"groups": groups, "limits": limits, "key": key, "deck": chosen}
+    res = {"groups": groups, "limits": limits, "key": key, "deck": chosen}
+    if stamp is not None:
+        _scope_cache = ((col.path, int(cfg.get("journal_deck", 0) or 0), stamp), res)
+    return res
 
 
 # ──────────────────────────────────────────────────────────────
@@ -273,7 +340,8 @@ def compute(conn, rollover: int, today: datetime.date, groups: dict, limits: dic
 
 
 def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
-    """Work out the past days in the background if they aren't yet; then() once ready."""
+    """Work out the past days in the background if they aren't yet; then() once ready
+    if the result differs from what was already shown."""
     if mw.col is None:
         return
     try:
@@ -282,9 +350,26 @@ def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
         return
     path = mw.col.path
     sched_today = int(mw.col.sched.today)
-    key = (path, today.isoformat(), sc["key"])
+    stamp = _col_stamp(mw.col)
+    col_mod = stamp[0] if stamp is not None else None
+    bound_ms = (int(mw.col.sched.day_cutoff) - 86400) * 1000
+    rev_fp = _revlog_fp(mw.col, bound_ms)
+    groups_crc = zlib.crc32(repr(sorted(sc["groups"].items())).encode("utf-8"))
+    key = (path, today.isoformat(), sc["key"], groups_crc)
     if key in _cache or key in _running:
         return
+    disk_key = None
+    if rev_fp is not None:
+        disk_key = [today.isoformat(), int(rollover), sched_today, repr(sc["key"]), groups_crc, list(rev_fp)]
+        saved = startup_cache.journal_get(path, disk_key)
+        if saved is not None:
+            saved_mod, saved_rev, saved_new = saved
+            for k in [k for k in _cache if k[0] == path]:
+                _cache.pop(k, None)
+            _cache[key] = (saved_rev, saved_new)
+            # If col.mod is unchanged since we saved, nothing affecting real_due/suspended changed.
+            if col_mod is not None and saved_mod == col_mod:
+                return
     _running.add(key)
 
     def task():
@@ -296,14 +381,22 @@ def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
 
     def done(fut):
         _running.discard(key)
+        ok = True
         try:
             rev, new = fut.result()
         except Exception:
             rev, new = set(), set()
+            ok = False
+        new_val = (frozenset(rev), frozenset(new))
+        old_val = _past(path)
+        if not ok and key in _cache:
+            return
         for k in [k for k in _cache if k[0] == path]:
             _cache.pop(k, None)
-        _cache[key] = (frozenset(rev), frozenset(new))
-        if then is not None:
+        _cache[key] = new_val
+        if ok and disk_key is not None:
+            startup_cache.journal_put(path, disk_key, col_mod, rev, new)
+        if then is not None and new_val != old_val:
             then()
 
     try:
