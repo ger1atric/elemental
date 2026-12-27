@@ -63,15 +63,26 @@ _ASSESS = re.compile(r"^(exam|final|midterm|quiz|test|ospe|shelf|nbme)\b", re.I)
 _get_config = lambda: {}
 _write_config = None
 _win = None
+_setup_done = False
 _range = "year"
 _punch_mode = "cards"                       # When you study: "cards" or "focus"
 
 
 def setup(get_config, write_config=None) -> None:
-    global _get_config, _write_config
+    global _get_config, _write_config, _setup_done
     _get_config, _write_config = get_config, write_config
+    _setup_done = True
     from aqt import gui_hooks
     gui_hooks.profile_will_close.append(close)
+
+
+def _ensure_setup() -> None:
+    if not _setup_done:
+        try:
+            from . import _stats_view
+            _stats_view()
+        except Exception:
+            pass
 
 
 def available() -> bool:
@@ -1517,6 +1528,7 @@ def _date_popup_class():
 
 def _DatePopup(*a, **k):
     global _DatePopupCls
+    _ensure_setup()
     if _DatePopupCls is None:
         _DatePopupCls = _date_popup_class()
     return _DatePopupCls(*a, **k)
@@ -1532,6 +1544,7 @@ def _alive(w) -> bool:
 def show(deck_ids=None, scope: str = "") -> None:
     """Open the stats window (its own window, like the day view)."""
     global _win
+    _ensure_setup()
     if mw.col is None or AnkiWebView is None:
         return
     if _win is None or not _alive(_win):

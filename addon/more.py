@@ -99,18 +99,18 @@ def _card(margins) -> tuple[QFrame, QVBoxLayout, QHBoxLayout]:
     return card, v, row
 
 
-def _words(title: str, body: str, c: dict) -> QVBoxLayout:
+def _words(row: QHBoxLayout, title: str, body: str, c: dict) -> None:
+    # centred by the row: stretches around the text made a card on its own as tall as the page
     v = QVBoxLayout()
     v.setSpacing(2)
-    v.addStretch()
     for text, css in ((title, f"font-size: 14px; font-weight: 600; color: {c['text']};"),
                       (body, f"font-size: 12px; color: {c['sub']};")):
         lab = QLabel(text)
         lab.setWordWrap(True)
         lab.setStyleSheet(css)
         v.addWidget(lab)
-    v.addStretch()
-    return v
+    row.addLayout(v, 1)
+    row.setAlignment(v, Qt.AlignmentFlag.AlignVCenter)
 
 
 def _button(text: str) -> QPushButton:
@@ -138,8 +138,8 @@ def realm_card(c: dict, Shot, beside: bool = False) -> QFrame:
         pic = QLabel()
         pic.setPixmap(logo)
         row.addWidget(pic, 0, Qt.AlignmentFlag.AlignVCenter)
-    row.addLayout(_words("Realm Empires", tx("My other add-on: a strategy game you play by doing your Anki reviews. Build cities, "
-                                             "explore the map and play with friends or against the computer. Free, in beta."), c), 1)
+    _words(row, "Realm Empires", tx("My other add-on: a strategy game you play by doing your Anki reviews. Build cities, "
+                                    "explore the map and play with friends or against the computer. Free, in beta."), c)
     get = _button(tx("Get it"))
     get.setObjectName("hmPrimary")
     get.clicked.connect(lambda *_: _get_realm(get))
@@ -155,7 +155,7 @@ def thumb_card(c: dict, icon_path, done) -> QFrame:
         pic = QLabel()
         pic.setPixmap(QIcon(path).pixmap(QSize(22, 22)))
         row.addWidget(pic, 0, Qt.AlignmentFlag.AlignVCenter)
-    row.addLayout(_words(tx("Enjoying Elemental?"), tx("A thumbs up on AnkiWeb helps keep it in development."), c), 1)
+    _words(row, tx("Enjoying Elemental?"), tx("A thumbs up on AnkiWeb helps keep it in development."), c)
     b = _button(tx("Give a thumbs up"))
     b.clicked.connect(lambda *_: thumbs_up(done))
     row.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)

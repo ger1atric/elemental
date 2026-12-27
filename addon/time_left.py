@@ -45,7 +45,7 @@ except ImportError:     # very old Anki
     AnkiWebView = None
     from aqt.qt import QWebEngineView
 
-from . import accuracy, config_file, estimator, focus_log, lowpower, startup_cache
+from . import config_file, estimator, focus_log, lowpower, startup_cache
 
 TIME_LEFT_API = 1
 
@@ -74,7 +74,19 @@ def setup(get_config, write_config, addon_name: str) -> None:
     estimator.use_anki_when_locked(lambda: mw.col.db if mw.col is not None else None)
     gui_hooks.profile_did_open.append(_on_profile_open)
     gui_hooks.profile_will_close.append(_on_profile_close)
+    try:
+        gui_hooks.operation_did_execute.append(_on_op)
+    except AttributeError:
+        pass
     _add_menu()
+
+
+def _on_op(changes, _handler) -> None:
+    """Card or deck-preset edits (suspend, bury, reschedule, limits) can change due-card
+    costs without touching revlog; deck collapse/expand does not set these flags."""
+    global _db_cache
+    if getattr(changes, "card", False) or getattr(changes, "deck_config", False):
+        _db_cache = None
 
 
 def _conf() -> dict:
@@ -163,6 +175,7 @@ def _current_deck_id() -> int:
 # The model (fit once per Anki day, off the main thread)
 # ──────────────────────────────────────────────────────────────
 _model = None       # estimator.Model for the open profile
+_model_gen = 0      # monotonic generation bumped whenever _model changes
 _fitting = False
 _after_fit = None   # a redraw that waited for this fit (the heatmap's, at startup)
 deck_refresh = None  # set by the heatmap: redraws the deck list, joining its own pending redraw
@@ -185,7 +198,7 @@ def _background(task, done) -> None:
 def _get_model():
     """The current day's model; kicks off a background fit when it's missing or stale
     (returns the stale one meanwhile, or None before the first fit lands)."""
-    global _fitting, _model
+    global _fitting, _model, _model_gen, _db_cache
     if mw.col is None or not enabled():
         return None
     estimator.scroll_left_out = _scroll_left_out()     # for the fit and for today's reads
@@ -201,11 +214,13 @@ def _get_model():
         saved = startup_cache.model_get(key)
         if saved is not None and getattr(saved, "cutoff", None) == cutoff:
             _model = saved
+            _model_gen += 1
+            _db_cache = None
             return _model
         _fitting = True
 
         def done(fut) -> None:
-            global _model, _fitting, _after_fit
+            global _model, _model_gen, _fitting, _after_fit, _db_cache
             _fitting = False
             after, _after_fit = _after_fit, None
             try:
@@ -217,6 +232,8 @@ def _get_model():
             if mw.col is None or mw.col.path != path:
                 return
             _model = m
+            _model_gen += 1
+            _db_cache = None
             _background(lambda: startup_cache.model_put(key, m), None)    # for a restart later today
             _refresh_views()
             # A new Anki day: redo the accuracy check once things have settled.
@@ -291,49 +308,62 @@ def _tree_totals(m, tree, costs, ds, visit=None) -> tuple:
     return total_work, total_new
 
 
-_left = None    # (cutoff, when, predicted seconds left in the whole collection)
+_left = None    # (path, cutoff, when, predicted seconds left in the whole collection)
 
 
-def _left_stale(cutoff: int, margin: float = 0.0) -> bool:
-    return _left is None or _left[0] != cutoff or time.time() - _left[1] > 60 - margin
+def _left_stale(cutoff: int, margin: float = 0.0, path: str | None = None) -> bool:
+    snap = _left
+    if snap is None or snap[1] != cutoff or time.time() - snap[2] > 60 - margin:
+        return True
+    return path is not None and snap[0] != path
 
 
-def _progress(m, conn, cutoff: int, today: int, ds, factor: float, totals=None, tree=None) -> tuple:
+def _progress(m, conn, cutoff: int, today: int, ds, factor: float, totals=None, tree=None,
+              path: str | None = None) -> tuple:
     """(share of today's time already done, predicted seconds left in every deck) —
     what the accuracy correction is keyed on. The collection-wide time left is
     refreshed at most once a minute. tree: the deck tree, when it was read ahead (off
     the main thread there's no asking Anki for it; a refresh without it waits)."""
     global _left
+    on_main = threading.current_thread() is threading.main_thread()
+    if path is None and on_main and mw.col is not None:
+        path = getattr(mw.col, "path", None)
     if totals is not None:
-        _left = (cutoff, time.time(), (totals[0].total() + totals[1].total()) * factor)
+        snap = (path, cutoff, time.time(), (totals[0].total() + totals[1].total()) * factor)
+        _left = snap
+    else:
+        snap = _left
     own = conn is None
     if own:
-        conn = _db() if threading.current_thread() is threading.main_thread() else estimator.connect(mw.col.path)
+        conn = _db() if on_main else estimator.connect(path)
     try:
-        if _left_stale(cutoff) and (tree is not None or threading.current_thread() is threading.main_thread()
-                                    or _left is None):
+        if _left_stale(cutoff, path=path) and (tree is not None or on_main):
             costs = estimator.card_costs(m, conn, today, cutoff, time.time(), ds)
             w, n = _tree_totals(m, tree if tree is not None else mw.col.sched.deck_due_tree(), costs, ds)
-            _left = (cutoff, time.time(), (w.total() + n.total()) * factor)
+            snap = (path, cutoff, time.time(), (w.total() + n.total()) * factor)
+            _left = snap
         done = estimator.done_today(conn, cutoff) * factor
     finally:
         if own:
             conn.close()
-    share = done / (done + _left[2]) if done + _left[2] > 0 else 0.0
-    return share, _left[2]
+    if snap is None or snap[1] != cutoff or (path is not None and snap[0] != path):
+        return 0.0, 0.0
+    total_left = snap[3]
+    share = done / (done + total_left) if done + total_left > 0 else 0.0
+    return share, total_left
 
 
 def _calibration() -> list:
     """The latest accuracy check's correction table, if it was made by this model
     code for this collection and desk-time setting (yesterday's is fine); [] otherwise."""
-    acc = _acc_load()
+    cal = _calib_load()
     try:
-        path, _cutoff, desk, version = str(acc.get("key", "")).rsplit("|", 3)
+        path, _cutoff, desk, version = str(cal.get("key", "")).rsplit("|", 3)
     except ValueError:
         return []
-    if mw.col is None or path != mw.col.path or version != _ACC_VERSION or desk != str(int(_desk())):
+    if mw.col is None or path != mw.col.path or version != _acc_version() or desk != str(int(_desk())):
         return []
-    return (acc.get("result") or {}).get("calib") or []
+    return cal.get("calib") or []
 
 
 def _reviews_first(did: int) -> bool:
@@ -366,17 +396,19 @@ def estimate_prep(did: int, counts):
         table = _calibration()
         # the collection-wide time left behind the correction is refreshed once a
         # minute, and needs the deck tree: read it here when it's (nearly) due
-        tree = mw.col.sched.deck_due_tree() if table and _left_stale(cutoff, margin=5) else None
-        return {"m": m, "path": mw.col.path, "dids": dids, "cutoff": cutoff, "today": today,
+        path = mw.col.path
+        tree = mw.col.sched.deck_due_tree() if table and _left_stale(cutoff, margin=5, path=path) else None
+        return {"m": m, "path": path, "dids": dids, "cutoff": cutoff, "today": today,
                 "factor": m.wall if _desk() else 1.0, "counts": tuple(counts), "top": _top_name(did),
                 "table": table, "tree": tree, "reviews_first": _reviews_first(did)}
     except Exception:
         return None
 
 
-def estimate_run(prep, with_recent: bool = False) -> dict | None:
+def estimate_run(prep, with_recent: bool = False, raise_errors: bool = False) -> dict | None:
     """estimate() from estimate_prep()'s inputs: only the add-on's own read-only
-    connection and the model, so it can run off the main thread."""
+    connection and the model, so it can run off the main thread. When raise_errors
+    is True, transient failures propagate instead of returning None."""
     if prep is None:
         return None
     try:
@@ -392,7 +424,7 @@ def estimate_run(prep, with_recent: bool = False) -> dict | None:
                 est["recent"] = {"reviews": r["reviews"]["mean"], "all": r["all"]["mean"]}
             table = prep["table"]
             if table:
-                p, left = _progress(m, conn, cutoff, today, ds, factor, tree=prep["tree"])
+                p, left = _progress(m, conn, cutoff, today, ds, factor, tree=prep["tree"], path=prep["path"])
                 c = estimator.correction_at(table, p, left)[0]
                 for k in ("reviews", "new", "all"):
                     est[k] = estimator.corrected(est[k], p, left, table)
@@ -405,6 +437,8 @@ def estimate_run(prep, with_recent: bool = False) -> dict | None:
         finally:
             conn.close()
     except Exception:
+        if raise_errors:
+            raise
         return None
 
 
@@ -448,9 +482,11 @@ def _scroll_left_out() -> bool:
 
 def refit() -> None:
     """Drop the day's model so the next use fits it again (a setting it uses changed)."""
-    global _model
+    global _model, _model_gen, _db_cache
+    _db_cache = None
     if not _fitting:
         _model = None
+        _model_gen += 1
 
 
 def lock_in() -> dict | None:
@@ -701,11 +737,29 @@ def finish_roll() -> str:
     return _FINISH_ROLL % (json.dumps(_h.escape(last[2])), json.dumps(_h.escape(_seen_when[2])))
 
 
+_db_cache = None        # (key, (cells, inline, beside, w, n, last_today)) for deck_browser redraws
+
+
+def _tree_sig(node) -> tuple:
+    """Compact signature of every deck's scheduler counts and top-level hierarchy."""
+    out = []
+
+    def walk(n):
+        for ch in n.children:
+            out.append((ch.deck_id, ch.level, ch.name if ch.level == 1 else "",
+                        ch.review_count, ch.learn_count, ch.new_count))
+            if ch.children:
+                walk(ch)
+
+    walk(node)
+    return tuple(out)
+
+
 def deck_browser(browser, content, done: bool = False) -> str:
     """Adds the Time column to the deck list (if on) and returns today's total pill
     (with its CSS) for the heatmap to place above itself; "" when off or not ready.
     done: nothing left to study today, after studying some; the pill says so."""
-    global _seen_when, last_today
+    global _seen_when, last_today, _db_cache
     _seen_when = None
     last_today = None
     _sync_menu()
@@ -718,35 +772,43 @@ def deck_browser(browser, content, done: bool = False) -> str:
         return ""
     try:
         cutoff, today = int(mw.col.sched.day_cutoff), int(mw.col.sched.today)
-        factor = m.wall if _desk() else 1.0
-        conn = _db()
-        try:
-            ds = estimator.pace(m, conn, cutoff)
-            costs = estimator.card_costs(m, conn, today, cutoff, time.time(), ds)
-        finally:
-            conn.close()
+        desk = _desk()
+        cal_key = str(_calib_load().get("key", ""))
+        rev_max = mw.col.db.scalar("SELECT MAX(id) FROM revlog")
+        cache_key = (mw.col.path, _model_gen, cutoff, today, desk, _tree_sig(tree), rev_max, cal_key, lang.code)
+        if _db_cache is not None and _db_cache[0] == cache_key:
+            cells, inline, beside, w, n, last_today = _db_cache[1]
+        else:
+            factor = m.wall if desk else 1.0
+            conn = _db()
+            try:
+                ds = estimator.pace(m, conn, cutoff)
+                costs = estimator.card_costs(m, conn, today, cutoff, time.time(), ds)
+            finally:
+                conn.close()
 
-        raw, shown = {}, (estimator.Cost(), estimator.Cost())
+            raw, shown = {}, (estimator.Cost(), estimator.Cost())
 
-        def visit(node, work, new):
-            # A deck is done once its green reviews are; red learning cards alone don't count.
-            if not node.review_count:
-                work = estimator.Cost()
-            raw[node.deck_id] = (work, new)
-            if node.level == 1:
-                shown[0].add(work)
-                shown[1].add(new)
+            def visit(node, work, new):
+                # A deck is done once its green reviews are; red learning cards alone don't count.
+                if not node.review_count:
+                    work = estimator.Cost()
+                raw[node.deck_id] = (work, new)
+                if node.level == 1:
+                    shown[0].add(work)
+                    shown[1].add(new)
 
-        total_work, total_new = _tree_totals(m, tree, costs, ds, visit)
-        table = _calibration()
-        p, left = _progress(m, None, cutoff, today, ds, factor, (total_work, total_new))
-        fix = lambda c: estimator.corrected(estimator.summarize(c, factor), p, left, table)
-        fixed = {did: (fix(w), fix(n)) for did, (w, n) in raw.items()}
-        cells = {did: _time_cell(w, n) for did, (w, n) in fixed.items()}
-        inline = {did: _time_inline(w, n) for did, (w, n) in fixed.items()}
-        beside = {did: _time_beside(w, n) for did, (w, n) in fixed.items()}
-        w, n = fix(shown[0]), fix(shown[1])
-        last_today = ((w["mean"] if w["n"] else 0) + (n["mean"] if n["n"] else 0)) or None
+            total_work, total_new = _tree_totals(m, tree, costs, ds, visit)
+            table = _calibration()
+            p, left = _progress(m, None, cutoff, today, ds, factor, (total_work, total_new))
+            fix = lambda c: estimator.corrected(estimator.summarize(c, factor), p, left, table)
+            fixed = {did: (fix(w), fix(n)) for did, (w, n) in raw.items()}
+            cells = {did: _time_cell(w, n) for did, (w, n) in fixed.items()}
+            inline = {did: _time_inline(w, n) for did, (w, n) in fixed.items()}
+            beside = {did: _time_beside(w, n) for did, (w, n) in fixed.items()}
+            w, n = fix(shown[0]), fix(shown[1])
+            last_today = ((w["mean"] if w["n"] else 0) + (n["mean"] if n["n"] else 0)) or None
+            _db_cache = (cache_key, (cells, inline, beside, w, n, last_today))
     except Exception:
         return ""
 
@@ -821,16 +883,118 @@ def deck_browser(browser, content, done: bool = False) -> str:
 # ──────────────────────────────────────────────────────────────
 # Deck overview: one line under the counts
 # ──────────────────────────────────────────────────────────────
-def overview(overview_, content) -> None:
-    cfg = _conf()
-    if not cfg.get("time_estimate_enabled") or not cfg.get("time_overview"):
+_ov_gen = 0
+_ov_cache = {}   # (path, did, counts, cutoff, desk, model_tok, cal_key) -> (ts, est)
+_OV_TTL = 60.0
+_OV_CACHE_MAX = 128
+_ov_pending = None   # (gen, col_ref, path, did, pill)
+_ov_model_seen = None
+_ov_model_seq = 0
+_ov_hooks_ready = False
+
+_OV_SLOT_JS = r"""(function (gen, html) {
+  var el = document.getElementById('rt-ov-slot');
+  if (!el) return;
+  var g = el.dataset.gen;
+  if (g && Number(g) !== gen) return;
+  var row = document.getElementById('rt-ov-row');
+  if (html) {
+    el.innerHTML = html;
+    if (row) { row.style.visibility = ''; row.style.display = ''; }
+    else { el.style.visibility = ''; el.style.display = ''; }
+  } else {
+    el.innerHTML = '';
+    if (row) { row.style.visibility = ''; row.style.display = 'none'; }
+    else { el.style.visibility = ''; el.style.display = 'none'; }
+  }
+})(%d, %s);"""
+
+
+def _ov_model_token():
+    global _ov_model_seen, _ov_model_seq
+    mg = globals().get("_model_gen")
+    if mg is not None:
+        return mg
+    _ov_ensure_hooks()
+    m = _model
+    if m is not _ov_model_seen:
+        _ov_model_seen = m
+        _ov_model_seq += 1
+    return _ov_model_seq
+
+
+def _ov_cal_key() -> tuple:
+    src = globals().get("_calib") or globals().get("_acc")
+    if not isinstance(src, dict):
+        return ("", False)
+    res = src.get("result")
+    has_cal = bool(src.get("calib") or (isinstance(res, dict) and res.get("calib")))
+    return (str(src.get("key", "")), has_cal)
+
+
+def _ov_cancel() -> None:
+    global _ov_gen, _ov_pending
+    _ov_gen += 1
+    _ov_pending = None
+
+
+def _ov_clear(*_args, **_kwargs) -> None:
+    global _ov_model_seen
+    _ov_cancel()
+    _ov_cache.clear()
+    _ov_model_seen = None
+
+
+def _ov_on_state(new_state, old_state) -> None:
+    if old_state == "overview" and new_state != "overview":
+        _ov_cancel()
+
+
+def _ov_on_op(changes, _handler) -> None:
+    if changes is None or any(getattr(changes, k, False) for k in (
+        "card", "deck", "deck_config", "study_queues", "notetype", "importer"
+    )):
+        _ov_cache.clear()
+
+
+def _ov_inject_on_load(web) -> None:
+    p = _ov_pending
+    if p is None or web is not getattr(mw, "web", None) or mw.state != "overview":
         return
-    try:
-        est = estimate(_current_deck_id(), mw.col.sched.counts())
-    except Exception:
-        est = None
+    gen, col_ref, path, did, pill = p
+    if gen != _ov_gen or mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
+        return
+    if _current_deck_id() != did:
+        return
+    _ov_inject(gen, pill)
+
+
+def _ov_ensure_hooks() -> None:
+    global _ov_hooks_ready
+    if _ov_hooks_ready:
+        return
+    for name, fn in (
+        ("webview_did_inject_style_into_page", _ov_inject_on_load),
+        ("state_will_change", _ov_on_state),
+        ("operation_did_execute", _ov_on_op),
+        ("sync_did_finish", _ov_clear),
+        ("profile_will_close", _ov_clear),
+        ("profile_did_open", _ov_clear),
+    ):
+        hook = getattr(gui_hooks, name, None)
+        if hook is None:
+            continue
+        try:
+            hook.remove(fn)
+        except Exception:
+            pass
+        hook.append(fn)
+    _ov_hooks_ready = True
+
+
+def _ov_pill_html(est) -> str:
     if not est:
-        return
+        return ""
     rv, nw = est["reviews"], est["new"]
     if not est["counts"][2]:
         rv = dict(rv, n=0)      # green reviews done: red learning cards alone don't count
@@ -840,21 +1004,122 @@ def overview(overview_, content) -> None:
     if nw["n"]:
         segs.append(f'<span class="rt-new">{tx("{n} new ~{time}", n=nw["n"], time=_fmt_dur(nw["mean"]))}</span>')
     if not segs:
-        return
+        return ""
     # Spans only: the overview's numeric <b> tags get restyled into count pills.
     # The likely range is in the tooltip.
-    pill = (f'<div class="rt-ov" title="{_time_title(rv, nw)}">'
+    return (f'<div class="rt-ov" title="{_time_title(rv, nw)}">'
             f'{_time_pill(segs, only_new=not rv["n"])}</div>')
+
+
+def _ov_inject(gen: int, pill: str) -> None:
+    web = getattr(mw, "web", None)
+    if web is None:
+        return
+    try:
+        web.eval(_OV_SLOT_JS % (int(gen), json.dumps(pill)))
+    except Exception:
+        pass
+
+
+def overview(overview_, content) -> None:
+    global _ov_pending
+    _ov_ensure_hooks()
+    _ov_cancel()
+    cfg = _conf()
+    if not cfg.get("time_estimate_enabled") or not cfg.get("time_overview"):
+        return
+    if mw.col is None:
+        return
+    gen = _ov_gen
+    col_ref = mw.col
+    path = getattr(col_ref, "path", None)
+    did = _current_deck_id()
+    try:
+        counts = tuple(int(x) for x in mw.col.sched.counts())
+        cutoff = int(mw.col.sched.day_cutoff)
+    except Exception:
+        return
+    if not counts[0] and not counts[2]:
+        return      # learning cards alone never render an overview pill
+    key = (path, did, counts, cutoff, bool(cfg.get("time_desk_time", True)), _ov_model_token(), _ov_cal_key())
+    cached = _ov_cache.get(key)
+    fresh = cached is not None and (time.monotonic() - cached[0]) < _OV_TTL
+    pill = _ov_pill_html(cached[1]) if cached is not None else ""
+    waiting = False
+    if not fresh:
+        try:
+            prep = estimate_prep(did, counts)
+        except Exception:
+            prep = None
+        if prep is None and cached is None:
+            return
+        if prep is not None:
+            # estimate_prep() may lazily load _acc/_calib on the first visit after startup.
+            key = (path, did, counts, cutoff, bool(cfg.get("time_desk_time", True)), _ov_model_token(), _ov_cal_key())
+            had_cached = cached is not None
+
+            def work():
+                return estimate_run(prep, raise_errors=True)
+
+            def done(fut) -> None:
+                global _ov_pending
+                if gen != _ov_gen:
+                    try:
+                        fut.exception()
+                    except Exception:
+                        pass
+                    return
+                ok = True
+                try:
+                    est = fut.result()
+                except Exception:
+                    if had_cached:
+                        return      # transient failure: keep stale pill and don't poison cache
+                    est = None
+                    ok = False
+                if mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
+                    return
+                if ok:
+                    if len(_ov_cache) >= _OV_CACHE_MAX:
+                        _ov_cache.clear()
+                    _ov_cache[key] = (time.monotonic(), est)
+                if mw.state != "overview" or _current_deck_id() != did:
+                    return
+                new_pill = _ov_pill_html(est)
+                if had_cached and new_pill == pill:
+                    return
+                _ov_pending = (gen, col_ref, path, did, new_pill)
+                _ov_inject(gen, new_pill)
+
+            try:
+                _background(work, done)
+                waiting = not had_cached
+            except Exception:
+                if not had_cached:
+                    return
     # Inside the counts + Study Now box, as a last row under both.
     end = "</td></tr></table>"
     table = content.table or ""
+    if pill:
+        slot_html = pill
+        slot_style = ""
+    elif waiting:
+        # Reserve the pill row's height so PR 1's crossfade does not jump on arrival.
+        slot_html = '<div class="rt-ov"><span class="rt-pill">&nbsp;</span></div>'
+        slot_style = ' style="visibility:hidden"'
+    else:
+        slot_html = ""
+        slot_style = ' style="display:none"'
     i = table.find(end)
     if i >= 0:
         i += len("</td></tr>")
-        content.table = (table[:i] + f'<tr><td colspan=2 align=center class="rt-ov-cell">{pill}</td></tr>'
+        slot = f'<div id="rt-ov-slot" data-gen="{gen}">{slot_html}</div>'
+        content.table = (table[:i]
+                         + f'<tr id="rt-ov-row"{slot_style}><td colspan=2 align=center class="rt-ov-cell">{slot}</td></tr>'
                          + table[i:] + _pill_css())
     else:
-        content.table = table + _pill_css() + pill
+        slot = f'<div id="rt-ov-slot" data-gen="{gen}"{slot_style}>{slot_html}</div>'
+        content.table = table + _pill_css() + slot
 
 
 # ──────────────────────────────────────────────────────────────
@@ -862,20 +1127,88 @@ def overview(overview_, content) -> None:
 # redone in the background once per Anki day and kept in user_files.
 # ──────────────────────────────────────────────────────────────
 _ACC_FILE = os.path.join(_dir, "user_files", "time_accuracy.json")
+_CALIB_FILE = os.path.join(_dir, "user_files", "time_calib.json")
 # Results are only reused while the model code is unchanged.
-_ACC_VERSION = hashlib.sha1(b"".join(
-    open(m.__file__, "rb").read() for m in (estimator, accuracy))).hexdigest()[:10]
+_acc_ver = None
 _acc = None             # {"key": ..., "result": ...} from the last run
+_calib = None           # {"key": ..., "calib": [...]} tiny summary for startup
 _acc_running = False
 _acc_dialog = None
 _menu_action = None
 
 
+def _acc_version() -> str:
+    global _acc_ver
+    if _acc_ver is None:
+        h = hashlib.sha1()
+        for p in (estimator.__file__, os.path.join(_dir, "accuracy.py")):
+            with open(p, "rb") as f:
+                h.update(f.read())
+        _acc_ver = h.hexdigest()[:10]
+    return _acc_ver
+
+
 def _acc_key() -> str | None:
     try:
-        return f"{mw.col.path}|{int(mw.col.sched.day_cutoff)}|{int(_desk())}|{_ACC_VERSION}"
+        return f"{mw.col.path}|{int(mw.col.sched.day_cutoff)}|{int(_desk())}|{_acc_version()}"
     except Exception:
         return None
+
+
+def _acc_stat():
+    try:
+        st = os.stat(_ACC_FILE)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def _calib_save(key: str, calib: list, st=None) -> None:
+    global _calib
+    if st is None:
+        st = _acc_stat()
+    data = {"key": key, "calib": calib or []}
+    if st is not None:
+        data["acc_mtime_ns"], data["acc_size"] = st
+    _calib = data
+    try:
+        os.makedirs(os.path.dirname(_CALIB_FILE), exist_ok=True)
+        tmp = _CALIB_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, _CALIB_FILE)
+    except Exception:
+        pass
+
+
+def _calib_load() -> dict:
+    """Read the tiny calibration summary without parsing the full time_accuracy.json,
+    falling back (and backfilling) when missing, corrupt, or stale relative to it."""
+    global _calib
+    if _calib is not None:
+        return _calib
+    if _acc is not None:
+        _calib = {"key": str(_acc.get("key", "")), "calib": (_acc.get("result") or {}).get("calib") or []}
+        return _calib
+    st = _acc_stat()
+    if st is not None:
+        try:
+            with open(_CALIB_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if (isinstance(data, dict) and "key" in data and isinstance(data.get("calib"), list)
+                    and data.get("acc_mtime_ns") == st[0] and data.get("acc_size") == st[1]):
+                _calib = data
+                return _calib
+        except Exception:
+            pass
+    acc = _acc_load()
+    key = str(acc.get("key", ""))
+    calib = (acc.get("result") or {}).get("calib") or []
+    if key and st is not None:
+        _calib_save(key, calib, st)
+    else:
+        _calib = {"key": key, "calib": calib}
+    return _calib
 
 
 def _acc_load() -> dict:
@@ -896,25 +1229,34 @@ def _run_accuracy() -> None:
     if not enabled():
         return
     key = _acc_key()
-    if key is None or _acc_running or _acc_load().get("key") == key:
+    if key is None or _acc_running or _calib_load().get("key") == key:
         return
     _acc_running = True
     path, cutoff, desk = mw.col.path, int(mw.col.sched.day_cutoff), _desk()
 
     def done(fut) -> None:
-        global _acc, _acc_running
+        global _acc, _calib, _acc_running, _db_cache
         _acc_running = False
+        _db_cache = None
         try:
-            _acc = {"key": key, "result": fut.result()}
+            res = fut.result()
+            _acc = {"key": key, "result": res}
         except Exception:
             _acc = {"key": key, "result": None, "error": True}
+            _calib = None
         else:
+            wrote = False
             try:
                 os.makedirs(os.path.dirname(_ACC_FILE), exist_ok=True)
-                with open(_ACC_FILE, "w", encoding="utf-8") as f:
+                tmp = _ACC_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(_acc, f)
+                os.replace(tmp, _ACC_FILE)
+                wrote = True
             except Exception:
-                pass
+                _calib = None
+            if wrote:
+                _calib_save(key, (res or {}).get("calib") or [])
         _render_accuracy()
 
     # Days scored by the last run (same model code and desk setting) are reused.
@@ -924,6 +1266,7 @@ def _run_accuracy() -> None:
     cache = None
     if len(same) == 4 and same[0] == mine[0] and same[2:] == mine[2:]:
         cache = (prev.get("result") or {}).get("day_cache")
+    from . import accuracy
     _background(lambda: accuracy.run(path, cutoff, desk, pause=lambda: mw.state == "review", cache=cache), done)
 
 
@@ -949,6 +1292,7 @@ def _render_accuracy() -> None:
     else:
         status = ""
     try:
+        from . import accuracy
         html = accuracy.page(res, _is_night(), _new_color(), status, _backdrop(), _glass_opacity())
     except Exception as e:      # show what went wrong rather than a blank window
         import html as _h, traceback
@@ -1049,8 +1393,9 @@ def _on_profile_open() -> None:
 
 
 def _on_profile_close() -> None:
-    global _model, _acc_dialog, _left, _acc
-    _model = _left = _acc = None
+    global _model, _model_gen, _acc_dialog, _left, _acc, _calib, _db_cache
+    _model = _left = _acc = _calib = _db_cache = None
+    _model_gen += 1
     if _acc_dialog is not None and _alive(_acc_dialog):
         _acc_dialog.close()
     _acc_dialog = None

@@ -39,7 +39,10 @@ def read(path: str, w: int = 0, h: int = 0, x: float = .5, y: float = .5, rows: 
 
 def _small(path: str, w: int, h: int, x: float, y: float, rows: int) -> QImage | None:
     stem = os.path.splitext(os.path.basename(path))[0]
-    r = QImageReader(os.path.join(os.path.dirname(path), SMALL, stem + ".jpg"))
+    folder = os.path.dirname(path)
+    if os.path.basename(folder) == "photos":        # one that was downloaded (photo_packs)
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "builtin_backgrounds")
+    r = QImageReader(os.path.join(folder, SMALL, stem + ".jpg"))
     size = r.size()
     if not size.isValid():
         return None

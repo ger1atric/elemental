@@ -338,7 +338,107 @@ def glass_style(blur: bool = True, px: int = 12) -> str:
   -webkit-backdrop-filter: var(--see); backdrop-filter: var(--see); }}
 {_JOINED}::before {{ top: anchor(--hm-extra top); height: 1px; margin: 0 var(--in); background: var(--line); }}
 }}
-</style>"""
+{_once_css() if blur and px else ""}</style>"""
+
+
+# The blur above is worked out again for every frame while a card scrolls. The photo behind it
+# doesn't move, so the page makes one small blurred picture of it (GLASS_ONCE) and each box shows
+# its part of that: a picture that stays still, cut to the box's outline as the box moves over it.
+# It looks the same, for less than half the work. Until the picture is ready, and wherever this
+# can't be used, the blur above shows.
+_ONCE = "html.hmg-on:not(.hm-tx) "
+
+
+def _once_css() -> str:
+    def part(name): return ", ".join(_ONCE + b for b in _boxes(after=f"::part({name})").split(", "))
+    return f"""{", ".join(_ONCE + b for b in _boxes().split(", "))} {{ -webkit-backdrop-filter: none; backdrop-filter: none; isolation: isolate; }}
+{part("hmg")} {{ display: block; position: absolute; inset: 0; z-index: -1; pointer-events: none; clip-path: inset(0 round 20px); }}
+{part("hmg-photo")} {{ display: block; position: fixed; left: 0; top: var(--hm-ph-top, 0px); width: var(--hmg-w); height: var(--hm-ph-h, 100%); }}
+{part("hmg-pane")} {{ display: block; position: absolute; inset: 0; border-radius: 20px; background: var(--pane); box-shadow: inset 0 0 0 var(--e) var(--edge), inset 0 var(--e) 0 var(--e) var(--top); }}
+{_ONCE}{_NOTES}::part(hmg) {{ display: none; }}
+{_ONCE}{_JOINED} {{ isolation: auto; }}
+{_ONCE}{_JOINED}::after {{ display: none; }}
+{_ONCE}{_JOINED}::part(hmg) {{ inset: auto; left: anchor(--hm-extra left); right: anchor(--hm-extra right); top: anchor(--hm-notes top); bottom: anchor(--hm-extra bottom); }}
+"""
+
+
+# On the review page, once. Boxes get their picture before the card is first painted when there's
+# one that fits (the same photo, window size, card color); otherwise it's made (about 60 ms, mostly
+# waiting for the photo) and the boxes change over. The picture sits in the box's shadow root, not
+# beside the note's own text: AnKing's bullet script rewrites the box from its innerHTML, and left a
+# copy of the picture there as a tall empty space.
+GLASS_ONCE = r"""<script>(function () {
+  var qa = document.getElementById('qa'), D = document.documentElement, B = document.body;
+  if (!qa || window.hmGlass || !window.CSS || !CSS.supports('top', 'anchor(--a top)')) return;
+  var made = [], making = '', failed = '', wait = 0, SEL = '#extra, .hints';
+  function none(c) { return !c || c === 'transparent' || /,\s*0\)$/.test(c); }
+  function boxes() { return document.getElementById('hm-extra-glass') ? [].slice.call(qa.querySelectorAll(SEL)) : []; }
+  // what the picture depends on
+  function now(b) {
+    var ph = getComputedStyle(B, '::before'), u = (ph.backgroundImage.match(/url\("[^"]+"\)/g) || []).map(function (x) { return x.slice(5, -2); });
+    var see = getComputedStyle(b).getPropertyValue('--see').trim(), bg = getComputedStyle(B).backgroundColor, at = (ph.backgroundPosition.match(/^([\d.]+)%\s+([\d.]+)%$/) || []).slice(1).map(Number);
+    if (none(bg)) bg = getComputedStyle(D).backgroundColor;
+    var mix = u.length > 1 ? parseFloat((ph.backgroundImage.match(/([\d.]+)%?\)$/) || [0, NaN])[1]) / (/%\)$/.test(ph.backgroundImage) ? 100 : 1) : 0;
+    var w = { u: u, see: see, bg: bg, at: at, mix: mix, o: +ph.opacity, w: D.clientWidth, h: Math.round(parseFloat(ph.height)) };
+    w.ok = u.length && u.length < 3 && at.length === 2 && !none(bg) && /^blur\([1-9]/.test(see) && w.w > 0 && w.h > 0 && mix >= 0 && mix <= 1;
+    w.size = w.w + 'x' + w.h; w.key = JSON.stringify([u, see, bg, at, mix, w.o, w.size]);
+    return w;
+  }
+  // somewhere to put the picture (false: this kind of element can't have one)
+  function room(b) {
+    if (b.shadowRoot) return !!b.shadowRoot.hmGlass;
+    try { var r = b.attachShadow({ mode: 'open' }); r.innerHTML = '<style>div { display: none; }</style><slot></slot>'; return r.hmGlass = true; } catch (e) { return false; }
+  }
+  function put(p, all) {
+    if (D.style.getPropertyValue('--hmg-w') !== p.w + 'px') D.style.setProperty('--hmg-w', p.w + 'px');       // (this page watches its own style)
+    all.forEach(function (b) {
+      var r = b.shadowRoot, g = r.querySelector('div');
+      if (g && g.hmKey === p.key) return;
+      if (g) g.remove();
+      g = document.createElement('div'); g.setAttribute('part', 'hmg'); g.hmKey = p.key; g.setAttribute('aria-hidden', 'true');
+      var c = document.createElement('canvas'), i = document.createElement('i'); c.setAttribute('part', 'hmg-photo'); i.setAttribute('part', 'hmg-pane');
+      c.width = p.c.width; c.height = p.c.height; c.getContext('2d').drawImage(p.c, 0, 0);
+      g.appendChild(c); g.appendChild(i); r.appendChild(g);
+    });
+    D.classList.add('hmg-on'); shown = p;
+  }
+  var shown = null;
+  function make(w) {
+    making = w.key;
+    var pics = w.u.map(function (u) { var i = new Image(); i.src = u; return i; });
+    Promise.all(pics.map(function (i) { return i.decode(); })).then(function () {
+      var px = parseFloat(w.see.slice(5)), s = Math.min(1, Math.max(.2, 5 / px)), pad = Math.ceil(px * 3 * s), cw = Math.round(w.w * s), ch = Math.round(w.h * s);
+      function fresh(a, b) { var c = document.createElement('canvas'); c.width = a; c.height = b; return c; }
+      function cover(x, i) {
+        var k = Math.max(w.w / i.naturalWidth, w.h / i.naturalHeight) * s, a = i.naturalWidth * k, b = i.naturalHeight * k;
+        x.imageSmoothingQuality = 'high'; x.drawImage(i, pad + (w.w * s - a) * w.at[0] / 100, pad + (w.h * s - b) * w.at[1] / 100, a, b);
+      }
+      var a = fresh(cw + 2 * pad, ch + 2 * pad), x = a.getContext('2d'), c = fresh(cw, ch), y = c.getContext('2d'), m = a;
+      cover(x, pics[0]);
+      if (pics[1]) { x.globalAlpha = w.mix; cover(x, pics[1]); }
+      m = fresh(a.width, a.height); x = m.getContext('2d'); x.fillStyle = w.bg; x.fillRect(0, 0, m.width, m.height); x.globalAlpha = w.o; x.drawImage(a, 0, 0);
+      y.filter = w.see.replace(/^blur\([\d.]+px\)/, 'blur(' + px * s + 'px)'); y.drawImage(m, -pad, -pad);
+      made.unshift({ key: w.key, w: w.w, size: w.size, c: c }); made.length = Math.min(made.length, 4);
+    }).catch(function () { failed = w.key; }).then(function () { making = ''; look(); });
+  }
+  function look() {
+    var all = boxes(); if (!all.length) return;
+    var w = now(all[0]); w.ok = w.ok && all.every(room);
+    var p = w.ok && made.filter(function (m) { return m.key === w.key; })[0];
+    if (p) return put(p, all);
+    if (!w.ok || !shown || shown.size !== w.size || w.key === failed) { D.classList.remove('hmg-on'); shown = null; }      // the live blur
+    else put(shown, all);                       // the photo moved on a little: until the next picture
+    if (!w.ok || making || w.key === failed) return;
+    clearTimeout(wait); wait = setTimeout(function () { var a = boxes(); if (a.length && !making) { var n = now(a[0]); if (n.ok && n.key !== failed) make(n); } }, 150);
+  }
+  window.hmGlass = look;
+  new MutationObserver(look).observe(qa, { childList: true });
+  new MutationObserver(look).observe(B, { attributes: true, attributeFilter: ['class'] });
+  new MutationObserver(look).observe(D, { attributes: true, attributeFilter: ['style'] });
+  new ResizeObserver(look).observe(D);
+  addEventListener('resize', look);
+  look();
+})();</script>"""
 
 
 # A table wider than its box ran out over the side of it. It's drawn smaller, just enough to fit; where

@@ -324,18 +324,26 @@ def _place(w, mark):
     return False
 
 
-def attach(dlg):
-    """Add a ? after each setting in HELP that the settings window has."""
+def attach(dlg, root=None):
+    """Add a ? after each setting in HELP that the settings window has.
+    When root is given, only attach to widgets inside root (for deferred per-page mounting)."""
+    if root is None and getattr(dlg, "_defer_help_attach", False):
+        return
     for key, text in HELP.items():
         w = _resolve(dlg, key)
         if w is None:
             continue
         w = getattr(w, "_hm_seg", None) or w        # a dropdown shown as a segmented control
+        if getattr(w, "_hm_help_attached", False):
+            continue
+        if root is not None and not root.isAncestorOf(w):
+            continue
         text = tx(text)
         mark = HelpMark(text)
         if not _place(w, mark):
             mark.deleteLater()
             continue
+        w._hm_help_attached = True
         w.setToolTip(text)
         mark.setVisible(not w.isHidden())
         w.installEventFilter(_Follow(mark, w))

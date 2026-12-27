@@ -1042,7 +1042,6 @@
 "Reminds you about learning cards that are coming back later today, once there's nothing else left to do.": "Lembra dos cartões em aprendizado que voltam ainda hoje, quando não há mais nada a fazer.",
 "Remove": "Remover",
 "Remove AI search? This deletes its download and index. You can download it again later.": "Remover a busca com IA? Isso apaga o download e o índice. Você pode baixar de novo depois.",
-"Remove download": "Remover download",
 "Remove filter": "Remover filtro",
 "Remove from Recent": "Remover dos recentes",
 "Remove from filter": "Remover do filtro",
@@ -1053,7 +1052,6 @@
 "Remove tag…": "Remover etiqueta…",
 "Remove {names}": "Remover {names}",
 "Remove {name}? This deletes Elemental's copy. The original wallpaper stays.": "Remover {name}? Isso apaga a cópia do Elemental. O original continua.",
-"Remove {name}? This deletes its {n} MB download. You can download it again later.": "Remover {name}? Isso apaga o download de {n} MB. Você pode baixar de novo depois.",
 "Removed": "Removido",
 "Removed {names}.": "Removido: {names}.",
 "Removed {name}": "{name} removida",
@@ -1969,5 +1967,28 @@
 "Give it a thumbs up": "Dê um joinha",
 "My other add-on: a strategy game you play by doing your Anki reviews. Build cities, explore the map and play with friends or against the computer. Free, in beta.": "Minha outra extensão: um jogo de estratégia que você joga fazendo suas revisões do Anki. Construa cidades, explore o mapa e jogue com amigos ou contra o computador. Gratuito, em beta.",
 "Get it": "Instalar",
-"Restart Anki to play": "Reinicie o Anki para jogar"
+"Restart Anki to play": "Reinicie o Anki para jogar",
+"Click one to download it. Click it again to use it.": "Clique em um para baixá-lo. Clique de novo para usá-lo.",
+"Get more": "Baixar mais",
+"Get more…": "Baixar mais…",
+"Manage": "Gerenciar",
+"Nothing downloaded yet.": "Nada baixado ainda.",
+"Photos only": "Só fotos",
+"Remove unused": "Remover não usados",
+"Remove {n} photos you're not using? You can download them again later.": [
+"Remover {n} foto que você não usa? Você pode baixá-la de novo depois.",
+"Remover {n} fotos que você não usa? Você pode baixá-las de novo depois."
+],
+"These change the background and keep your colors.": "Mudam o fundo e mantêm suas cores.",
+"Waiting": "Na fila",
+"You only have one photo theme.": "Você só tem um tema com foto.",
+"{n} downloaded · {mb} MB": "Baixados: {n} · {mb} MB",
+"{n} photos": [
+"{n} foto",
+"{n} fotos"
+],
+"{n} themes": [
+"{n} tema",
+"{n} temas"
+]
 }

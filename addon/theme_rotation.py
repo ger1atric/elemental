@@ -11,7 +11,8 @@ theme (restart).
 
 With "Theme and photo" synced (device_sync.py), "days" shows the same theme on every device: each
 works today's out from a shared start (the "theme_turn" setting: a day, its theme and the pool), so
-they agree before the day's first sync. A device without that theme shows the next one it has.
+they agree before the day's first sync. A photo that isn't on this device yet is downloaded. One that
+was removed here is skipped for the next theme.
 """
 
 from __future__ import annotations
@@ -90,8 +91,15 @@ def pool(conf: dict) -> list[str]:
     kind = c["theme_rotation_pool"]
     if kind == "chosen":
         chosen = set(c["theme_rotation_themes"] or [])
-        return [k for k in themes.THEMES if k in chosen]
-    return [k for k, t in themes.THEMES.items() if t.get("photo") or kind == "all"]
+        return [k for k in themes.THEMES if k in chosen and _here(k)]
+    return [k for k, t in themes.THEMES.items() if (t.get("photo") or kind == "all") and _here(k)]
+
+
+def _here(key: str) -> bool:
+    """Its photo is downloaded, or on its way back after an update (color themes always are)."""
+    from . import background, photo_packs
+    stem = themes.photo(key)
+    return not stem or background.builtin_file(stem) is not None or stem in photo_packs.pending()
 
 
 def _load() -> dict:
@@ -187,11 +195,11 @@ def follow() -> bool:
     turn = conf.get("theme_turn")
     if not is_turn(turn) or not _shared(conf):
         return False
-    from . import background, device_sync
+    from . import device_sync, photo_packs
     if device_sync._windows() & {"HeatmapSettingsDialog"}:
         return False            # it would save over it; it comes back here when it's saved
     own = lambda k: k == turn["theme"] and k == themes.CUSTOM
-    new = pick(turn, _today(), _cfg(conf)["theme_rotation_days"], lambda k: k in themes.THEMES or own(k))
+    new = pick(turn, _today(), _cfg(conf)["theme_rotation_days"], lambda k: (k in themes.THEMES and photo_packs.usable(k)) or own(k))
     if new is None or new == conf.get("heatmap_theme", themes.CUSTOM):
         return False
     st = _load()
@@ -258,10 +266,12 @@ def _use(conf: dict, new: str, photo: bool = True) -> None:
     stem = themes.photo(new) if photo else None
     if stem:
         from . import background
-        if background.builtin_file(stem):
+        if background.photo_rel(stem):
             conf["background_source"] = f"builtin:{stem}"
             conf["background_enabled"] = True
     _write_config(conf, clear_caches=False)
+    from . import background
+    background.fetch()          # a theme another device picked may not be here yet
     global _bar_stale
     _bar_stale = True
     QTimer.singleShot(0, _bar_redraw)

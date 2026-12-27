@@ -617,26 +617,40 @@ def review_bar_base_js(color: str) -> str:
 # On the review page: sends the card's background colour as each card is drawn (and once more a
 # moment later, for styling that loads late). Asking from Python was too early for the first
 # card, whose page was still loading. The first answer always comes, even if empty.
-CARD_BG_WATCH = r"""<script>(function () {
-  var qa = document.getElementById('qa'), last = null, soon = 0, late = 0;
-  if (!qa || window.hmCardBg) return; window.hmCardBg = 1;
-  function none(c) { return !c || c === 'transparent' || /rgba\([^)]*,\s*0\)$/.test(c); }
-  function look() {
-    soon = 0;
-    if (!qa.childNodes.length) return;
-    var c = getComputedStyle(document.body).backgroundColor;
-    if (none(c)) c = getComputedStyle(document.documentElement).backgroundColor;
-    if (none(c)) c = '';
-    if (c !== last) { last = c; pycmd('heatmap:rvbase:' + c); }
-  }
-  function drawn() {
-    if (!soon) soon = setTimeout(look, 0);
-    clearTimeout(late); late = setTimeout(look, 300);
-  }
-  new MutationObserver(drawn).observe(qa, { childList: true });
-  new MutationObserver(drawn).observe(document.body, { attributes: true, attributeFilter: ['class'] });
-  drawn();
-})();</script>"""
+def card_bg_watch(tok=None) -> str:
+    t = "" if tok is None else str(int(tok))
+    return (
+        "<script>(function (tok) {\n"
+        "  var qa = document.getElementById('qa'), last = null, late = 0, giveup = 0;\n"
+        "  if (!qa) { try { pycmd('heatmap:rvbase:' + tok + ':'); } catch (e) {} return; }\n"
+        "  if (window.hmCardBg) { if (window.hmCardBgRefresh) window.hmCardBgRefresh(tok); return; }\n"
+        "  window.hmCardBg = 1;\n"
+        "  function none(c) { return !c || c === 'transparent' || /rgba\\([^)]*,\\s*0\\)$/.test(c); }\n"
+        "  function look() {\n"
+        "    if (!qa.childNodes.length) return;\n"
+        "    var c = document.body ? getComputedStyle(document.body).backgroundColor : '';\n"
+        "    if (none(c)) c = getComputedStyle(document.documentElement).backgroundColor;\n"
+        "    if (none(c)) c = '';\n"
+        "    if (c !== last) { last = c; clearTimeout(giveup); try { pycmd('heatmap:rvbase:' + tok + ':' + c); } catch (e) {} }\n"
+        "  }\n"
+        "  function armGiveup() {\n"
+        "    clearTimeout(giveup);\n"
+        "    giveup = setTimeout(function () { if (last === null) { try { pycmd('heatmap:rvbase:' + tok + ':'); } catch (e) {} } }, 1500);\n"
+        "  }\n"
+        "  function drawn() {\n"
+        "    look();\n"
+        "    clearTimeout(late); late = setTimeout(look, 300);\n"
+        "  }\n"
+        "  window.hmCardBgRefresh = function (t) { tok = t; last = null; armGiveup(); drawn(); };\n"
+        "  new MutationObserver(drawn).observe(qa, { childList: true });\n"
+        "  if (document.body) new MutationObserver(drawn).observe(document.body, { attributes: true, attributeFilter: ['class'] });\n"
+        "  armGiveup();\n"
+        "  drawn();\n"
+        "})(%s);</script>" % json.dumps(t)
+    )
+
+
+CARD_BG_WATCH = card_bg_watch()
 
 
 def toolbar_state_js(state: str, gone: bool = False, instant: bool = False) -> str:
@@ -805,6 +819,7 @@ html body.calm .calm-ov { width: var(--cw) !important; min-width: 0 !important; 
 .calm-ov .dim .ovv { color: var(--fg3); }
 .calm-ov .ovgo { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 7px; }
 .calm-ov .ovfin { font-size: 12.5px; color: var(--fg3); white-space: nowrap; }
+.calm-ov .ovfin.wait { visibility: hidden; }
 @media (max-width: 780px) {         /* four numbers or more: Study goes under them when it has to */
   .calm-ov:not(.done) .ovn:has(> :nth-child(4)) { grid-auto-columns: auto; gap: 16px; }
   .calm-ov:not(.done) .ovrow:has(.ovn > :nth-child(4)) { flex-wrap: wrap; row-gap: 12px; }
@@ -867,8 +882,16 @@ def _ring(done: int, left: int, waiting: int = 0) -> str:
             f'<div class="in"><b>{pct}<span>%</span></b></div></div>')
 
 
+def finish_text(secs, finish_clock: bool) -> str:
+    """Short finish-time / time-left label for the study card."""
+    if not secs:
+        return ""
+    return tx("Done by about {time}", time=_clock(secs)) if finish_clock else tx("About {time} left", time=_dur(secs))
+
+
 def _count_card(counts, done: int, secs, finish_clock: bool, study: str, later: int | None = None,
-                waiting: int = 0) -> str:
+                waiting: int = 0, fin_id: str = "", fin_pending: bool = False,
+                fin_gen: int | None = None) -> str:
     """Today's ring, the New / Learning / To review numbers and Study (the deck screen's card, and
     the deck list's at phone width). study: what the button sends; later: the Later-button
     add-on's count; waiting: as in _part_done, shown as "Later today" when there are any."""
@@ -883,11 +906,19 @@ def _count_card(counts, done: int, secs, finish_clock: bool, study: str, later: 
     nums = '<div class="ovn">' + "".join(
         f'<div class="{"" if n else "dim"}"><div class="ovv"' + (f' style="color:{c}"' if n else "") +
         f'>{num(n)}</div><div class="ovl">{lbl}</div></div>' for n, lbl, c in cols) + "</div>"
-    when = ""
-    if secs and left:
-        when = tx("Done by about {time}", time=_clock(secs)) if finish_clock else tx("About {time} left", time=_dur(secs))
-    go = (f'<div class="ovgo"><button class="calm-study" onclick="pycmd(\'{study}\')">{PLAY}{tx("Study")}</button>'
-          + (f'<div class="ovfin">{when}</div>' if when else "") + "</div>")
+    when = finish_text(secs, finish_clock) if left else ""
+    if fin_id and left:
+        id_attr = f' id="{_html.escape(fin_id, quote=True)}"'
+        gen_attr = f' data-gen="{int(fin_gen)}"' if fin_gen is not None else ""
+        if when:
+            fin = f'<div class="ovfin"{id_attr}{gen_attr}>{_html.escape(when)}</div>'
+        elif fin_pending:
+            fin = f'<div class="ovfin wait"{id_attr}{gen_attr}>&nbsp;</div>'
+        else:
+            fin = f'<div class="ovfin"{id_attr}{gen_attr} style="display:none"></div>'
+    else:
+        fin = f'<div class="ovfin">{_html.escape(when)}</div>' if when else ""
+    go = f'<div class="ovgo"><button class="calm-study" onclick="pycmd(\'{study}\')">{PLAY}{tx("Study")}</button>{fin}</div>'
     return f'<div class="ovrow">{ring}{nums}{go}</div>'
 
 
@@ -900,7 +931,8 @@ def layer(cfg) -> str:
 
 
 def overview_html(cfg, deck_full_name: str, total_cards: int, counts, done: int, secs, finish_clock: bool,
-                  later: int | None = None, waiting: int = 0) -> str:
+                  later: int | None = None, waiting: int = 0, fin_id: str = "", fin_pending: bool = False,
+                  fin_gen: int | None = None) -> str:
     """The deck screen's title and card. counts: (new, learning, review) left today in this deck;
     done, waiting: as in _part_done; secs: time for what's left (None = unknown)."""
     parts = deck_full_name.split("::")
@@ -908,7 +940,8 @@ def overview_html(cfg, deck_full_name: str, total_cards: int, counts, done: int,
     sub = (f"{_html.escape(sub)} · " if sub else "") + txn(total_cards, "{n} card", "{n} cards")
     title = f'<div class="calm-greet calm-ovt"><b>{_html.escape(parts[-1])}</b><span>{sub}</span></div>'
     return (title + f'<div class="calm-ov overview-glass-container" style="{_count_colors(cfg)}">'
-            + _count_card(counts, done, secs, finish_clock, "study", later, waiting) + "</div>" + OV_CSS + _PHONE_STYLE + OV_JS)
+            + _count_card(counts, done, secs, finish_clock, "study", later, waiting,
+                          fin_id=fin_id, fin_pending=fin_pending, fin_gen=fin_gen) + "</div>" + OV_CSS + _PHONE_STYLE + OV_JS)
 
 
 # ──────────────────────────────────────────────────────────────

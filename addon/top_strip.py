@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 
 from aqt import colors, mw
 from aqt.qt import QColor, QImageReader, QPainter, QPixmap, QPoint, QRect, QSize, Qt, QTimer, QWidget
 from aqt.theme import theme_manager
 
-from . import pictures
+from . import config_file, pictures
 
 _strip = None
 
@@ -24,11 +25,33 @@ _strip = None
 def _phone() -> bool:
     global _is_phone
     if _is_phone is None:
-        try:
-            from . import ai_search
-            _is_phone = bool(ai_search.is_ios())
-        except Exception:
+        if sys.platform == "ios":
+            _is_phone = True
+        elif sys.platform != "darwin":
             _is_phone = False
+        else:
+            hit = False
+            try:
+                cfg = config_file.read(__package__ or __name__) or {}
+                ai_cfg = cfg.get("eb_ai")
+                if isinstance(ai_cfg, dict) and ai_cfg.get("ios"):
+                    hit = True
+            except Exception:
+                pass
+            if not hit:
+                try:
+                    if (os.uname().machine or "").startswith(("iPhone", "iPad", "iPod")):
+                        hit = True
+                except Exception:
+                    pass
+            if not hit:
+                try:
+                    home, exe = os.path.expanduser("~"), sys.executable or ""
+                    hit = (home.startswith(("/var/mobile/", "/private/var/mobile/"))
+                           or "/var/containers/Bundle/" in exe)
+                except Exception:
+                    pass
+            _is_phone = hit
     return _is_phone
 
 

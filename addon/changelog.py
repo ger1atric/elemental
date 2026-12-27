@@ -9,6 +9,12 @@ can be a list of strings to show as bullets, or (a sentence, that list).
 from __future__ import annotations
 
 RELEASES = [
+    {"version": '2.3.2', "date": 'December 2026', "notes": [
+        ('Less storage space', "Elemental takes up less space, and you only download the wallpapers you want. "
+                               "Pick them in Settings → Theme."),
+        ('Memory and speed optimizations', ""),
+        ('Bug fixes', ""),
+    ]},
     {"version": '2.3', "date": 'December 2026', "notes": [
         ('Phone', ("Elemental now fits a phone in Kioku, including Settings and the Elemental Browser.", [
             "Tap the left side of a card for Again and the right side for Good.",
@@ -53,7 +59,7 @@ RELEASES = [
     {"version": '2.1.1', "date": 'December 2026', "notes": [
         ('Elemental Browser tour', "A short tour the first time you open the Elemental Browser. It covers decks and "
                                    "tags, suspending cards and setting up AI search.",
-         {"shot": "browser_tour", "try": "browser_tour"}),
+         {"try": "browser_tour"}),
     ]},
     {"version": '2.1', "date": 'December 2026', "notes": [
         ('Search by file', "Open a PDF or PowerPoint, like lecture slides or class notes, in the Elemental Browser "
@@ -70,7 +76,7 @@ RELEASES = [
                       "phenytoin, nifedipine and cyclosporine cards, even though they only say “gingival "
                       "hyperplasia.” It’s a free, optional download in the Elemental Browser that runs locally, "
                       "with models for medical decks, other English decks, and decks in other languages.",
-         {"shot": "browser_ai", "try": "elemental_browser"}),
+         {"try": "elemental_browser"}),
         ('Tag suggestions', "If you add your own tags to a deck, like your school’s lecture tags, the Elemental "
                             "Browser can suggest one for each card. It learns from the tags you’ve added and gets "
                             "better as you go. Turn it on in Settings → Elemental Browser and pick where your tags are. "

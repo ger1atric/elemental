@@ -1,11 +1,17 @@
 """
-Photo themes that are downloaded instead of shipped with the add-on (Settings → Theme).
+Photos that are downloaded instead of shipped with the add-on (Settings → Theme).
 
-A pack's colors and picture times ship in builtin_backgrounds/<key>.json, in the format of
-a personal photo theme (themes.py), with a small <key>_preview.webp for its card. Only the
-pictures are downloaded: one zip, checked against its SHA-256 here, unpacked into
-user_files/theme_photos (which survives updates). Nothing is downloaded until its card is
-clicked. A pack with all its pictures there is an ordinary photo theme.
+Two kinds, both from the add-on's own release on GitHub, each checked against its SHA-256 here:
+- PHOTOS: the built-in photos (background.BUILTIN), one file each, kept in user_files/photos. Only
+  Rolling Hills, the look of a new install, ships whole. The rest ship as the small copies in
+  builtin_backgrounds/small, for their cards and to stand in while the real one is on its way.
+- PACKS: themes with many pictures. Colors and picture times ship in builtin_backgrounds/<key>.json,
+  in the format of a personal photo theme (themes.py), with a small <key>_preview.webp for the card.
+  One zip, unpacked into user_files/theme_photos. With all its pictures there it's an ordinary theme.
+
+user_files survives updates. A download starts when its card is clicked, and by itself only for a
+photo that's already in use: after the update that took the photos out of the add-on, or when a
+synced theme comes from another device. What was removed here isn't fetched again for a theme's turn.
 """
 
 from __future__ import annotations
@@ -29,16 +35,41 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _SHIPPED = os.path.join(_HERE, "builtin_backgrounds")
 _TMP = os.path.join(_HERE, "user_files", "theme_download")
 _BEFORE = os.path.join(_HERE, "user_files", "theme_before.json")
+_RELEASE = "https://github.com/ger1atric/elemental/releases/download/themes/"
 PACKS = {
     "earth_us": {
-        "url": "https://github.com/ger1atric/elemental/releases/download/themes/earth_us_1.zip",
+        "file": "earth_us_1.zip",
         "size": 34445794,
         "sha256": "288a21ac32a2ccf9974dc3485827d34d287eb60ae2855862c4cabaccbb29f12c",
         "credit": "NOAA",
         "credit_full": tx("Images: NOAA / NESDIS Center for Satellite Applications and Research. Cropped and resized."),
     },
 }
-# themes whose pictures can be deleted again in Settings: these and the Mac wallpapers
+PHOTOS = {              # stem: (bytes, SHA-256) of <stem>_1.webp
+    "highland_mist": (343520, "0e8add36111b048bbcdc1adf508417fe5125c638c99f4686e8b8c505e72555af"),
+    "forest_trail": (789922, "16242732cb2c9036e56971d44c78df219679bb8d0d30ad429fa8411dde376494"),
+    "starlight": (567816, "efa43f83fb6cabc5ff039468dbe8770b00ce4b2a9abf41bf3e7e7c6fe2a40d1d"),
+    "na_pali": (399982, "26a9d5f5b7803094afffc96cc12976abd86f82eb538629b03e6bb521b5cead93"),
+    "wanaka_dusk": (77074, "1fb07f8eec0a9e5f037cb9f0267298f716a9c057c2d58995e129fbd1cd924851"),
+    "antelope_canyon": (232678, "1f42be2888e97cb872246b2fd41a01d779b1dfd25e6c59509a90078c0f259cd5"),
+    "moraine_lake": (249050, "2d70b860a3dedc79930ba173befa8b153ac4813eec40fa3a1c70471473912643"),
+    "glenfinnan": (604122, "470df98df8739e393c04087ebd45b02dbac40673c0bdde5786a8c33c54ab6d45"),
+    "yosemite_snow": (710498, "d457b78283e4dbbdfb0267f917ef68bb713a2f208c00109ce51d482d543c896f"),
+    "mount_fuji": (326768, "662076992dc848109927cfefc7bf7fd581706a76cabe6c29aa4d3a1f83af7c95"),
+    "golden_gate": (286412, "60b2e6686c50ed7e882f2650f0fbedc959ac4372b6df6633894145ecd9155bb6"),
+    "poppy_field": (180236, "16d69684980888b2bf995d7329e723e53eb1f88b3a1cbb4b5db038c881a4e8bf"),
+    "dusk": (101396, "320b8e723efe4292ce4dac18f58bddf3811baaa1dd936034a985cdc534bda36e"),
+    "glacier_lagoon": (247358, "0a3c605ca8311493a8e72c84ff9637936d4d5548d3f1a078c7fa13f5f9db9a42"),
+    "black_sand": (280554, "5f2124378160ef37a1f2182aa9631b95f4b315ba8aa313ed4103d1eb6a53f303"),
+    "coast": (295062, "b56d885c74fc27a5bd097f043611fde6eb04b47c62df807e3802ad298d11d702"),
+    "waterfall": (258954, "b6eed4737f4166290464c8529fb3ccf99f3d88cfc4538e843fb9acf10ed815ea"),
+    "canyon": (490598, "169bcdf34cef5747c0921e7fb384d36888b79450782c47ec1788eff1f23ac3d4"),
+}
+PHOTO_DIR = os.path.join(_HERE, "user_files", "photos")
+_STATE = os.path.join(_HERE, "user_files", "photos.json")   # {"want": [...], "removed": [...]}
+
+
+# themes with their own way back when they're deleted: these and the Mac wallpapers
 def removable(key: str) -> bool:
     return key in PACKS or bool((themes.THEMES.get(key) or {}).get("mac"))
 
@@ -48,8 +79,10 @@ OFFLINE = tx("Couldn't download. Check your connection.")
 MISSING = tx("Couldn't download. Try again later.")
 UNSAVED = tx("Couldn't save the pictures.")
 
-# the one download at a time: s = "" | "get" | "error"
-state = {"key": None, "s": "", "got": 0, "err": ""}
+# the download under way ("key", bytes "got"); _queue: the keys waiting; _errors: what went wrong, by key
+state = {"key": None, "got": 0}
+_queue = []
+_errors = {}
 _stop = None            # the running download's: set to cancel it
 _defs = {}
 
@@ -74,8 +107,13 @@ def files(key: str) -> list[str]:
     return sorted({t["photo"], *(f for f, _kind, _x in t["frames"])})
 
 
-def mb(key: str, n: int | None = None) -> int:
-    return round((PACKS[key]["size"] if n is None else n) / 1e6)
+def size(key: str) -> int:
+    return PHOTOS[key][0] if key in PHOTOS else PACKS[key]["size"]
+
+
+def mb_text(n: int) -> str:
+    """Bytes as MB: 34, or 0.4 for a small one."""
+    return num(round(n / 1e6)) if n >= 9.5e6 else lang.dec(f"{max(n, 5e4) / 1e6:.1f}" if n else "0")
 
 
 def _here(key: str) -> bool:
@@ -108,43 +146,165 @@ def downloaded(key: str) -> bool:
     return key in PACKS and bool((themes.THEMES.get(key) or {}).get("pack"))
 
 
-def busy(key: str | None = None) -> bool:
-    return state["s"] == "get" and key in (None, state["key"])
+def photo_file(stem: str) -> str:
+    return os.path.join(PHOTO_DIR, stem + ".webp")
 
 
-def failed(key: str) -> bool:
-    return state["s"] == "error" and state["key"] == key
+def here(key: str) -> bool:
+    """Its pictures are on this computer."""
+    if key in PACKS:
+        return downloaded(key)
+    from . import background
+    return background.builtin_file(key) is not None
 
 
-def forget_error() -> None:
-    if state["s"] == "error":
-        state.update(key=None, s="", err="")
+def usable(key: str) -> bool:
+    """A theme or photo that can be shown here: it's here, or it can be fetched and wasn't removed."""
+    return key not in PHOTOS or here(key) or key not in _saved()["removed"]
+
+
+def can_remove(key: str) -> bool:
+    return downloaded(key) or (key in PHOTOS and os.path.isfile(photo_file(key)))
+
+
+def took(key: str) -> int:
+    """The bytes a download takes up here."""
+    paths = [photo_file(key)] if key in PHOTOS else [os.path.join(themes.PERSONAL_PHOTOS, f) for f in files(key)]
+    return sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
 
 
 # ──────────────────────────────────────────────────────────────
-# Download
+# What's wanted, and what was removed
+def _saved() -> dict:
+    out = {"want": [], "removed": []}
+    try:
+        with open(_STATE, encoding="utf-8") as f:
+            st = json.load(f)
+        out.update({k: [x for x in st[k] if x in PHOTOS] for k in out if isinstance(st.get(k), list)})
+    except Exception:
+        pass
+    return out
+
+
+def _save(st: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(_STATE), exist_ok=True)
+        with open(_STATE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        os.replace(_STATE + ".tmp", _STATE)
+    except OSError:
+        pass
+
+
+def in_use(conf: dict) -> str | None:
+    """The photo that's the background now, if it's one of these."""
+    src = str(conf.get("background_source") or "")
+    stem = src[len("builtin:"):] if src.startswith("builtin:") else ""
+    return stem if conf.get("background_enabled") and stem in PHOTOS else None
+
+
+def pending() -> list[str]:
+    """On its way without being asked for: what an update took away."""
+    return [k for k in _saved()["want"] if not here(k)]
+
+
+def moved_out(conf: dict) -> None:
+    """Once, the first time this version runs: the photos that were in the add-on and in use (the
+    background, and the themes that take turns) are to come back. Before Settings are written."""
+    if os.path.exists(_STATE):
+        return
+    for key in PHOTOS:                  # copied over an older version by hand: its photos are still here
+        old = os.path.join(_SHIPPED, key + ".webp")
+        try:
+            if os.path.isfile(old):
+                os.makedirs(PHOTO_DIR, exist_ok=True)
+                os.replace(old, photo_file(key))
+        except OSError:
+            continue
+    from . import theme_rotation
+    want = [in_use(conf)]
+    if theme_rotation._cfg(conf)["theme_rotation"] != "off":
+        kind = theme_rotation._cfg(conf)["theme_rotation_pool"]
+        chosen = theme_rotation._cfg(conf)["theme_rotation_themes"] or []
+        want += [t["photo"] for k, t in themes.THEMES.items() if t.get("photo") and (kind != "chosen" or k in chosen)]
+    _save({"want": [k for k in dict.fromkeys(want) if k in PHOTOS and not here(k)], "removed": []})
+
+
+def ensure(conf: dict) -> None:
+    """Fetch what's in use but not here. Asked at startup, after a sync, and when the theme changes, so
+    one that failed (no connection) is tried again."""
+    st, now = _saved(), in_use(conf)
+    for key in dict.fromkeys([now, *st["want"]]):
+        if key in PHOTOS and not here(key) and not busy(key):
+            start(key)
+    left = [k for k in st["want"] if not here(k)]
+    if left != st["want"]:
+        _save({**_saved(), "want": left})
+
+
+# ──────────────────────────────────────────────────────────────
+# Download: one at a time, in the order they were clicked
+def busy(key: str | None = None) -> bool:
+    """Downloading or waiting its turn (any, without a key)."""
+    return state["key"] is not None or bool(_queue) if key is None else key == state["key"] or key in _queue
+
+
+def waiting(key: str) -> bool:
+    return key in _queue
+
+
+def failed(key: str) -> bool:
+    return key in _errors
+
+
+def error(key: str | None = None) -> str:
+    return _errors.get(key, "") if key else next(iter(_errors.values()), "")
+
+
+def forget_error() -> None:
+    _errors.clear()
+
+
 def start(key: str) -> None:
-    """Download and unpack in the background; the theme is added on the main thread."""
+    """Download in the background; what's new is put to use on the main thread."""
+    if (key not in PHOTOS and key not in PACKS) or here(key) or busy(key):
+        return
+    _errors.pop(key, None)
+    st = _saved()
+    if key in st["removed"]:
+        _save({**st, "removed": [k for k in st["removed"] if k != key]})
+    _queue.append(key)
+    _next()
+
+
+def _next() -> None:
     global _stop
-    if key not in PACKS or key in themes.THEMES or busy():
+    if state["key"] is not None or not _queue:
         return
     if _stop is None:                   # left by a download that Anki closed on
         shutil.rmtree(_TMP, ignore_errors=True)
     _stop = threading.Event()
-    state.update(key=key, s="get", got=0, err="")
-    threading.Thread(target=_run, args=(key, _stop), name="elemental-theme-download", daemon=True).start()
+    state.update(key=_queue.pop(0), got=0)
+    threading.Thread(target=_run, args=(state["key"], _stop), name="elemental-theme-download", daemon=True).start()
 
 
-def cancel() -> None:
-    if busy():
+def cancel(key: str) -> None:
+    if key in _queue:
+        _queue.remove(key)
+    elif key == state["key"]:
         _stop.set()
-        state.update(key=None, s="", got=0)
+        state.update(key=None, got=0)
+        _next()
+    st = _saved()
+    if key in st["want"]:
+        _save({**st, "want": [k for k in st["want"] if k != key]})
 
 
 def _fetch(key: str, dest: str, stop) -> None:
     from .ai_search import _UA, _ssl
-    pack, h, got = PACKS[key], hashlib.sha256(), 0
-    req = urllib.request.Request(pack["url"], headers=_UA)
+    h, got, most = hashlib.sha256(), 0, size(key)
+    name, sha = (f"{key}_1.webp", PHOTOS[key][1]) if key in PHOTOS else (PACKS[key]["file"], PACKS[key]["sha256"])
+    req = urllib.request.Request(_RELEASE + name, headers=_UA)
     with urllib.request.urlopen(req, timeout=20, context=_ssl()) as r, open(dest, "wb") as f:
         while True:
             if stop.is_set():
@@ -153,13 +313,13 @@ def _fetch(key: str, dest: str, stop) -> None:
             if not chunk:
                 break
             got += len(chunk)
-            if got > pack["size"]:
+            if got > most:
                 break
             f.write(chunk)
             h.update(chunk)
             if not stop.is_set():
                 state["got"] = got
-    if h.hexdigest() != pack["sha256"]:
+    if h.hexdigest() != sha:
         raise ValueError("checksum")
 
 
@@ -194,14 +354,16 @@ def _run(key: str, stop) -> None:
         except Exception:
             err = OFFLINE
             raise
-        _unpack(key, path, stop)
-        from aqt import mw
-        mw.taskman.run_on_main(lambda: _finish(key))
+        if key in PHOTOS:
+            os.makedirs(PHOTO_DIR, exist_ok=True)
+            os.replace(path, photo_file(key))
+        else:
+            _unpack(key, path, stop)
+        err = ""
     except _Cancelled:
         pass
     except Exception:
-        if not stop.is_set():
-            state.update(s="error", err=err)
+        pass
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -209,12 +371,22 @@ def _run(key: str, stop) -> None:
             os.rmdir(_TMP)              # empty unless another download has started
         except OSError:
             pass
+        from aqt import mw
+        mw.taskman.run_on_main(lambda: _finish(key, err, stop))
 
 
-def _finish(key: str) -> None:
-    load()
-    if state["key"] == key:
-        state.update(key=None, s="", got=0) if key in themes.THEMES else state.update(s="error", err=UNSAVED)
+def _finish(key: str, err: str, stop) -> None:
+    if key in PACKS:
+        load()
+    if stop.is_set():                   # canceled; if it was here by then, it stays
+        return
+    if err or not here(key):
+        _errors[key] = err or UNSAVED
+    state.update(key=None, got=0)
+    if key in PHOTOS and here(key):
+        from . import background
+        background.arrived(key)
+    _next()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -235,6 +407,9 @@ def look_before() -> dict:
     try:
         with open(_BEFORE, encoding="utf-8") as f:
             look = json.load(f)
+        src = str(look["background_source"])
+        if src.startswith("builtin:") and src[len("builtin:"):] in PHOTOS and not here(src[len("builtin:"):]):
+            raise ValueError("its photo was removed")
         if (look["heatmap_theme"] == themes.CUSTOM or look["heatmap_theme"] in themes.THEMES) \
                 and not removable(look["heatmap_theme"]) and not removable(str(look["background_source"]).split(":")[-1]):
             return {k: look[k] for k in LOOK}
@@ -243,18 +418,23 @@ def look_before() -> dict:
     return {"heatmap_theme": "rolling_hills", "background_source": "builtin:rolling_hills", "background_enabled": True}
 
 
-def in_use(key: str, conf: dict) -> bool:
+def used_by(key: str, conf: dict) -> bool:
     return conf.get("heatmap_theme") == key or conf.get("background_source") == f"builtin:{key}"
 
 
 def remove(key: str) -> None:
-    """Delete a pack's pictures. Anything using it should be moved off it first."""
-    if not downloaded(key):
+    """Delete a download. Anything using it should be moved off it first."""
+    if not can_remove(key):
         return
-    themes.THEMES.pop(key, None)
-    themes.PERSONAL.pop(key, None)
-    for name in files(key):
+    names = [photo_file(key)] if key in PHOTOS else [os.path.join(themes.PERSONAL_PHOTOS, f) for f in files(key)]
+    if key in PACKS:
+        themes.THEMES.pop(key, None)
+        themes.PERSONAL.pop(key, None)
+    for path in names:
         try:
-            os.remove(os.path.join(themes.PERSONAL_PHOTOS, name))
+            os.remove(path)
         except OSError:
             pass
+    if key in PHOTOS:
+        st = _saved()
+        _save({"want": [k for k in st["want"] if k != key], "removed": sorted({*st["removed"], key})})

@@ -31,7 +31,7 @@ from urllib.parse import quote
 from aqt import gui_hooks, mw
 from aqt.qt import QEvent, QObject, QPoint, Qt, QTimer
 
-from . import top_strip
+from . import photo_copies, top_strip
 
 from . import lang
 from .lang import num, tx, txn
@@ -86,7 +86,7 @@ def setup(get_config, module_name: str) -> None:
     _get_config = get_config
     _pkg = mw.addonManager.addonFromModule(module_name)
     os.makedirs(FOLDER, exist_ok=True)
-    mw.addonManager.setWebExports(module_name, r"(user_files/backgrounds|user_files/theme_photos|builtin_backgrounds)/[^/]+")
+    mw.addonManager.setWebExports(module_name, r"(user_files/backgrounds|user_files/photo_copies|user_files/theme_photos|user_files/photos|builtin_backgrounds|builtin_backgrounds/small)/[^/]+")
     gui_hooks.webview_will_set_content.append(_on_set_content)
     gui_hooks.webview_did_inject_style_into_page.append(_on_ts_page)
     gui_hooks.profile_did_open.append(_on_profile_open)
@@ -94,12 +94,35 @@ def setup(get_config, module_name: str) -> None:
     gui_hooks.reviewer_did_show_question.append(lambda _card: top_strip.match_color())
     _watch_layout()
     _start_sky()
-    gui_hooks.profile_did_open.append(_finish_old)
+    photo_copies.watch()
+    if sys.platform == "darwin":
+        gui_hooks.profile_did_open.append(_finish_old)
+    gui_hooks.sync_did_finish.append(fetch)         # there's a connection, and maybe a theme from another device
 
 
 def _finish_old() -> None:
+    if sys.platform != "darwin":
+        return
     from . import mac_wallpapers
     QTimer.singleShot(8000, mac_wallpapers.finish_old)      # once Anki has settled
+
+
+def fetch(*_args) -> None:
+    """Get the photo in use if it isn't here (photo_packs)."""
+    try:
+        from . import photo_packs
+        photo_packs.ensure(_get_config())
+    except Exception:
+        pass
+
+
+def arrived(stem: str) -> None:
+    """A built-in photo was downloaded: where its small copy stands in for it, it takes over."""
+    conf = _cfg()
+    if not conf["background_enabled"] or conf["background_source"] != f"builtin:{stem}":
+        return
+    _swap([small_rel(stem)], photo_rel(stem))
+    top_strip.sync(_above)
 
 
 def _cfg() -> dict:
@@ -222,8 +245,21 @@ def builtin_file(stem: str) -> str | None:
     if mine:
         path = os.path.join(_themes().PERSONAL_PHOTOS, _file_now(mine))
         return path if os.path.exists(path) else None
-    path = os.path.join(BUILTIN_DIR, stem + ".webp")
-    return path if stem in BUILTIN and os.path.exists(path) else None
+    if stem not in BUILTIN:
+        return None
+    from . import photo_packs
+    return next((p for p in (os.path.join(BUILTIN_DIR, stem + ".webp"), photo_packs.photo_file(stem)) if os.path.exists(p)), None)
+
+
+def small_rel(stem: str) -> str:
+    return f"builtin_backgrounds/small/{stem}.jpg"
+
+
+def card_file(stem: str) -> str | None:
+    """A named photo for its card in Settings: a built-in one's small copy, which is there
+    before the photo is and is quicker to read."""
+    small = os.path.join(_addon_dir, *small_rel(stem).split("/"))
+    return small if stem in BUILTIN and os.path.exists(small) else builtin_file(stem)
 
 
 def scenes(stem: str) -> tuple | None:
@@ -242,15 +278,17 @@ def scenes(stem: str) -> tuple | None:
 
 
 def photo_rel(stem: str) -> str | None:
-    """A named photo's path relative to the add-on folder (with "/"), or None."""
-    if not builtin_file(stem):
-        return None
+    """A named photo's path relative to the add-on folder (with "/"), or None. For a built-in one
+    that isn't downloaded, its small copy."""
+    path = builtin_file(stem)
+    if not path:
+        return small_rel(stem) if stem in BUILTIN else None
     mine = _personal(stem) if stem not in BUILTIN else None
-    return f"user_files/theme_photos/{_file_now(mine)}" if mine else f"builtin_backgrounds/{stem}.webp"
+    return f"user_files/theme_photos/{_file_now(mine)}" if mine else os.path.relpath(path, _addon_dir).replace(os.sep, "/")
 
 
 def named_photos() -> list[tuple[str, str]]:
-    """(stem, name) of every named photo for the Photo menu: built-in, then personal."""
+    """(stem, name) of every named photo that's here, for the Photo menu: built-in, then personal."""
     out = [(stem, label) for stem, label in BUILTIN.items() if builtin_file(stem)]
     try:
         t = _themes()
@@ -277,7 +315,38 @@ def current_path() -> str | None:
     if src.startswith("builtin:"):
         return photo_rel(src[len("builtin:"):])
     name = current(conf)
-    return f"user_files/backgrounds/{name}" if name else None
+    if not name:
+        return None
+    small = photo_copies.lookup(os.path.join(FOLDER, name))     # far larger than the screen: its copy
+    return f"user_files/{photo_copies.FOLDER_NAME}/{small}" if small else f"user_files/backgrounds/{name}"
+
+
+def uses_folder() -> bool:
+    conf = _cfg()
+    return bool(conf["background_enabled"] and not str(conf["background_source"]).startswith("builtin:"))
+
+
+def use_copy(path: str, name: str) -> None:
+    """A photo's screen-sized copy is ready: pages showing the photo change to it, once it has
+    loaded, so nothing blinks. (They look the same; the copy takes far less memory.)"""
+    _swap([f"user_files/backgrounds/{os.path.basename(path)}", f"user_files/{photo_copies.FOLDER_NAME}/{name.split('_')[0]}_"],
+          f"user_files/{photo_copies.FOLDER_NAME}/{name}")
+
+
+def _swap(was: list, now: str) -> None:
+    """Pages showing was[0] (or anything that starts with was[1]) change to now."""
+    if top_strip._phone():
+        _phone_push()
+        return
+    old, new = [url(was[0]), url(was[1]) if len(was) > 1 else "-"], url(now)
+    for w in _views():
+        try:
+            w.eval("(function(a,b){var s=document.getElementById('hm-background');if(!s)return;"
+                   "var m=s.textContent.match(/url\\(\"([^\"]+)\"\\)/);if(!m||m[1]===b||(m[1]!==a[0]&&m[1].indexOf(a[1])!==0))return;"
+                   "var i=new Image();i.src=b;i.decode().then(function(){s.textContent=s.textContent.split(m[1]).join(b);window.hmGlass&&hmGlass();})"
+                   ".catch(function(){});})(%s,%s)" % (json.dumps(old), json.dumps(new)))
+        except Exception:
+            pass
 
 
 def _sky() -> str | None:

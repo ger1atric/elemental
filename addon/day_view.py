@@ -20,6 +20,7 @@ import json
 import math
 import re
 import statistics
+import threading
 
 from aqt import mw
 from aqt.qt import QDialog, QVBoxLayout
@@ -48,19 +49,30 @@ _edit_note = lambda date_str: False
 _write_config = None
 _journal_changed = lambda: None
 _win = None
+_setup_done = False
 DONE_CHIPS = 5          # quick-add chips: the things you've logged most
 
 
 def setup(get_config, edit_note, write_config=None, journal_changed=None) -> None:
     """edit_note(date_str) opens the note dialog and returns True when it saved. write_config
     saves the Done list; journal_changed redraws the heatmap after it changes."""
-    global _get_config, _edit_note, _write_config, _journal_changed
+    global _get_config, _edit_note, _write_config, _journal_changed, _setup_done
     _get_config, _edit_note = get_config, edit_note
     _write_config = write_config
     if journal_changed is not None:
         _journal_changed = journal_changed
+    _setup_done = True
     from aqt import gui_hooks
     gui_hooks.profile_will_close.append(close)
+
+
+def _ensure_setup() -> None:
+    if not _setup_done:
+        try:
+            from . import _day_view
+            _day_view()
+        except Exception:
+            pass
 
 
 def available() -> bool:
@@ -137,6 +149,8 @@ def _totals(rows, firsts, ro, exclude_new) -> dict:
 
 
 _usual_cache = {}       # (collection, day start, decks, rollover, exclude_new, cards) -> _usual()
+_usual_lock = threading.Lock()
+_usual_inflight = {}    # key -> threading.Event for coalescing concurrent _usual_calc() calls
 
 
 def _usual(conn, start: int, deck_ids, ro, exclude_new, path=None) -> dict | None:
@@ -148,15 +162,35 @@ def _usual(conn, start: int, deck_ids, ro, exclude_new, path=None) -> dict | Non
                bool(exclude_new), conn.execute("SELECT count() FROM cards").fetchone()[0])
     except Exception:
         key = None
-    if key is not None and key in _usual_cache:
-        hit = _usual_cache[key]
-        return dict(hit) if hit else hit
-    out = _usual_calc(conn, start, deck_ids, ro, exclude_new)
-    if key is not None:
-        if len(_usual_cache) > 120:
-            _usual_cache.clear()
-        _usual_cache[key] = out
-    return out
+    if key is None:
+        out = _usual_calc(conn, start, deck_ids, ro, exclude_new)
+        return dict(out) if out else out
+    while True:
+        with _usual_lock:
+            if key in _usual_cache:
+                hit = _usual_cache[key]
+                return dict(hit) if hit else hit
+            ev = _usual_inflight.get(key)
+            if ev is None:
+                ev = threading.Event()
+                _usual_inflight[key] = ev
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            ev.wait(timeout=5.0)
+            continue
+        try:
+            out = _usual_calc(conn, start, deck_ids, ro, exclude_new)
+            with _usual_lock:
+                if len(_usual_cache) > 120:
+                    _usual_cache.clear()
+                _usual_cache[key] = out
+            return dict(out) if out else out
+        finally:
+            with _usual_lock:
+                _usual_inflight.pop(key, None)
+                ev.set()
 
 
 def _usual_calc(conn, start: int, deck_ids, ro, exclude_new) -> dict | None:
@@ -278,14 +312,16 @@ def _topics(ans: list, cfg: dict, decks: dict) -> dict | None:
             "covered": sum(1 for ks in keys if ks), "untagged_new": new_total - new_tagged}
 
 
-def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg) -> dict:
+def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg, log_index=None) -> dict:
     """{answer id: focus x (None = lookup)} for the day, from the Time Left model."""
     from . import focus_log
     model_today = datetime.date.fromtimestamp(m.cutoff - 86400)
     if d >= model_today:
         if d != model_today:
             return {}
-        rows = E.today_focus(m, conn, m.cutoff, focus_log.today_index(),
+        if log_index is None:
+            log_index = focus_log.today_index()
+        rows = E.today_focus(m, conn, m.cutoff, log_index,
                              bool(cfg.get("focus_away_is_lookup")), bool(cfg.get("focus_reading_counts")))
         return {rid: x for rid, x, _ in rows}
     out = {}
@@ -299,16 +335,41 @@ def _focus_lookup(m, d: datetime.date, ro: int, conn, cfg) -> dict:
 
 def collect(d: datetime.date, deck_ids=None) -> dict:
     """Everything the page shows for day d (in the heatmap's deck scope)."""
-    from . import time_left
-    cfg = _get_config()
+    return _collect_from(d, deck_ids, collect_snapshot())
+
+
+def collect_snapshot() -> dict:
+    """Capture main-thread-only inputs so _collect_from() can run off the main thread."""
+    from . import focus_log, time_left
+    _ensure_setup()
+    cfg = dict(_get_config())
     ro = _rollover()
-    start = _day_start(d, ro)
-    end = _day_start(d + datetime.timedelta(days=1), ro)
-    exclude_new = bool(cfg.get("exclude_new_cards_from_retention", False))
+    path = mw.col.path
     m = time_left._get_model() if time_left.enabled() else None
     if m is not None and not m.mu:
         m = None
-    conn = E.connect(mw.col.path)
+    return {
+        "cfg": cfg,
+        "ro": ro,
+        "path": path,
+        "model": m,
+        "log_index": focus_log.today_index() if m is not None else {},
+    }
+
+
+def _collect_from(d: datetime.date, deck_ids, snap: dict, conn=None) -> dict:
+    """Read-only collection pass for day d using a main-thread snapshot."""
+    cfg = snap["cfg"]
+    ro = snap["ro"]
+    path = snap["path"]
+    m = snap["model"]
+    log_index = snap["log_index"]
+    start = _day_start(d, ro)
+    end = _day_start(d + datetime.timedelta(days=1), ro)
+    exclude_new = bool(cfg.get("exclude_new_cards_from_retention", False))
+    own = conn is None
+    if own:
+        conn = E.connect(path)
     try:
         rows = conn.execute(
             "SELECT r.id, r.cid, r.ease, r.time, r.type, r.lastIvl, c.did, n.sfld, n.flds, n.tags "
@@ -317,10 +378,11 @@ def collect(d: datetime.date, deck_ids=None) -> dict:
             (start * 1000, end * 1000)).fetchall()
         decks = {int(i): str(n).replace("\x1f", "::") for i, n in conn.execute("SELECT id, name FROM decks")}
         firsts = _firsts(conn, {r[1] for r in rows}) if rows else {}
-        usual = _usual(conn, start, deck_ids, ro, exclude_new)
-        focus = _focus_lookup(m, d, ro, conn, cfg) if m is not None and rows else {}
+        usual = _usual(conn, start, deck_ids, ro, exclude_new, path=path)
+        focus = _focus_lookup(m, d, ro, conn, cfg, log_index=log_index) if m is not None and rows else {}
     finally:
-        conn.close()
+        if own:
+            conn.close()
 
     ans = []
     for rid, cid, ease, ms, rtype, last_ivl, did, sfld, flds, tags in rows:
@@ -1009,6 +1071,7 @@ def show(date_str: str, deck_ids=None, scope: str = "") -> None:
     """Open (or move) the day window to date_str. Its own window, never inside a modal
     exec(): see time_left.show_accuracy."""
     global _win
+    _ensure_setup()
     if mw.col is None or AnkiWebView is None:
         return
     if _win is None or not _alive(_win):

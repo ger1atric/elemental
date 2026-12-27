@@ -78,7 +78,7 @@ Everything lives in one window with a sidebar and a search box. Type what you're
 
 Your review history and cards are read on your own computer. Elemental only changes your cards when you ask it to, like suspending or tagging them in the Elemental Browser, or applying AnKing styling.
 
-AI search and the Earth theme are optional downloads. AI search runs on your computer, so your cards and files aren't sent anywhere. If you turn on syncing between devices, your exams, journal, tag colors, settings and theme go through your own AnkiWeb account.
+AI search, the Earth theme and most background photos are optional downloads. AI search runs on your computer, so your cards and files aren't sent anywhere. If you turn on syncing between devices, your exams, journal, tag colors, settings and theme go through your own AnkiWeb account.
 
 If you send feedback from **Settings → Feedback**, it includes your message, your email if you add it, and a random ID for your install. If you leave the box ticked, it also includes version info, which features are on, and your list of add-ons. It never includes your cards or reviews.
 
@@ -86,7 +86,13 @@ If you send feedback from **Settings → Feedback**, it includes your message, y
 
 Found a bug or have an idea? Send it from **Settings → Feedback**, no account needed. I read every message.
 
-## What's new in 2.3.1
+## What's new in 2.3.2
+
+- **Less storage space**: Elemental takes up less space, and you only download the wallpapers you want. Pick them in Settings → Theme.
+- **Memory and speed optimizations**
+- **Bug fixes**
+
+In 2.3.1:
 
 - Bug fixes.
 
