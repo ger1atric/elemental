@@ -79,6 +79,11 @@ def _expire_answer_op(tok: int) -> None:
     if tok == _answer_op_tok and _answer_op_pending:
         if getattr(getattr(mw, "reviewer", None), "state", None) != "transition":
             _answer_op_pending = False
+        else:
+            try:
+                QTimer.singleShot(5000, lambda t=tok: _clear_answer_op(t))
+            except Exception:
+                _answer_op_pending = False
 
 
 def _clear_answer_op(tok: int) -> None:
@@ -298,10 +303,21 @@ def best_today(facts: dict):
     return {"from": b[1], "prev": b[0], "n": n}
 
 
-def _scope_key(deck_ids):
-    if not deck_ids:
+def _clean_deck_ids(vals):
+    if not isinstance(vals, (list, tuple, set, frozenset)):
         return None
-    return frozenset(int(d) for d in deck_ids)
+    out = []
+    for d in vals:
+        try:
+            out.append(int(d))
+        except (TypeError, ValueError):
+            continue
+    return out or None
+
+
+def _scope_key(deck_ids):
+    cleaned = _clean_deck_ids(deck_ids)
+    return frozenset(cleaned) if cleaned else None
 
 
 def today_count(deck_ids=None) -> int:
@@ -354,18 +370,6 @@ def _deck_prog_last(did: int, day: str) -> int:
     """Highest deck-progress step already played today for did, or 0."""
     was_day, _, was_step = moments.get(f"deck_prog_{int(did)}").partition("|")
     return int(was_step) if was_day == day and was_step.isdigit() else 0
-
-
-def _clean_deck_ids(vals):
-    if not isinstance(vals, (list, tuple, set, frozenset)):
-        return None
-    out = []
-    for d in vals:
-        try:
-            out.append(int(d))
-        except (TypeError, ValueError):
-            continue
-    return out or None
 
 
 def _deck_scope(cfg: dict, facts: dict):
