@@ -11689,9 +11689,20 @@ def _main_heatmap_args(cfg):
     if cfg.get('retention_deck_scope_enabled', False):
         scoped = cfg.get('retention_scope_decks', [])
         if scoped:
-            expanded = set()
-            for d in scoped:
-                expanded.update(get_deck_and_children_ids(d))
+            expanded = set(scoped)
+            try:
+                all_decks = [
+                    (d.id if hasattr(d, 'id') else d['id'], d.name if hasattr(d, 'name') else d['name'])
+                    for d in mw.col.decks.all_names_and_ids()
+                ]
+                by_id = {d_id: d_name for d_id, d_name in all_decks}
+                prefixes = tuple(by_id[d] + "::" for d in scoped if d in by_id)
+                if prefixes:
+                    for d_id, d_name in all_decks:
+                        if d_name.startswith(prefixes):
+                            expanded.add(d_id)
+            except Exception:
+                pass
             retention_deck_ids = sorted(expanded)
     return dict(deck_ids=deck_ids, retention_deck_ids=retention_deck_ids)
 
