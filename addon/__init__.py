@@ -12710,10 +12710,14 @@ def _calm_bars(web_content, context):
         cfg = get_config()
         if not calm_home.enabled(cfg):
             return
-        from aqt.deckbrowser import DeckBrowserBottomBar
-        from aqt.overview import OverviewBottomBar
+        from aqt.deckbrowser import DeckBrowser, DeckBrowserBottomBar
+        from aqt.overview import Overview, OverviewBottomBar
         from aqt.toolbar import TopToolbar
-        if isinstance(context, TopToolbar):
+        if isinstance(context, (DeckBrowser, Overview)):
+            is_overview = isinstance(context, Overview)
+            web_content.head += calm_home.early_css(overview=is_overview)
+            web_content.body = calm_home.early_body_js(cfg, greet=not is_overview) + web_content.body
+        elif isinstance(context, TopToolbar):
             was = (_bar_has_others, _bar_extras)
             web_content.body, _bar_extras = calm_home.bar_extras(web_content.body)
             _bar_has_others = calm_home.bar_has_others(web_content.body)
