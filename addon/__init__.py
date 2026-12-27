@@ -12453,8 +12453,9 @@ def _calm_overview_html(cfg, table: str) -> str:
         tl_cfg = time_left._conf()
         est_on = bool(tl_cfg.get("time_estimate_enabled"))
         desk = bool(tl_cfg.get("time_desk_time", True))
-        model_tok = (time_left._ov_model_token() if hasattr(time_left, "_ov_model_token")
-                     else getattr(time_left, "_model_gen", id(getattr(time_left, "_model", None))))
+        def _model_tok():
+            return (time_left._ov_model_token() if hasattr(time_left, "_ov_model_token")
+                    else getattr(time_left, "_model_gen", id(getattr(time_left, "_model", None))))
 
         def _cal_key():
             if hasattr(time_left, "_ov_cal_key"):
@@ -12465,7 +12466,7 @@ def _calm_overview_html(cfg, table: str) -> str:
             res = src.get("result")
             return (str(src.get("key", "")), bool(src.get("calib") or (isinstance(res, dict) and res.get("calib"))))
 
-        cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, model_tok, _cal_key())
+        cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, _model_tok(), _cal_key())
         cached = _CALM_OV_EST_CACHE.get(cache_key)
         fresh = cached is not None and (time.monotonic() - cached[0]) < _CALM_OV_EST_TTL
         if fresh:
@@ -12479,8 +12480,8 @@ def _calm_overview_html(cfg, table: str) -> str:
             except Exception:
                 prep = None
             if prep is not None:
-                # estimate_prep() may lazily load _acc/_calib on the first visit after startup.
-                cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, model_tok, _cal_key())
+                # estimate_prep() may lazily load _model (from startup_cache) and _acc/_calib on first visit.
+                cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, _model_tok(), _cal_key())
                 fade = bool(brand.motion_ok(lowpower.motion(cfg)))
                 started = _start_calm_ov_estimate(gen, cache_key, path, int(did), left, cutoff,
                                                   prep, finish_clock, fade, had_cached)
