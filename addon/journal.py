@@ -91,7 +91,10 @@ def _clear_scope_cache(*_args, **_kwargs) -> None:
 def _on_sync_did_finish(*_args, **_kwargs) -> None:
     _clear_scope_cache()
     if mw.col is not None:
-        _dirty.add(mw.col.path)
+        path = mw.col.path
+        _dirty.add(path)
+        for k in [k for k in _failed_at if k[0] == path]:
+            _failed_at.pop(k, None)
 
 
 def _on_op_scope(changes, _handler) -> None:
@@ -424,7 +427,8 @@ def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
             rev, new = fut.result()
         except Exception:
             _failed_at[key] = time.monotonic()
-            _dirty.add(path)
+            if _wanted_key.get(path) == key:
+                _dirty.add(path)
             return
         _failed_at.pop(key, None)
         cur_stamp = _col_stamp(mw.col)
