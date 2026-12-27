@@ -5,6 +5,7 @@ doesn't redo seconds of background work:
   history   the heatmap's per-day totals before today; on a new day only the days since
             are added to it
   forecast  the FSRS forecast: shown at startup, then refreshed in the background
+  journal   the Journal's rebuilt past days (before today)
   model     Time Left's model, fitted once per Anki day
 
 Each entry is keyed by what it was worked out from (the collection, the settings it
@@ -31,6 +32,7 @@ _mem = {}           # kind -> the loaded JSON store, for the open profile
 
 HISTORY_KEEP = 8    # deck scopes × settings kept (main heatmap, overview decks, retention scope…)
 FORECAST_KEEP = 6
+JOURNAL_KEEP = 4
 
 
 def setup(version: str) -> None:
@@ -144,6 +146,35 @@ def forecast_put(col_path: str, key, when: float, forecast, band) -> None:
                    "band": {d: list(v) for d, v in (band or {}).items()}})
         st["entries"] = es[-FORECAST_KEEP:]
         _save("forecast")
+
+
+# ──────────────────────────────────────────────────────────────
+# Journal: rebuilt past days (before today), keyed by day, scope, and review fingerprint
+# ──────────────────────────────────────────────────────────────
+def journal_get(col_path: str, key) -> tuple | None:
+    """(col_mod, frozenset(rev), frozenset(new)) saved for this key, else None."""
+    k = repr(key)
+    with _lock:
+        for e in _store("journal", col_path)["entries"]:
+            if e["key"] == k:
+                return e.get("mod"), frozenset(e.get("rev") or ()), frozenset(e.get("new") or ())
+    return None
+
+
+def journal_put(col_path: str, key, mod, rev, new) -> None:
+    k = repr(key)
+    with _lock:
+        st = _store("journal", col_path)
+        es = [e for e in st["entries"] if e["key"] != k]
+        es.append({
+            "key": k,
+            "mod": mod,
+            "rev": sorted(rev),
+            "new": sorted(new),
+            "used": time.time(),
+        })
+        st["entries"] = sorted(es, key=lambda e: -e.get("used", 0))[:JOURNAL_KEEP]
+        _save("journal")
 
 
 # ──────────────────────────────────────────────────────────────

@@ -37,10 +37,12 @@ from __future__ import annotations
 
 import bisect
 import datetime
+import time
+import zlib
 
-from aqt import mw
+from aqt import gui_hooks, mw
 
-from . import estimator
+from . import estimator, startup_cache
 
 from . import lang
 from .lang import num, tx, txn
@@ -50,8 +52,86 @@ NEW = tx("Finished all new cards")
 HIDDEN_AFTER = 30       # days past due: a card left longer was put away (suspended), not overdue
 SUSPENDED_MAX = 0.02    # share of cards in scope suspended unstudied, beyond which new cards aren't rebuilt
 
-_cache = {}         # (collection path, today ISO, scope key) -> (review days, new days) as ISO sets
+_cache = {}         # (collection path, today ISO, scope key, groups_crc) -> (frozenset(rev), frozenset(new))
+_cache_fp = {}       # key -> (col_mod, rev_fp) when computed/loaded
+_active_key = {}     # path -> cache key currently displayed from _cache
+_wanted_key = {}     # path -> most recently requested key
+_dirty = set()       # paths dirtied by sync_did_finish
+_failed_at = {}      # key -> monotonic timestamp of last failed compute
+_RETRY_AFTER_S = 30.0
 _running = set()
+_scope_cache = None  # ((path, raw_chosen, (col_mod, col_scm)), scope dict)
+_hooks_ready = False
+
+
+def _col_stamp(col):
+    try:
+        row = col.db.first("SELECT mod, scm FROM col")
+        return (int(row[0]), int(row[1])) if row and row[0] is not None and row[1] is not None else None
+    except Exception:
+        return None
+
+
+def _revlog_fp(col, bound_ms: int):
+    try:
+        row = col.db.first(
+            f"SELECT (SELECT MAX(id) FROM revlog WHERE id < {int(bound_ms)}), "
+            f"(SELECT COUNT(*) FROM revlog) - (SELECT COUNT(*) FROM revlog WHERE id >= {int(bound_ms)})"
+        )
+        return (row[0], int(row[1])) if row else None
+    except Exception:
+        return None
+
+
+def _clear_scope_cache(*_args, **_kwargs) -> None:
+    global _scope_cache
+    _scope_cache = None
+
+
+def _on_sync_did_finish(*_args, **_kwargs) -> None:
+    _clear_scope_cache()
+    if mw.col is not None:
+        path = mw.col.path
+        _dirty.add(path)
+        for k in [k for k in _failed_at if k[0] == path]:
+            _failed_at.pop(k, None)
+
+
+def _on_op_scope(changes, _handler) -> None:
+    if getattr(changes, "deck", False) or getattr(changes, "deck_config", False):
+        _clear_scope_cache()
+
+
+def _on_profile_close(*_args) -> None:
+    global _scope_cache, _nothing
+    _scope_cache = None
+    _nothing = None
+    _cache.clear()
+    _cache_fp.clear()
+    _active_key.clear()
+    _wanted_key.clear()
+    _dirty.clear()
+    _failed_at.clear()
+    _running.clear()
+
+
+def _ensure_hooks() -> None:
+    global _hooks_ready
+    if _hooks_ready:
+        return
+    _hooks_ready = True
+    for name, fn in (
+        ("operation_did_execute", _on_op_scope),
+        ("sync_did_finish", _on_sync_did_finish),
+        ("profile_did_open", _clear_scope_cache),
+        ("profile_will_close", _on_profile_close),
+    ):
+        hook = getattr(gui_hooks, name, None)
+        if hook is not None and hasattr(hook, "append"):
+            try:
+                hook.append(fn)
+            except Exception:
+                pass
 
 
 # ──────────────────────────────────────────────────────────────
@@ -60,8 +140,14 @@ _running = set()
 def scope(cfg: dict) -> dict:
     """{deck id: group id} for the decks in scope, {group: (review limit, new limit)}, and a key
     that changes when either does. Main thread (reads Anki's decks)."""
+    global _scope_cache
+    _ensure_hooks()
     col = mw.col
-    chosen = int(cfg.get("journal_deck", 0) or 0)
+    raw_chosen = int(cfg.get("journal_deck", 0) or 0)
+    chosen = raw_chosen
+    stamp = _col_stamp(col)
+    if stamp is not None and _scope_cache is not None and _scope_cache[0] == (col.path, raw_chosen, stamp):
+        return _scope_cache[1]
     groups, limits = {}, {}
 
     def lim(did):
@@ -92,7 +178,10 @@ def scope(cfg: dict) -> dict:
         for g in set(groups.values()):
             limits[g] = lim(g)
     key = (chosen, tuple(sorted(limits.items())), len(groups))
-    return {"groups": groups, "limits": limits, "key": key, "deck": chosen}
+    res = {"groups": groups, "limits": limits, "key": key, "deck": chosen}
+    if stamp is not None:
+        _scope_cache = ((col.path, raw_chosen, stamp), res)
+    return res
 
 
 # ──────────────────────────────────────────────────────────────
@@ -273,7 +362,8 @@ def compute(conn, rollover: int, today: datetime.date, groups: dict, limits: dic
 
 
 def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
-    """Work out the past days in the background if they aren't yet; then() once ready."""
+    """Work out the past days in the background if they aren't yet; then() once ready
+    if the result differs from what was already shown."""
     if mw.col is None:
         return
     try:
@@ -282,9 +372,44 @@ def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
         return
     path = mw.col.path
     sched_today = int(mw.col.sched.today)
-    key = (path, today.isoformat(), sc["key"])
-    if key in _cache or key in _running:
+    stamp = _col_stamp(mw.col)
+    col_mod = stamp[0] if stamp is not None else None
+    bound_ms = (int(mw.col.sched.day_cutoff) - 86400) * 1000
+    rev_fp = _revlog_fp(mw.col, bound_ms)
+    groups_crc = zlib.crc32(repr(sorted(sc["groups"].items())).encode("utf-8"))
+    key = (path, today.isoformat(), sc["key"], groups_crc)
+    _wanted_key[path] = key
+    if key in _running:
         return
+    is_dirty = path in _dirty
+    if key in _cache:
+        _active_key[path] = key
+        fp = _cache_fp.get(key)
+        # Recompute only when pre-today revlog changed, or after sync_did_finish with a new col.mod.
+        rev_ok = (fp is not None and rev_fp is not None and fp[1] == rev_fp)
+        sync_ok = (not is_dirty) or (fp is not None and col_mod is not None and fp[0] == col_mod)
+        if rev_ok and sync_ok:
+            _dirty.discard(path)
+            return
+        if is_dirty and fp is not None and col_mod is not None and fp[0] == col_mod:
+            _dirty.discard(path)
+    last_fail = _failed_at.get(key)
+    if last_fail is not None and (time.monotonic() - last_fail) < _RETRY_AFTER_S:
+        return
+    disk_key = None
+    if rev_fp is not None:
+        disk_key = [today.isoformat(), int(rollover), sched_today, repr(sc["key"]), groups_crc, list(rev_fp)]
+        if key not in _cache:
+            saved = startup_cache.journal_get(path, disk_key)
+            if saved is not None:
+                saved_mod, saved_rev, saved_new = saved
+                _cache[key] = (saved_rev, saved_new)
+                _cache_fp[key] = (saved_mod, rev_fp)
+                _active_key[path] = key
+                # If col.mod is unchanged since we saved, nothing affecting real_due/suspended changed.
+                if col_mod is not None and saved_mod == col_mod:
+                    _dirty.discard(path)
+                    return
     _running.add(key)
 
     def task():
@@ -296,14 +421,40 @@ def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
 
     def done(fut):
         _running.discard(key)
+        if mw.col is None or mw.col.path != path:
+            return
         try:
             rev, new = fut.result()
         except Exception:
-            rev, new = set(), set()
-        for k in [k for k in _cache if k[0] == path]:
+            _failed_at[key] = time.monotonic()
+            if _wanted_key.get(path) == key:
+                _dirty.add(path)
+            return
+        _failed_at.pop(key, None)
+        cur_stamp = _col_stamp(mw.col)
+        cur_mod = cur_stamp[0] if cur_stamp is not None else None
+        cur_rev_fp = _revlog_fp(mw.col, bound_ms)
+        snapshot_ok = (col_mod is not None and cur_mod == col_mod and rev_fp is not None and cur_rev_fp == rev_fp)
+        if snapshot_ok and disk_key is not None:
+            startup_cache.journal_put(path, disk_key, col_mod, rev, new)
+        new_val = (frozenset(rev), frozenset(new))
+        is_wanted = (_wanted_key.get(path) == key)
+        if not is_wanted:
+            return
+        old_val = _cache.get(key)
+        if old_val is None:
+            old_val = _past(path)
+        for k in [k for k in _cache if k[0] == path and k != key]:
             _cache.pop(k, None)
-        _cache[key] = (frozenset(rev), frozenset(new))
-        if then is not None:
+            _cache_fp.pop(k, None)
+        _cache[key] = new_val
+        _active_key[path] = key
+        if snapshot_ok:
+            _cache_fp[key] = (col_mod, rev_fp)
+            _dirty.discard(path)
+        else:
+            _dirty.add(path)
+        if then is not None and new_val != old_val:
             then()
 
     try:
@@ -313,6 +464,9 @@ def ensure(cfg: dict, rollover: int, today: datetime.date, then=None) -> None:
 
 
 def _past(path: str) -> tuple:
+    ak = _active_key.get(path)
+    if ak is not None and ak in _cache:
+        return _cache[ak]
     for k, v in _cache.items():
         if k[0] == path:
             return v

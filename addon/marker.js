@@ -28,9 +28,9 @@
     ":host(.light) .hud { --fg: #1a1e26; --fg2: #555d6b; --fg3: #717986; --tr: rgba(20,26,40,.13); --ln: rgba(20,26,40,.09);",
     "  --ok: #1f8a5f; --am: #8f6700; --teal: #0e7d6e; --glass: rgba(255,255,255,.72); --glass2: rgba(255,255,255,.9);",
     "  --edge: rgba(20,26,40,.09); }",
-    ":host(.lite) .hud { --glass: rgba(26,25,32,.96); --glass2: rgba(26,25,32,.98); }",
-    ":host(.lite.light) .hud { --glass: rgba(255,255,255,.97); --glass2: rgba(255,255,255,.99); }",
-    ":host(.lite) .pill, :host(.lite) .panel { -webkit-backdrop-filter: none; backdrop-filter: none; }",
+    ":host(.lite) .hud, :host(.noblur) .hud { --glass: rgba(26,25,32,.96); --glass2: rgba(26,25,32,.98); }",
+    ":host(.lite.light) .hud, :host(.noblur.light) .hud { --glass: rgba(255,255,255,.97); --glass2: rgba(255,255,255,.99); }",
+    ":host(.lite) .pill, :host(.lite) .panel, :host(.noblur) .pill, :host(.noblur) .panel { -webkit-backdrop-filter: none; backdrop-filter: none; }",
     "b { font-weight: 600; color: var(--fg); } svg { display: block; flex: none; }",
     ".pill { position: relative; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px 0 10px;",
     "  border-radius: 12px; box-sizing: border-box; background: var(--glass); border: 1px solid var(--edge);",
@@ -95,9 +95,25 @@
   ].join("\n");
 
   var host = null, hud = null, pill = null, panel = null, base = "", root = null, mode = "", closing = null, ticker = 0, fits = null, finger = false, beside = false, news = "", wide = 0;
+  var lastPillHtml = null, lastPillTitle = null, lastBase = null, lastPomo = "", lastDraggable = false, lastSize = "", panelHtml = "", flushedPanelHtml = null;
+
+  function setClass(el, cls, on) {
+    on = !!on;
+    if (el.classList.contains(cls) !== on) el.classList.toggle(cls, on);
+  }
+
+  function flushPanel() {
+    if (!panel || flushedPanelHtml === panelHtml) return false;
+    panel.innerHTML = panelHtml;
+    flushedPanelHtml = panelHtml;
+    setClass(panel, "live", !!panel.querySelector(".pomo-act"));
+    return true;
+  }
 
   function ensure() {
     if (host && host.isConnected) return;
+    lastPillHtml = null; lastPillTitle = null; lastBase = null; lastPomo = "";
+    lastDraggable = false; lastSize = ""; panelHtml = ""; flushedPanelHtml = null;
     host = document.createElement("ret-marker");
     host.id = "ret-marker";
     root = host.attachShadow({ mode: "open" });
@@ -124,6 +140,7 @@
       var r = host.getBoundingClientRect();
       hud.classList.toggle("up", r.top + r.height / 2 > window.innerHeight / 2);
       hud.classList.toggle("left", r.left + r.width / 2 < window.innerWidth / 2);
+      if (panelHtml && flushPanel()) tickPomo();
       if (panel.childNodes.length) hud.classList.add("open");
     });
     // Leaving the pill closes the panel, unless the mouse goes on into a panel with a link
@@ -197,7 +214,10 @@
   }
   // News keeps the pill's width, so nothing beside it moves; a longer line may widen it a little.
   var NEWS = 340;
-  function roomy(w) { pill.style.maxWidth = Math.max(wide, w) + "px"; }
+  function roomy(w) {
+    var mw = Math.max(wide, w) + "px";
+    if (pill.style.maxWidth !== mw) pill.style.maxWidth = mw;
+  }
   function checkFit() {
     if (mode !== "bar" || beside || !host || !host.isConnected) return;
     pill.classList.remove("noxt");
@@ -206,7 +226,8 @@
     // As wide as there's room for, and never narrower than the numbers were
     for (var w = NEWS - 10; !ok && news && wide; w -= 10) { roomy(w); ok = hasRoom(); if (w <= wide) break; }
     if (!ok && pill.querySelector(".xt")) { pill.classList.add("noxt"); ok = hasRoom(); }    // another add-on's part gives way first
-    host.style.setProperty("visibility", ok ? "visible" : "hidden", "important");
+    var vis = ok ? "visible" : "hidden";
+    if (host.style.visibility !== vis) host.style.setProperty("visibility", vis, "important");
     if (ok !== fits) { fits = ok; send("heatmap:ls:fit:" + (ok ? 1 : 0)); }
   }
   window.addEventListener("resize", checkFit);
@@ -233,10 +254,10 @@
       var s = localStorage.getItem(KEY);
       if (!s) return;
       var p = JSON.parse(s);
-      var mx = Math.max(0, window.innerWidth - host.offsetWidth);
-      var my = Math.max(0, window.innerHeight - host.offsetHeight);
-      host.style.setProperty("left", Math.max(0, Math.min(mx, p.left)) + "px", "important");
-      host.style.setProperty("top", Math.max(0, Math.min(my, p.top)) + "px", "important");
+      var mx = Math.max(PAD, window.innerWidth - host.offsetWidth - PAD);
+      var my = Math.max(PAD, window.innerHeight - host.offsetHeight - PAD);
+      host.style.setProperty("left", Math.max(PAD, Math.min(mx, p.left)) + "px", "important");
+      host.style.setProperty("top", Math.max(PAD, Math.min(my, p.top)) + "px", "important");
       host.style.setProperty("right", "auto", "important");
       host.style.setProperty("bottom", "auto", "important");
     } catch (_) {}
@@ -253,8 +274,8 @@
       var r = host.getBoundingClientRect(), ox = ev.clientX - r.left, oy = ev.clientY - r.top;
       g.style.cursor = "grabbing";
       function mv(e2) {
-        var nx = Math.max(0, Math.min(window.innerWidth - host.offsetWidth, e2.clientX - ox));
-        var ny = Math.max(0, Math.min(window.innerHeight - host.offsetHeight, e2.clientY - oy));
+        var nx = Math.max(PAD, Math.min(Math.max(PAD, window.innerWidth - host.offsetWidth - PAD), e2.clientX - ox));
+        var ny = Math.max(PAD, Math.min(Math.max(PAD, window.innerHeight - host.offsetHeight - PAD), e2.clientY - oy));
         host.style.setProperty("left", nx + "px", "important");
         host.style.setProperty("top", ny + "px", "important");
         host.style.setProperty("right", "auto", "important");
@@ -296,16 +317,38 @@
     var rgb = kind === "focus" ? "0,204,51" : (light ? "190,148,10" : "255,204,0");
     var old = hud.querySelector("canvas.ring");
     if (old) { if (old.finish) old.finish("replaced"); else old.remove(); }
-    var w = pill.offsetWidth + 2 * PAD, h = pill.offsetHeight + 2 * PAD, dpr = window.devicePixelRatio || 1;
+    var dpr = window.devicePixelRatio || 1;
+    var pr = pill.getBoundingClientRect();
+    var cssZoom = pill.currentCSSZoom || (pill.offsetWidth && Math.abs(pr.width - pill.offsetWidth) > 1 && Math.abs(pr.width / pill.offsetWidth - 1) > 0.02 ? pr.width / pill.offsetWidth : 1);
+    if (!cssZoom) cssZoom = 1;
     var cv = document.createElement("canvas");
     cv.className = "ring";
-    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-    cv.style.width = w + "px"; cv.style.height = h + "px";
-    cv.style.left = (pill.offsetLeft - PAD) + "px";
-    cv.style.top = (pill.offsetTop - PAD) + "px";
+    // Anchor via CSS box (not integer offsetLeft/offsetTop/offsetWidth/offsetHeight) so fractional
+    // page zoom (setZoomFactor), CSS zoom, and DPI scaling keep the ring symmetric on all 4 sides.
+    if (host.classList.contains("notch")) {
+      var hr = hud.getBoundingClientRect();
+      var pl = (pr.left - hr.left) / cssZoom, pt = (pr.top - hr.top) / cssZoom;
+      var pw = pr.width ? pr.width / cssZoom : pill.offsetWidth;
+      var ph = pr.height ? pr.height / cssZoom : pill.offsetHeight;
+      cv.style.left = (pl - PAD) + "px";
+      cv.style.top = (pt - PAD) + "px";
+      cv.style.width = (pw + 2 * PAD) + "px";
+      cv.style.height = (ph + 2 * PAD) + "px";
+    } else {
+      cv.style.left = -PAD + "px";
+      cv.style.top = -PAD + "px";
+      cv.style.width = "calc(100% + " + (2 * PAD) + "px)";
+      cv.style.height = "calc(100% + " + (2 * PAD) + "px)";
+    }
     hud.appendChild(cv);
+    var cr = cv.getBoundingClientRect();
+    var w = cr.width ? cr.width / cssZoom : pill.offsetWidth + 2 * PAD;
+    var h = cr.height ? cr.height / cssZoom : pill.offsetHeight + 2 * PAD;
+    var bw = Math.max(1, Math.round((cr.width || w) * dpr));
+    var bh = Math.max(1, Math.round((cr.height || h) * dpr));
+    cv.width = bw; cv.height = bh;
     var ctx = cv.getContext("2d");
-    ctx.scale(dpr, dpr);
+    ctx.scale(bw / w, bh / h);
 
     // the outline: the pill's rounded rectangle, 2 px out; perimeter P, measured clockwise from
     // the left end of the top edge (where the canvas roundRect path starts too)
@@ -416,41 +459,84 @@
       ensure();
       if (mode !== (p.mode || "")) { mode = p.mode || ""; fits = null; clearTimeout(closing); close(); }
       if (!ticker) ticker = setInterval(tickPomo, 1000);
-      hud.classList.toggle("sheet", mode === "sheet");
-      if (mode === "sheet") hud.classList.toggle("left", !!p.left);
-      base = "position:fixed !important; z-index:2147482000 !important; margin:0 !important;" +
-             "pointer-events:none !important;" + p.corner;
-      host.setAttribute("style", base);
+      var isSheet = mode === "sheet";
+      setClass(hud, "sheet", isSheet);
+      if (isSheet) setClass(hud, "left", !!p.left);
+      var nextBase = "position:fixed !important; z-index:2147482000 !important; margin:0 !important;" +
+                     "pointer-events:none !important;" + p.corner;
+      var draggable = !!p.draggable;
+      var styleChanged = nextBase !== lastBase;
+      var dragChanged = draggable !== lastDraggable;
+      base = nextBase;
+      if (styleChanged || (dragChanged && !draggable)) {
+        lastBase = nextBase;
+        host.setAttribute("style", base);
+      }
       if (beside !== !!p.notch) { beside = !!p.notch; fits = beside || null; }
-      host.classList.toggle("notch", beside);
-      host.classList.toggle("tight", !!p.tight);
-      host.classList.toggle("small", !!p.small);
+      setClass(host, "notch", beside);
+      setClass(host, "tight", !!p.tight);
+      setClass(host, "small", !!p.small);
       push(!!p.push);
-      host.classList.toggle("light", !p.night);
-      host.classList.toggle("lite", !!p.lite);
-      var was = news;
-      news = p.news || "";
-      if (news && !was) wide = pill.offsetWidth;        // 0 the first time it's drawn
-      pill.style.minWidth = news && wide ? wide + "px" : "";
-      if (news) roomy(NEWS); else pill.style.maxWidth = "";
-      pill.classList.toggle("nin", !!news && news !== was);
-      pill.classList.toggle("nout", !news && !!was);
-      pill.innerHTML = (p.paused ? '<span class="pz"><i></i><i></i></span>' : "") + p.pill;
-      pill.classList.toggle("drift", p.focus === "drift");
-      pill.classList.toggle("paused", !!p.paused);
-      pill.classList.remove("brk", "click");
-      if (p.pomo) p.pomo.split(" ").forEach(function (c) { pill.classList.add(c); });
-      pill.title = p.pomo_title || "";
-      panel.innerHTML = p.panel;
-      panel.classList.toggle("live", !!panel.querySelector(".pomo-act"));
-      if (!p.panel) hud.classList.remove("open");
+      setClass(host, "light", !p.night);
+      setClass(host, "lite", !!p.lite);
+      setClass(host, "noblur", !!p.noblur);
+      var size = window.innerWidth + "x" + window.innerHeight;
+      var sizeChanged = size !== lastSize;
+      lastSize = size;
+      var pillChanged = false;
+      if (!isSheet) {
+        var was = news;
+        news = p.news || "";
+        if (news && !was) wide = pill.offsetWidth;        // 0 the first time it's drawn
+        var nextMinW = news && wide ? wide + "px" : "";
+        if (pill.style.minWidth !== nextMinW) pill.style.minWidth = nextMinW;
+        if (news) roomy(NEWS); else if (pill.style.maxWidth) pill.style.maxWidth = "";
+        setClass(pill, "nin", !!news && news !== was);
+        setClass(pill, "nout", !news && !!was);
+        var nextPill = (p.paused ? '<span class="pz"><i></i><i></i></span>' : "") + (p.pill || "");
+        pillChanged = nextPill !== lastPillHtml;
+        if (pillChanged) {
+          pill.innerHTML = nextPill;
+          lastPillHtml = nextPill;
+        }
+        setClass(pill, "drift", p.focus === "drift");
+        setClass(pill, "paused", !!p.paused);
+        var nextPomo = p.pomo || "";
+        if (nextPomo !== lastPomo) {
+          if (lastPomo) lastPomo.split(" ").forEach(function (c) { if (c) pill.classList.remove(c); });
+          if (nextPomo) nextPomo.split(" ").forEach(function (c) { if (c) pill.classList.add(c); });
+          lastPomo = nextPomo;
+        }
+        var nextTitle = p.pomo_title || "";
+        if (nextTitle !== lastPillTitle) {
+          pill.title = nextTitle;
+          lastPillTitle = nextTitle;
+        }
+        if (draggable) {
+          if (pillChanged || !pill.querySelector(".grip")) addGrip();
+          if (styleChanged || dragChanged || pillChanged || sizeChanged) applySaved();
+        } else if (dragChanged) {
+          var oldGrip = pill.querySelector(".grip");
+          if (oldGrip) oldGrip.remove();
+        }
+        lastDraggable = draggable;
+      } else {
+        if (lastPillHtml) { pill.innerHTML = ""; lastPillHtml = null; }
+        news = ""; wide = 0; lastDraggable = false;
+      }
+      panelHtml = p.panel || "";
+      if (!panelHtml) {
+        if (flushedPanelHtml) flushPanel();
+        hud.classList.remove("open");
+      } else if (hud.classList.contains("open") || p.preview) {
+        flushPanel();
+      }
       if (mode === "bar") { watchBar(); checkFit(); }
       // The pill redraws more than once per card: play each answer's ring once.
       if (p.ring && window.__rtRingId !== p.ring.id) {
         window.__rtRingId = p.ring.id;
-        if (mode !== "sheet" && !(mode === "bar" && !fits)) playRing(p.ring.kind, p.ring.style);
+        if (!isSheet && !(mode === "bar" && !fits)) playRing(p.ring.kind, p.ring.style);
       }
-      if (p.draggable) { addGrip(); applySaved(); }
       tickPomo();
     },
     // the pill in the top bar was hovered (on) or left. A panel with a link to click waits a
@@ -459,13 +545,18 @@
       if (mode !== "sheet" || !host || !host.isConnected) return;
       clearTimeout(closing);
       if (on === "tap") on = !hud.classList.contains("open");
-      if (on) { if (panel.childNodes.length) hud.classList.add("open"); }
+      if (on) {
+        if (panelHtml && flushPanel()) tickPomo();
+        if (panel.childNodes.length) hud.classList.add("open");
+      }
       else if (panel.classList.contains("live")) closing = setTimeout(close, 350);
       else close();
     },
     isOpen: function () { return !!hud && !!host && host.isConnected && hud.classList.contains("open"); },
     remove: function () {
       clearInterval(ticker); ticker = 0; fits = null; news = ""; wide = 0;
+      lastPillHtml = null; lastPillTitle = null; lastBase = null; lastPomo = "";
+      lastDraggable = false; lastSize = ""; panelHtml = ""; flushedPanelHtml = null;
       if (host && host.parentNode) host.parentNode.removeChild(host);
       host = null;
     }

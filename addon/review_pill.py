@@ -575,8 +575,10 @@ def _build_payload() -> dict | None:
     panel += [o["panel"] for o in others if o.get("panel")]
     panel = "".join(f'<div class="sec">{p}</div>' for p in panel)
     from . import focus_log
+    low = _low_power()
     return {"pill": news or pill, "news": news, "slim": slim, "slimmer": slimmer, "panel": panel, "night": night, "focus": "drift" if drift else "",
-            "ring": None if _low_power() else _ring(cfg), "paused": focus_log.marked(), "lite": _low_power(),
+            "ring": None if low else _ring(cfg), "paused": focus_log.marked(), "lite": low,
+            "noblur": low or not _bg_in_review(),
             "pomo": pomo_bits["cls"] if pomo_bits else "", "pomo_title": pomo_bits["title"] if pomo_bits else ""}
 
 
@@ -689,6 +691,24 @@ RING_FRESH_MS = 5000        # ring only for an answer this recent (not after und
 def _low_power() -> bool:
     """Low-power mode (lowpower.py): no blur behind the pill, no ring after each answer."""
     return lowpower.chosen(_raw().get("low_power"))
+
+
+def _bg_in_review() -> bool:
+    """Whether a visible background photo is currently shown behind the review screen."""
+    try:
+        from . import background
+        return bool(background.in_review())
+    except Exception:
+        return False
+
+
+def _bg_on_bars() -> bool:
+    """Whether a visible background photo is currently shown on the top bar."""
+    try:
+        from . import background
+        return bool(background.on_bars())
+    except Exception:
+        return False
 
 
 def _ring(cfg: dict) -> dict | None:
@@ -1081,7 +1101,8 @@ def _bar_remove() -> None:
 
 def _bar_update(payload: dict, position: str) -> None:
     global _bar_page, _bar_on
-    data = dict(payload, mode="bar", panel="", corner=_BAR_CORNERS[position], draggable=False)
+    data = dict(payload, mode="bar", panel="", corner=_BAR_CORNERS[position], draggable=False,
+                noblur=_low_power() or not _bg_on_bars())
     if notch.on():
         data.update(_beside_notch(payload))
     data = json.dumps(data)
@@ -1464,7 +1485,7 @@ def preview_page(payload: dict | None, corner: str, night: bool, photo: tuple | 
         body = '<div class="empty">' + tx("Switch on Retention or When you'll finish to see the pill.") + "</div>"
         script = ""
     else:
-        payload = dict(payload, corner=_POSITIONS.get(corner, _POSITIONS["top-right"]), draggable=False)
+        payload = dict(payload, corner=_POSITIONS.get(corner, _POSITIONS["top-right"]), draggable=False, preview=True)
         script = (f"<script>{_MARKER_JS}\nwindow.RTMarker.update(window.__hmLastPayload = {json.dumps(payload)});\n"
                   # hold the hover panel open for the preview
                   "(function(){var h=document.querySelector('ret-marker');if(!h||!h.shadowRoot)return;"

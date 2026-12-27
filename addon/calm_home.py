@@ -6,6 +6,7 @@ import math
 import datetime
 import html as _html
 import json
+import re
 from urllib.parse import quote
 
 from . import lang
@@ -54,6 +55,7 @@ body.calm:not(.night_mode):not(.nightMode) {
 body.calm:not(.night_mode):not(.nightMode) .calm-greet .calm-hi.in.win .calm-line { --gold: #d08a00; }
 .calm-greet .calm-hi.still > div, .calm-greet .calm-hi.still .calm-line { transition: none !important; }
 body.calm-nogreet .calm-greet:not(.calm-ovt) { display: none; }
+.calm-ovt > b { min-width: 0; overflow-wrap: anywhere; }
 /* the top bar's buttons, beside the greeting (the bar folds away on the deck list) */
 .calm-tb { margin-left: auto; display: flex; gap: 2px; align-self: center; }
 .calm-tb a { width: 30px; height: 30px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;
@@ -136,6 +138,18 @@ html body.calm .rt-inline { display: none !important; }
   html body.calm td.decktd:has(.calm-t) { padding-right: 8px !important; }
   html body.calm tr.deck.current .rt-inline { display: block !important; }
 }
+/* a long deck name ends in "…". Anki lets it grow with the window (100vw - 300px), but this card stops
+   at --cw, so one long name pushed the counts off the card's edge */
+@media (min-width: 521px) {
+  html body.calm .glass-deck-container td.decktd { width: 100% !important; min-width: 0 !important; max-width: 0 !important;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap !important; }
+  html body.calm .glass-deck-container td.decktd > a.deck { display: inline; min-width: 0; max-width: none; overflow: visible; }
+}
+@media (min-width: 700px) {          /* (the name takes all the spare width: the other columns keep theirs) */
+  html body.calm .glass-deck-container th.count { min-width: 60px !important; }
+  html body.calm .glass-deck-container th.heatmap-ratio-header { min-width: 45px !important; }
+  html body.calm .glass-deck-container th.optscol { min-width: 28px !important; }
+}
 /* rings: smaller, no header */
 html body.calm .heatmap-ring-cell { width: 34px !important; padding: 0 0 0 10px !important; }
 html body.calm .heatmap-ring-cell svg { width: 17px !important; height: 17px !important; display: block; }
@@ -193,7 +207,7 @@ PHONE_CSS = "@media (max-width: %dpx) {" % PHONE_W + r"""
   html body.calm .calm-greet > span, html body.calm .calm-hi > div > span { display: none; }
   html body.calm .calm-greet b { font-size: 18px; line-height: 1.2; }
   html body.calm .calm-ovt { flex-wrap: nowrap; margin: -20px auto 12px; }
-  html body.calm .calm-ovt > span { display: inline; white-space: nowrap; }
+  html body.calm .calm-ovt > span { display: inline; white-space: nowrap; flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   html body.calm .calm-ovt b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   html body.calm .calm-tb { display: none; }      /* the top bar shows these icons at this width */
   html body.calm.calm-nogreet .glass-deck-container { margin-top: -12px !important; }
@@ -317,6 +331,13 @@ JS = r"""(function () {
     }
     if (h.msg) setTimeout(show, Math.max(1000, h.at - Date.now()));
   }
+  function markRow(tr) {
+    var any = false;
+    tr.querySelectorAll('.stat-badge').forEach(function (s) { if ((parseInt(s.textContent, 10) || 0) > 0) any = true; });
+    if (tr.querySelector('.stat-badge')) tr.classList.toggle('calm-quiet', !any);
+    var c = tr.querySelector('a.collapse');
+    if (c) c.classList.toggle('open', /^[-\u2212]$/.test(c.textContent.trim()));
+  }
   function fix() {
     var box = document.querySelector('.glass-deck-container');
     if (box && !box.querySelector('.calm-head')) {
@@ -326,22 +347,86 @@ JS = r"""(function () {
       if (D.greet && !document.querySelector('.calm-greet')) {
         var g = document.createElement('div'); g.className = 'calm-greet'; g.innerHTML = D.greet;
         box.parentNode.insertBefore(g, box);
-        if (D.hi) hiLines(g.querySelector('.calm-hi'), D.hi);
       }
     }
-    document.querySelectorAll('tr.deck').forEach(function (tr) {
-      var any = false;
-      tr.querySelectorAll('.stat-badge').forEach(function (s) { if ((parseInt(s.textContent, 10) || 0) > 0) any = true; });
-      if (tr.querySelector('.stat-badge')) tr.classList.toggle('calm-quiet', !any);
-      var c = tr.querySelector('a.collapse');
-      if (c) c.classList.toggle('open', c.textContent.trim() === '-');
-    });
+    var hiEl = document.querySelector('.calm-greet .calm-hi');
+    if (D.hi && hiEl && !hiEl._hmHi) { hiEl._hmHi = 1; hiLines(hiEl, D.hi); }
+    document.querySelectorAll('tr.deck').forEach(markRow);
     var sets = document.querySelector('.hud .top .sets'), link = document.querySelector('.stats-link');
     if (sets && link && !document.querySelector('.calm-gear')) {
       var gear = sets.cloneNode(true); gear.className = 'calm-gear'; link.parentNode.insertBefore(gear, link.nextSibling);
     }
     document.querySelectorAll('#hm-months div').forEach(sentence);
   }
+  // In-place deck collapse/expand (avoids Anki's full stdHtml() reload, blank canvas flash, and ring rebuild).
+  function deckDepth(tr) {
+    var td = tr && tr.querySelector('td.decktd');
+    if (!td) return -1;
+    var m = td.textContent.match(/^[ \t\r\n]*(\u00a0+)/);
+    return m ? m[1].length : 0;
+  }
+  function setChevron(tr, open) {
+    var c = tr && tr.querySelector('a.collapse');
+    if (!c) return;
+    c.classList.toggle('open', open);
+    c.textContent = open ? '\u2212' : '+';
+  }
+  // (!important: at phone width the rows are a grid, also !important)
+  function show(tr, on) {
+    if (on) tr.style.removeProperty('display'); else tr.style.setProperty('display', 'none', 'important');
+  }
+  // opened subdecks ease in, as after a full redraw (_row_enter_css)
+  function easeIn(rows) {
+    if (window.hmStill && window.hmStill()) return;
+    rows.forEach(function (tr) {
+      [].forEach.call(tr.children, function (td) { if (td.animate) td.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 280, easing: 'ease-out' }); });
+    });
+  }
+  window.hmDeckToggle = function (did, collapse) {
+    var tr = document.getElementById(String(did)), myDepth = deckDepth(tr);
+    if (myDepth < 0) return false;
+    var next = tr.nextElementSibling, found = false, hiddenBelow = null, opened = [];
+    for (; next && next.classList.contains('deck'); next = next.nextElementSibling) {
+      var d = deckDepth(next);
+      if (d <= myDepth) break;
+      found = true;
+      if (hiddenBelow !== null && d <= hiddenBelow) hiddenBelow = null;
+      var on = !collapse && hiddenBelow === null;
+      show(next, on);
+      if (!on) continue;
+      opened.push(next);
+      var sub = next.querySelector('a.collapse');
+      if (sub && !sub.classList.contains('open')) hiddenBelow = d;
+    }
+    if (!collapse && !found) return false;
+    setChevron(tr, !collapse);
+    easeIn(opened);
+    return true;
+  };
+  // Returns false when the rows can't go in as they are (another add-on adds cells or labels to its rows): Python redraws
+  window.hmDeckInsert = function (did, html) {
+    var tr = document.getElementById(String(did));
+    if (!tr || !html) return false;
+    var myDepth = deckDepth(tr), next = tr.nextElementSibling;
+    if (next && next.classList.contains('deck') && deckDepth(next) > myDepth) return window.hmDeckToggle(did, false);
+    var tmp = document.createElement('tbody');
+    tmp.innerHTML = html;
+    var rows = [].slice.call(tmp.querySelectorAll('tr.deck'));
+    if (!rows.length || rows[0].children.length !== tr.children.length
+        || tr.parentNode.querySelector('td.decktd > :not(.collapse):not(a.deck):not(.calm-t):not(.rt-inline)')) return false;
+    var frag = document.createDocumentFragment();
+    rows.forEach(function (r) { frag.appendChild(r); });
+    tr.parentNode.insertBefore(frag, tr.nextSibling);
+    setChevron(tr, true);
+    if (window.hmFillRows) window.hmFillRows(rows);
+    rows.forEach(markRow);
+    if (window.$ && $.fn && $.fn.draggable && typeof handleDropEvent === 'function') {
+      $(rows).draggable({ scroll: false, helper: function () { return $(this).clone(false); }, delay: 200, opacity: 0.7 })
+             .droppable({ drop: handleDropEvent, hoverClass: 'drag-hover' });
+    }
+    easeIn(rows);
+    return true;
+  };
   // the Sync button beside the greeting: Anki's sync state (dot), and a turn while syncing
   window.hmCalmSync = function (n) {
     var a = document.querySelector('.calm-tb-sync'); if (!a) return;
@@ -524,6 +609,9 @@ html body:not(.hm-home) .toolbar { margin: 8px 0 8px; padding: 3px 4px !importan
   box-shadow: 0 3px 10px rgba(0,0,0,.2) !important; overflow: visible !important; }
 html body:not(.nightMode):not(.night_mode):not(.hm-home) .toolbar { background: rgba(255,255,255,.55) !important;
   border-color: rgba(0,0,0,.06); box-shadow: 0 3px 10px rgba(0,0,0,.07) !important; }
+html.hm-noblur body:not(.hm-home) .toolbar { background: rgba(26,25,32,.96) !important;
+  -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+html.hm-noblur body:not(.nightMode):not(.night_mode):not(.hm-home) .toolbar { background: rgba(255,255,255,.97) !important; }
 html body:not(.hm-home) .header { border-bottom: 0 !important; }
 html body #sync.normal-sync, html body #sync.full-sync { color: color-mix(in srgb, var(--fg) 68%, transparent) !important; }
 html body #sync.normal-sync::after, html body #sync.full-sync::after { content: ""; position: absolute; top: 4px; left: 19px; width: 6px; height: 6px;
@@ -653,23 +741,38 @@ def card_bg_watch(tok=None) -> str:
 CARD_BG_WATCH = card_bg_watch()
 
 
-def toolbar_state_js(state: str, gone: bool = False, instant: bool = False) -> str:
+def toolbar_blur(cfg: dict | None = None, state: str | None = None) -> bool:
+    """Whether the floating review toolbar should blur what sits behind it: only when a
+    visible background photo is shown on the top bar and low-power mode is off."""
+    try:
+        from . import background, lowpower
+        if lowpower.on(cfg):
+            return False
+        return bool(background.on_bars(cfg, state=state))
+    except Exception:
+        return False
+
+
+def toolbar_state_js(state: str, gone: bool = False, instant: bool = False, blur: bool | None = None) -> str:
     """Marks the top bar for the screen: the home screens drop its card; Decks is lit on the deck
     list; gone folds the whole bar away (the deck list, with the buttons beside the greeting).
     instant: no transition (a screen change is crossfading over it); hover transitions come
-    back two frames later."""
+    back two frames later. blur: False adds html.hm-noblur (no backdrop-filter on the floating
+    review bar), True removes it, None leaves it alone."""
     if instant:
-        return ("document.documentElement.classList.add('hm-notx');" + toolbar_state_js(state, gone)
+        return ("document.documentElement.classList.add('hm-notx');" + toolbar_state_js(state, gone, blur=blur)
                 + "requestAnimationFrame(function(){requestAnimationFrame(function(){"
                   "document.documentElement.classList.remove('hm-notx');});});")
     home = "true" if state in ("deckBrowser", "overview") else "false"
     on = "true" if state == "deckBrowser" else "false"
     ids = json.dumps(list(_BAR_IDS.values()))
+    nb = "" if blur is None else ("document.documentElement.classList.toggle('hm-noblur',%s);" % ("false" if blur else "true"))
     return ("(function(){var b=document.body;if(!b)return;b.classList.toggle('hm-home',%s);"
             "document.documentElement.classList.toggle('hm-gone',%s);"
+            "%s"
             "var d=document.getElementById('decks');if(d)d.classList.toggle('hm-on',%s);"
             "%s.forEach(function(i){var e=document.getElementById(i);if(e)e.classList.add('hm-ic');});})();"
-            % (home, "true" if gone else "false", on, ids))
+            % (home, "true" if gone else "false", nb, on, ids))
 
 
 def _bar_parts(body: str):
@@ -751,6 +854,244 @@ def _hello(now, name=""):
     return tx("{hi}, {name}!", hi=hi, name=name) if name else tx("{hi}!", hi=hi)
 
 
+def _safe_json(data) -> str:
+    """JSON for inline <script> blocks (escapes </ to avoid closing the tag early)."""
+    return json.dumps(data).replace("</", "<\\/")
+
+
+def opts(cfg, greet: bool = True) -> dict:
+    """Aether visibility flags shared by early injection, html(), and layer()."""
+    return {
+        "greet": bool(greet and cfg.get("home_greeting", True)),
+        "rings": bool(cfg.get("show_deck_ratio", True)),
+        "notes": True,
+        "trend": bool(cfg.get("show_graph", True)),
+    }
+
+
+def early_css(overview: bool = False) -> str:
+    """Aether <style> block for <head> injection before body markup parses."""
+    ov = OV_CARD_CSS + (_OV_EXTRA_CSS if overview else "")
+    return f'<style id="hm-calm-early">{CSS}{ov}{PHONE_CSS}</style>'
+
+
+def early_body_js(cfg, greet: bool = True) -> str:
+    """Inline <script> prepended to <body> so body.calm, calm-no*, and --acc are set
+    before the deck table or overview HTML parses (no reveal-gate hiding)."""
+    flags = opts(cfg, greet=greet)
+    classes = ["calm"] + [f"calm-no{k}" for k in ("greet", "rings", "notes", "trend") if not flags[k]]
+    add_args = ",".join(_safe_json(c) for c in classes)
+    acc = cfg.get("base_color", "#8e44ad")
+    acc_js = f"b.style.setProperty('--acc',{_safe_json(acc)});" if isinstance(acc, str) and acc else ""
+    return f"<script>(function(){{var b=document.body;if(!b)return;b.classList.add({add_args});{acc_js}}})();</script>"
+
+
+_HMCALM = "<script>window.hmCalm = "
+_STUDIED_STYLE = "<style>#studiedToday { display: none !important; }</style>"
+_DECK_ROW_RE = re.compile(r"(<tr\b[^>]*\bclass=(['\"])[^'\"]*\bdeck\b[^'\"]*\2[^>]*>)([\s\S]*?</tr>)")
+_ROW_ID_ATTR_RE = re.compile(r"""\bid=(?:(['"])(?:deck-)?(\d+)\1|(?:deck-)?(\d+))(?=\s|>)""")
+_HEADER_OPTS_RE = re.compile(r"(<th\b[^>]*\boptscol\b[^>]*>)")
+_ROW_OPTS_RE = re.compile(r"(<td\b[^>]*\bopts\b[^>]*>)")
+_COUNT_TD_RE = re.compile(
+    r"""(<td\s+align=["']?(?:end|right)["']?\s*>)<span\s+class=["']?(?:new-count|learn-count|review-count|zero-count)["']?\s*>(\d+)</span>((?:<span\s+class=["']?bury-count["']?[^>]*>[^<]*</span>)?)</td>"""
+)
+_COLLAPSE_RE = re.compile(r"(<a\b[^>]*\bclass=(?:(['\"])([^'\"]*\bcollapse\b[^'\"]*)\2|(collapse)\b)[^>]*>)([^<]*)(</a>)")
+_COUNT_BADGE_CLASSES = ("badge-new", "badge-lrn", "badge-due")
+_RING_D = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"'
+
+
+def _ring_svg(stats: dict | None, known: list | None, pill_new: str, pill_learn: str, pill_due: str) -> str:
+    """Match enhanceDeckRows() ringSvg output so rings render on frame 1 with zero jump."""
+    st = stats or {}
+    done = float(st.get("done") or 0)
+    clear = known is not None and not (known[0] + known[1] + known[2])
+    n = 0.0 if clear else float(st.get("n") or 0)
+    lrn = 0.0 if clear else float(st.get("l") or 0)
+    due = 0.0 if clear else float(st.get("d") or 0)
+    total = n + lrn + due + done
+    if total <= 0:
+        return '<svg class="activity-ring-svg" viewBox="0 0 36 36"></svg>'
+    n_pct = (n / total) * 100
+    l_pct = (lrn / total) * 100
+    d_pct = (due / total) * 100
+    done_pct = (done / total) * 100
+    off_n = done_pct
+    off_l = done_pct + n_pct
+    off_d = done_pct + n_pct + l_pct
+    parts = [f'<path class="ring-bg" {_RING_D} />']
+    if done > 0:
+        parts.append(f'<path class="ring-seg" stroke="#2ecc71" stroke-dasharray="{done_pct}, 100" {_RING_D} />')
+    if n > 0:
+        parts.append(f'<path class="ring-seg" stroke="{_html.escape(pill_new, quote=True)}" stroke-dasharray="{n_pct}, 100" stroke-dashoffset="-{off_n}" {_RING_D} />')
+    if lrn > 0:
+        parts.append(f'<path class="ring-seg" stroke="{_html.escape(pill_learn, quote=True)}" stroke-dasharray="{l_pct}, 100" stroke-dashoffset="-{off_l}" {_RING_D} />')
+    if due > 0:
+        parts.append(f'<path class="ring-seg" stroke="{_html.escape(pill_due, quote=True)}" stroke-dasharray="{d_pct}, 100" stroke-dashoffset="-{off_d}" {_RING_D} />')
+    if done >= total - 1e-6:
+        parts.append('<path class="ring-checkmark" d="M12 18.5 l 4 4 l 8.5 -8.5" transform="rotate(90 18 18)" />')
+    return f'<svg class="activity-ring-svg" viewBox="0 0 36 36">{"".join(parts)}</svg>'
+
+
+def hoist_heatmap_style(body: str) -> tuple[str, str]:
+    """Move #heatmap-root's <style> block (and #studiedToday hide rule) out of <body> so they
+    are available in <head> before <body> parses. Placed before early_css(), specificity keeps
+    Aether rules and PLAIN_COUNTS_CSS winning."""
+    hoisted = []
+    if _STUDIED_STYLE in body:
+        body = body.replace(_STUDIED_STYLE, "", 1)
+        hoisted.append(_STUDIED_STYLE)
+    hm_i = body.find('id="heatmap-root"')
+    if hm_i >= 0:
+        st_i = body.find("<style>", hm_i)
+        st_e = body.find("</style>", st_i) if st_i >= 0 else -1
+        if st_i >= 0 and st_e >= 0 and st_i - hm_i < 8000:
+            end = st_e + len("</style>")
+            hoisted.append(body[st_i:end].replace("<style>", '<style id="hm-heatmap-head">', 1))
+            body = body[:st_i] + body[end:]
+    return "".join(hoisted), body
+
+
+def _pre_style_deck_row(m: re.Match, convert_badges: bool, show_ratio: bool,
+                        full_stats: dict | None, pill_colors: tuple[str, str, str]) -> str:
+    open_tag, _quote, inner = m.group(1), m.group(2), m.group(3)
+
+    # Rotate expanded deck chevrons immediately (Anki emits Unicode minus U+2212, entity, or ASCII '-').
+    def _mark_collapse(cm: re.Match) -> str:
+        text = _html.unescape(cm.group(5)).strip()
+        if text not in ("-", "\u2212"):
+            return cm.group(0)
+        tag = cm.group(1)
+        if re.search(r"\bopen\b", cm.group(3) or ""):
+            return cm.group(0)
+        if cm.group(4):
+            tag = re.sub(r"\bclass=collapse\b", 'class="collapse open"', tag, count=1)
+        else:
+            q = cm.group(2)
+            tag = tag.replace(f"class={q}{cm.group(3)}{q}", f"class={q}{cm.group(3)} open{q}", 1)
+        return f"{tag}{cm.group(5)}{cm.group(6)}"
+
+    inner = _COLLAPSE_RE.sub(_mark_collapse, inner, count=1)
+
+    vals = None
+    counts = list(_COUNT_TD_RE.finditer(inner))
+    if len(counts) == 3:
+        vals = [int(c.group(2)) for c in counts]
+        if not any(vals) and not re.search(r"\bcalm-quiet\b", open_tag):
+            open_tag = re.sub(
+                r"(\bclass=(['\"])[^'\"]*\bdeck\b[^'\"]*)(\2)",
+                r"\1 calm-quiet\3",
+                open_tag,
+                count=1,
+            )
+        if convert_badges:
+            out = []
+            pos = 0
+            for idx, cm in enumerate(counts):
+                out.append(inner[pos:cm.start()])
+                val = vals[idx]
+                cls = _COUNT_BADGE_CLASSES[idx] if val > 0 else "badge-dim"
+                out.append(f'{cm.group(1)}<span class="stat-badge {cls}">{val}</span>{cm.group(3)}</td>')
+                pos = cm.end()
+            out.append(inner[pos:])
+            inner = "".join(out)
+
+    # Reserve / pre-render the ring column on frame 1 so columns never shift when initHeatmap() runs.
+    if show_ratio and "heatmap-ring-cell" not in inner:
+        if full_stats is not None:
+            idm = _ROW_ID_ATTR_RE.search(open_tag)
+            did = (idm.group(2) or idm.group(3)) if idm else ""
+            svg = _ring_svg(full_stats.get(did), vals, *pill_colors)
+            ring_td = f'<td class="heatmap-ring-cell" data-hm-ring="1">{svg}</td>'
+        else:
+            ring_td = '<td class="heatmap-ring-cell"></td>'
+        inner = _ROW_OPTS_RE.sub(lambda rm: ring_td + rm.group(1), inner, count=1)
+
+    return open_tag + inner
+
+
+def style_deck_rows(rows_html: str, cfg: dict | None = None, show_ratio: bool = False,
+                    full_stats: dict | None = None, convert_badges: bool = True) -> str:
+    """Apply Aether row styling (collapse chevrons, calm-quiet, count badges, ring cells) to
+    raw Anki deck <tr> HTML. Shared by pre_wrap_deck_browser() and in-place deck expansion."""
+    c = cfg or {}
+    pill_colors = (
+        str(c.get("pill_new_color", "#4a90e2")),
+        str(c.get("pill_learn_color", "#e74c3c")),
+        str(c.get("pill_due_color", "#f1c40f")),
+    )
+    return _DECK_ROW_RE.sub(
+        lambda m: _pre_style_deck_row(m, convert_badges, show_ratio, full_stats, pill_colors),
+        rows_html,
+    )
+
+
+def _json_after(body: str, mark: str):
+    """The JSON object right after mark in the page, or None. (A plain search: a regular
+    expression over the whole page took 8 ms of every deck list.)"""
+    i = body.find(mark)
+    if i < 0:
+        return None
+    try:
+        data = json.JSONDecoder().raw_decode(body, i + len(mark))[0]
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def pre_wrap_deck_browser(body: str, cfg: dict | None = None) -> str:
+    """Wrap Anki's raw deck <table> in .glass-deck-container with .calm-greet, .calm-ovh,
+    .calm-head, count badges, and ratio rings directly in the initial HTML (no reveal gate).
+    Eliminates the classic bordered-table flash, +102px vertical jump, and ring column shift
+    that occurred while waiting for applyDeckGlass() and fix() to run at the end of content.stats."""
+    if "glass-deck-container" in body[: min(len(body), 4000)]:
+        return body
+    data, hm_start = _json_after(body, _HMCALM), body.find(_HMCALM)
+    if data is None:
+        return body
+
+    # Search only before Elemental's injected content.stats section so we never match another table.
+    limits = [i for i in (body.find("window.hmDeckCounts"), body.find('id="heatmap-root"'), hm_start) if i >= 0]
+    limit = min(limits) if limits else hm_start
+    t_start = body.find("<table", 0, limit)
+    if t_start < 0:
+        return body
+    t_end = body.find("</table>", t_start, limit)
+    if t_end < 0:
+        return body
+    t_end += len("</table>")
+
+    table_html = body[t_start:t_end]
+    # Guard against unexpected nested tables.
+    if table_html.count("<table") != 1:
+        return body
+
+    # Skip pre-converting badges / ring SVGs when window.hmPrevCounts is assigned so drain/grow animations still run.
+    has_prev = "window.hmPrevCounts =" in body
+    convert_badges = not has_prev
+    show_ratio = "const showRatio = true" in body
+    full_stats = _json_after(body, "const fullDeckStats = ") if show_ratio and not has_prev else None
+
+    if show_ratio and "heatmap-ratio-header" not in table_html:
+        table_html = _HEADER_OPTS_RE.sub(r'<th class="heatmap-ratio-header"></th>\1', table_html, count=1)
+
+    table_html = style_deck_rows(table_html, cfg=cfg, show_ratio=show_ratio, full_stats=full_stats, convert_badges=convert_badges)
+
+    greet = data.get("greet") or ""
+    phone = data.get("phone") or ""
+    head = data.get("head") or ""
+    greet_html = f'<div class="calm-greet">{greet}</div>' if greet else ""
+    head_html = f'<div class="calm-head">{head}</div>' if head else ""
+    wrapped = f'{greet_html}<div class="glass-deck-container">{phone}{head_html}{table_html}</div>'
+    new_body = body[:t_start] + wrapped + body[t_end:]
+
+    # Drop the duplicate ~25 KB Aether <style> from <body> now that early_css() is already in <head>.
+    dup_style = f"<style>{CSS}{OV_CARD_CSS}{PHONE_CSS}</style>"
+    dup_marker = dup_style + "<script>window.hmCalm ="
+    if dup_marker in new_body:
+        new_body = new_body.replace(dup_marker, "<script>window.hmCalm =", 1)
+    return new_body
+
+
 def html(cfg, left: int, done_today: int, secs, finish_clock: bool, all_done: bool, deck_name: str = "",
          icons: str = "", hi: dict | None = None, counts=None, done_cards: int | None = None,
          waiting: int = 0) -> str:
@@ -784,10 +1125,9 @@ def html(cfg, left: int, done_today: int, secs, finish_clock: bool, all_done: bo
     data = {
         "phone": phone, "head": head, "greet": greet if cfg.get("home_greeting", True) else "", "hi": hi,
         "acc": cfg.get("base_color", "#8e44ad"),
-        "opts": {"greet": bool(cfg.get("home_greeting", True)), "rings": bool(cfg.get("show_deck_ratio", True)),
-                 "notes": True, "trend": bool(cfg.get("show_graph", True))},
+        "opts": opts(cfg, greet=True),
     }
-    return (f"<style>{CSS}{OV_CARD_CSS}{PHONE_CSS}</style><script>window.hmCalm = {json.dumps(data).replace('</', '<' + chr(92) + '/')};</script>"
+    return (f"<style>{CSS}{OV_CARD_CSS}{PHONE_CSS}</style><script>window.hmCalm = {_safe_json(data)};</script>"
             f"<script>{JS}</script>")
 
 
@@ -820,9 +1160,9 @@ html body.calm .calm-ov { width: var(--cw) !important; min-width: 0 !important; 
 .calm-ov .ovgo { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 7px; }
 .calm-ov .ovfin { font-size: 12.5px; color: var(--fg3); white-space: nowrap; }
 .calm-ov .ovfin.wait { visibility: hidden; }
-@media (max-width: 780px) {         /* four numbers or more: Study goes under them when it has to */
+@media (max-width: 780px) {         /* Study goes under the numbers when it has to */
   .calm-ov:not(.done) .ovn:has(> :nth-child(4)) { grid-auto-columns: auto; gap: 16px; }
-  .calm-ov:not(.done) .ovrow:has(.ovn > :nth-child(4)) { flex-wrap: wrap; row-gap: 12px; }
+  .calm-ov:not(.done) .ovrow { flex-wrap: wrap; row-gap: 12px; }
   .calm-ov:not(.done) .ovn:has(> :nth-child(4)) .ovv { font-size: 24px; }
 }
 @media (max-width: 560px) {
@@ -835,13 +1175,14 @@ html body.calm .calm-ov { width: var(--cw) !important; min-width: 0 !important; 
 /* the same card on the deck list, for all decks: only at phone width (PHONE_CSS) */
 html body.calm .calm-ovh { display: none; }
 """
-OV_CSS = "<style>" + OV_CARD_CSS + r"""
-center > h3:first-child { display: none !important; }
+_OV_EXTRA_CSS = r"""
+html body.calm center > h3:first-child { display: none !important; }
 html body.calm .description { width: var(--cw); max-width: calc(100% - 24px); box-sizing: border-box; margin: -4px auto 14px !important;
   padding: 0 4px; text-align: left; font-size: 13px; line-height: 1.45; color: var(--fg2);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Roboto, sans-serif; max-height: 4.4em; overflow: hidden; cursor: pointer; }
 html body.calm .description.open { max-height: none; cursor: default; }
-</style>"""
+"""
+OV_CSS = "<style>" + OV_CARD_CSS + _OV_EXTRA_CSS + "</style>"
 
 OV_JS = r"""<script>(function () {
   // the deck's description sits under the card, a few lines until clicked
@@ -925,9 +1266,8 @@ def _count_card(counts, done: int, secs, finish_clock: bool, study: str, later: 
 def layer(cfg) -> str:
     """The style layer alone (no deck-list line or greeting): for the deck screen."""
     data = {"head": "", "greet": "", "acc": cfg.get("base_color", "#8e44ad"),
-            "opts": {"greet": False, "rings": bool(cfg.get("show_deck_ratio", True)), "notes": True,
-                     "trend": bool(cfg.get("show_graph", True))}}
-    return f"<style>{CSS}</style><script>window.hmCalm = {json.dumps(data)};</script><script>{JS}</script>"
+            "opts": opts(cfg, greet=False)}
+    return f"<style>{CSS}</style><script>window.hmCalm = {_safe_json(data)};</script><script>{JS}</script>"
 
 
 def overview_html(cfg, deck_full_name: str, total_cards: int, counts, done: int, secs, finish_clock: bool,
