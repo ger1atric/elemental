@@ -870,6 +870,7 @@ def _ov_model_token():
     mg = globals().get("_model_gen")
     if mg is not None:
         return mg
+    _ov_ensure_hooks()
     m = _model
     if m is not _ov_model_seen:
         _ov_model_seen = m
@@ -877,9 +878,13 @@ def _ov_model_token():
     return _ov_model_seq
 
 
-def _ov_cal_key() -> str:
+def _ov_cal_key() -> tuple:
     src = globals().get("_calib") or globals().get("_acc")
-    return str(src.get("key", "")) if isinstance(src, dict) else ""
+    if not isinstance(src, dict):
+        return ("", False)
+    res = src.get("result")
+    has_cal = bool(src.get("calib") or (isinstance(res, dict) and res.get("calib")))
+    return (str(src.get("key", "")), has_cal)
 
 
 def _ov_cancel() -> None:
@@ -908,7 +913,6 @@ def _ov_on_op(changes, _handler) -> None:
 
 
 def _ov_inject_on_load(web) -> None:
-    global _ov_pending
     p = _ov_pending
     if p is None or web is not getattr(mw, "web", None) or mw.state != "overview":
         return
@@ -918,7 +922,6 @@ def _ov_inject_on_load(web) -> None:
     if _current_deck_id() != did:
         return
     _ov_inject(gen, pill)
-    _ov_pending = None
 
 
 def _ov_ensure_hooks() -> None:
@@ -1006,6 +1009,8 @@ def overview(overview_, content) -> None:
         if prep is None and cached is None:
             return
         if prep is not None:
+            # estimate_prep() may lazily load _acc/_calib on the first visit after startup.
+            key = (path, did, counts, cutoff, bool(cfg.get("time_desk_time", True)), _ov_model_token(), _ov_cal_key())
             had_cached = cached is not None
 
             def work():
@@ -1019,15 +1024,20 @@ def overview(overview_, content) -> None:
                     except Exception:
                         pass
                     return
+                ok = True
                 try:
                     est = fut.result()
                 except Exception:
-                    return      # transient failure: keep stale pill and don't poison cache with None
+                    if had_cached:
+                        return      # transient failure: keep stale pill and don't poison cache
+                    est = None
+                    ok = False
                 if mw.col is None or mw.col is not col_ref or getattr(mw.col, "path", None) != path:
                     return
-                if len(_ov_cache) >= _OV_CACHE_MAX:
-                    _ov_cache.clear()
-                _ov_cache[key] = (time.monotonic(), est)
+                if ok:
+                    if len(_ov_cache) >= _OV_CACHE_MAX:
+                        _ov_cache.clear()
+                    _ov_cache[key] = (time.monotonic(), est)
                 if mw.state != "overview" or _current_deck_id() != did:
                     return
                 new_pill = _ov_pill_html(est)

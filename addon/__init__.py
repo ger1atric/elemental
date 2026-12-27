@@ -12336,7 +12336,6 @@ def _calm_ov_cancel() -> None:
 
 
 def _calm_ov_inject_on_load(web) -> None:
-    global _CALM_OV_PENDING
     p = _CALM_OV_PENDING
     if p is None or web is not getattr(mw, "web", None) or mw.state != "overview" or _on_congrats(web):
         return
@@ -12349,7 +12348,6 @@ def _calm_ov_inject_on_load(web) -> None:
     except Exception:
         return
     _inject_calm_ov_fin(web, gen, txt, fade)
-    _CALM_OV_PENDING = None
 
 
 def _calm_ov_on_state(new_state, old_state) -> None:
@@ -12443,6 +12441,9 @@ def _calm_overview_html(cfg, table: str) -> str:
     done, waiting = _cards_today(ids)
     total = _deck_total_cards(deck_ids)
     left = sum(counts[:3])
+    if total == 0 and left > 0:
+        _invalidate_deck_counts()
+        total = _deck_total_cards(deck_ids)
     finish_clock = not time_left.show_left()
     secs = None
     fin_pending = False
@@ -12454,9 +12455,17 @@ def _calm_overview_html(cfg, table: str) -> str:
         desk = bool(tl_cfg.get("time_desk_time", True))
         model_tok = (time_left._ov_model_token() if hasattr(time_left, "_ov_model_token")
                      else getattr(time_left, "_model_gen", id(getattr(time_left, "_model", None))))
-        cal_key = (time_left._ov_cal_key() if hasattr(time_left, "_ov_cal_key")
-                   else str(((getattr(time_left, "_calib", None) or getattr(time_left, "_acc", None)) or {}).get("key", "")))
-        cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, model_tok, cal_key)
+
+        def _cal_key():
+            if hasattr(time_left, "_ov_cal_key"):
+                return time_left._ov_cal_key()
+            src = getattr(time_left, "_calib", None) or getattr(time_left, "_acc", None)
+            if not isinstance(src, dict):
+                return ("", False)
+            res = src.get("result")
+            return (str(src.get("key", "")), bool(src.get("calib") or (isinstance(res, dict) and res.get("calib"))))
+
+        cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, model_tok, _cal_key())
         cached = _CALM_OV_EST_CACHE.get(cache_key)
         fresh = cached is not None and (time.monotonic() - cached[0]) < _CALM_OV_EST_TTL
         if fresh:
@@ -12470,6 +12479,8 @@ def _calm_overview_html(cfg, table: str) -> str:
             except Exception:
                 prep = None
             if prep is not None:
+                # estimate_prep() may lazily load _acc/_calib on the first visit after startup.
+                cache_key = (path, int(did), tuple(int(x) for x in counts[:3]), cutoff, est_on, desk, model_tok, _cal_key())
                 fade = bool(brand.motion_ok(lowpower.motion(cfg)))
                 started = _start_calm_ov_estimate(gen, cache_key, path, int(did), left, cutoff,
                                                   prep, finish_clock, fade, had_cached)
