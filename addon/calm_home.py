@@ -524,6 +524,9 @@ html body:not(.hm-home) .toolbar { margin: 8px 0 8px; padding: 3px 4px !importan
   box-shadow: 0 3px 10px rgba(0,0,0,.2) !important; overflow: visible !important; }
 html body:not(.nightMode):not(.night_mode):not(.hm-home) .toolbar { background: rgba(255,255,255,.55) !important;
   border-color: rgba(0,0,0,.06); box-shadow: 0 3px 10px rgba(0,0,0,.07) !important; }
+html.hm-noblur body:not(.hm-home) .toolbar { background: rgba(26,25,32,.96) !important;
+  -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+html.hm-noblur body:not(.nightMode):not(.night_mode):not(.hm-home) .toolbar { background: rgba(255,255,255,.97) !important; }
 html body:not(.hm-home) .header { border-bottom: 0 !important; }
 html body #sync.normal-sync, html body #sync.full-sync { color: color-mix(in srgb, var(--fg) 68%, transparent) !important; }
 html body #sync.normal-sync::after, html body #sync.full-sync::after { content: ""; position: absolute; top: 4px; left: 19px; width: 6px; height: 6px;
@@ -653,23 +656,45 @@ def card_bg_watch(tok=None) -> str:
 CARD_BG_WATCH = card_bg_watch()
 
 
-def toolbar_state_js(state: str, gone: bool = False, instant: bool = False) -> str:
+def toolbar_blur(cfg: dict | None = None) -> bool:
+    """Whether the floating review toolbar should blur what sits behind it: only when a
+    background photo is shown behind reviews and bars, and low-power mode is off."""
+    try:
+        from . import background, lowpower
+        if lowpower.on(cfg):
+            return False
+        if cfg is not None:
+            if "background_enabled" in cfg and not cfg["background_enabled"]:
+                return False
+            if "background_in_review" in cfg and not cfg["background_in_review"]:
+                return False
+        on_bars = (cfg["background_on_bars"] if (cfg is not None and "background_on_bars" in cfg)
+                   else background._cfg().get("background_on_bars", True))
+        return bool(on_bars and background.in_review())
+    except Exception:
+        return False
+
+
+def toolbar_state_js(state: str, gone: bool = False, instant: bool = False, blur: bool | None = None) -> str:
     """Marks the top bar for the screen: the home screens drop its card; Decks is lit on the deck
     list; gone folds the whole bar away (the deck list, with the buttons beside the greeting).
     instant: no transition (a screen change is crossfading over it); hover transitions come
-    back two frames later."""
+    back two frames later. blur: False adds html.hm-noblur (no backdrop-filter on the floating
+    review bar), True removes it, None leaves it alone."""
     if instant:
-        return ("document.documentElement.classList.add('hm-notx');" + toolbar_state_js(state, gone)
+        return ("document.documentElement.classList.add('hm-notx');" + toolbar_state_js(state, gone, blur=blur)
                 + "requestAnimationFrame(function(){requestAnimationFrame(function(){"
                   "document.documentElement.classList.remove('hm-notx');});});")
     home = "true" if state in ("deckBrowser", "overview") else "false"
     on = "true" if state == "deckBrowser" else "false"
     ids = json.dumps(list(_BAR_IDS.values()))
+    nb = "" if blur is None else ("document.documentElement.classList.toggle('hm-noblur',%s);" % ("false" if blur else "true"))
     return ("(function(){var b=document.body;if(!b)return;b.classList.toggle('hm-home',%s);"
             "document.documentElement.classList.toggle('hm-gone',%s);"
+            "%s"
             "var d=document.getElementById('decks');if(d)d.classList.toggle('hm-on',%s);"
             "%s.forEach(function(i){var e=document.getElementById(i);if(e)e.classList.add('hm-ic');});})();"
-            % (home, "true" if gone else "false", on, ids))
+            % (home, "true" if gone else "false", nb, on, ids))
 
 
 def _bar_parts(body: str):

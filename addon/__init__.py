@@ -12721,7 +12721,8 @@ def _calm_bars(web_content, context):
                 QTimer.singleShot(0, mw.deckBrowser.refresh)     # the greeting's buttons follow
             web_content.head += calm_home.TOOLBAR_CSS
             gone = mw.state == "deckBrowser" and _calm_fold_bar(cfg)
-            web_content.body += "<script>%s</script>" % (calm_home.toolbar_state_js(mw.state, gone) + calm_home.TOOLBAR_JS
+            tb_blur = calm_home.toolbar_blur(cfg)
+            web_content.body += "<script>%s</script>" % (calm_home.toolbar_state_js(mw.state, gone, blur=tb_blur) + calm_home.TOOLBAR_JS
                                                          + (calm_home.sync_spin_js(*_sync_turn) if _calm_turning() else ""))
         elif isinstance(context, (DeckBrowserBottomBar, OverviewBottomBar)):
             web_content.head += calm_home.BOTTOM_CSS
@@ -12803,12 +12804,14 @@ def _calm_toolbar_state(new_state, old_state):
     """The top bar isn't redrawn with each screen: mark it, and fold it on the deck list."""
     try:
         notch.check(new_state)
-        if calm_home.enabled(get_config()):
-            gone = new_state == "deckBrowser" and _calm_fold_bar()
+        cfg = get_config()
+        if calm_home.enabled(cfg):
+            gone = new_state == "deckBrowser" and _calm_fold_bar(cfg)
+            tb_blur = calm_home.toolbar_blur(cfg)
             if transitions.active():
                 # crossfading: the bar changes at once and its new height is set under the picture
                 tb = mw.toolbar.web
-                tb.eval(calm_home.toolbar_state_js(new_state, gone, instant=True))
+                tb.eval(calm_home.toolbar_state_js(new_state, gone, instant=True, blur=tb_blur))
                 tok = transitions.hold("toolbar")
 
                 def fit(h):
@@ -12826,7 +12829,7 @@ def _calm_toolbar_state(new_state, old_state):
                     transitions.release("toolbar", tok)
                     raise
                 return
-            mw.toolbar.web.eval(calm_home.toolbar_state_js(new_state, gone, instant=touch.phone()))
+            mw.toolbar.web.eval(calm_home.toolbar_state_js(new_state, gone, instant=touch.phone(), blur=tb_blur))
             mw.toolbar.web.adjustHeightToFit()
             QTimer.singleShot(320, _calm_toolbar_fit)      # again once the bar's transition has ended
     except Exception:
