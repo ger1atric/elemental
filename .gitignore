@@ -4,3 +4,5 @@ __pycache__/
 meta.json
 user_files/
 themes/*.webp
+node_modules/
+.pytest_cache/
