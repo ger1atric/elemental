@@ -1523,6 +1523,18 @@ startup_cache.setup(VERSION)
 # Cache for the per-day revlog aggregation (see FastEngine._aggregate_revlog);
 # keyed by revlog fingerprint so any new/undone review invalidates it.
 _REVLOG_AGG_CACHE = {}
+_DECK_STATS_CACHE = None     # ((path, col_mod, rev_max, today_int, day_cutoff), next_learn_due, stats_dict)
+_JOURNAL_TODAY_CACHE = None  # (path, ds, chosen, col_mod, rev_max)
+
+
+def _invalidate_deck_stats(*_args, **_kwargs) -> None:
+    global _DECK_STATS_CACHE
+    _DECK_STATS_CACHE = None
+
+
+def _invalidate_journal_today(*_args, **_kwargs) -> None:
+    global _JOURNAL_TODAY_CACHE
+    _JOURNAL_TODAY_CACHE = None
 
 _cfg_held = None     # while the review pill builds: the config, read once (see hold_config)
 
@@ -1562,6 +1574,8 @@ def write_config(conf, clear_caches=True):
     if clear_caches:
         _FSRS_FORECAST_CACHE.clear()
         _REVLOG_AGG_CACHE.clear()
+        _invalidate_deck_stats()
+    _invalidate_journal_today()
     # conf came from get_config(), so it holds the theme's colors: store yours instead.
     themes.keep_saved_colors(conf, config_file.read(__name__) or {})
     mw.addonManager.writeConfig(__name__, conf)
@@ -1575,6 +1589,8 @@ def _synced_write(conf):
     """The saved settings with what came from another device, as they are (its saved colors too)."""
     _FSRS_FORECAST_CACHE.clear()
     _REVLOG_AGG_CACHE.clear()
+    _invalidate_deck_stats()
+    _invalidate_journal_today()
     mw.addonManager.writeConfig(__name__, conf)
     config_file.forget()
     global _ak_layout
@@ -8722,7 +8738,88 @@ class FastEngine:
             idle_threshold_ms, id_lo=today_start_ms)
         return hist_rows + today_agg
 
-    def get_data(self, deck_ids=None, retention_deck_ids=None):
+    def _compute_deck_stats(self, today_int, day_cutoff, now_int):
+        global _DECK_STATS_CACHE
+        path = getattr(self.col, "path", None)
+        key = None
+        if path is not None:
+            try:
+                stamp = self.col.db.first("SELECT (SELECT mod FROM col), (SELECT MAX(id) FROM revlog)")
+                if stamp and stamp[0] is not None:
+                    key = (path, stamp[0], stamp[1], int(today_int), int(day_cutoff))
+            except Exception:
+                key = None
+        if (key is not None and _DECK_STATS_CACHE is not None
+                and _DECK_STATS_CACHE[0] == key
+                and (_DECK_STATS_CACHE[1] is None or now_int < _DECK_STATS_CACHE[1])):
+            return _DECK_STATS_CACHE[2]
+
+        deck_stats = {}
+        def add_stat(did, key_, val):
+            d_str = str(did)
+            if d_str not in deck_stats: deck_stats[d_str] = {'n':0, 'l':0, 'd':0, 'done':0}
+            deck_stats[d_str][key_] = val
+
+        rows = self.col.db.all("SELECT did, count() FROM cards WHERE queue=0 GROUP BY did")
+        for did, cnt in rows: add_stat(did, 'n', cnt)
+        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE (queue = 1 AND due <= {now_int}) "
+                               f"OR (queue = 3 AND due <= {today_int}) GROUP BY did")
+        for did, cnt in rows: add_stat(did, 'l', cnt)
+        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE queue=2 AND due <= {today_int} GROUP BY did")
+        for did, cnt in rows: add_stat(did, 'd', cnt)
+
+        today_start_ts = int(day_cutoff - 86400) * 1000
+        # Today's cards first, then each one looked up (a join walks every card instead).
+        done_rows = self.col.db.all(f"""
+            SELECT c.did, count()
+            FROM cards c
+            WHERE c.id IN (SELECT cid FROM revlog WHERE id > {today_start_ts})
+            AND (
+                (c.queue IN (2, 3) AND c.due > {today_int})
+                OR
+                (c.queue IN (0, 1) AND c.due > {day_cutoff})
+                OR
+                (c.queue < 0)
+            )
+            GROUP BY c.did
+        """)
+        for did, cnt in done_rows: add_stat(did, 'done', cnt)
+
+        all_decks = self.col.decks.all_names_and_ids()
+        id_to_name = { (d.id if hasattr(d,'id') else d['id']): (d.name if hasattr(d,'name') else d['name']) for d in all_decks }
+        name_to_id = { name: did for did, name in id_to_name.items() }
+
+        snapshot = list(deck_stats.items())
+        for did_str, stats in snapshot:
+            try: did_int = int(did_str)
+            except: continue
+            if did_int in id_to_name:
+                parts = id_to_name[did_int].split("::")
+                current = ""
+                for i in range(len(parts) - 1):
+                    if i > 0: current += "::"
+                    current += parts[i]
+                    if current in name_to_id:
+                        pid = str(name_to_id[current])
+                        if pid not in deck_stats: deck_stats[pid] = {'n':0, 'l':0, 'd':0, 'done':0}
+                        deck_stats[pid]['n'] += stats['n']
+                        deck_stats[pid]['l'] += stats['l']
+                        deck_stats[pid]['d'] += stats['d']
+                        deck_stats[pid]['done'] += stats['done']
+
+        if key is not None:
+            try:
+                next_learn_due = self.col.db.scalar(
+                    "SELECT MIN(due) FROM cards WHERE queue = 1 AND due > ? AND due <= ?",
+                    now_int, day_cutoff
+                )
+                nld = int(next_learn_due) if next_learn_due is not None else None
+            except Exception:
+                nld = now_int  # avoid stale caching on query failure
+            _DECK_STATS_CACHE = (key, nld, deck_stats)
+        return deck_stats
+
+    def get_data(self, deck_ids=None, retention_deck_ids=None, need_deck_stats=True):
         rollover_ms = self.rollover * 3600 * 1000
         now_ts = time.time()
         anki_today_dt = datetime.datetime.fromtimestamp(now_ts - (self.rollover * 3600))
@@ -8821,58 +8918,7 @@ class FastEngine:
             day_cutoff = int(time.time()) + 86400
             now_int = int(time.time())
 
-        deck_stats = {} 
-        def add_stat(did, key, val):
-            d_str = str(did)
-            if d_str not in deck_stats: deck_stats[d_str] = {'n':0, 'l':0, 'd':0, 'done':0}
-            deck_stats[d_str][key] = val
-
-        rows = self.col.db.all("SELECT did, count() FROM cards WHERE queue=0 GROUP BY did")
-        for did, cnt in rows: add_stat(did, 'n', cnt)
-        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE (queue = 1 AND due <= {now_int}) "
-                               f"OR (queue = 3 AND due <= {today_int}) GROUP BY did")
-        for did, cnt in rows: add_stat(did, 'l', cnt)
-        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE queue=2 AND due <= {today_int} GROUP BY did")
-        for did, cnt in rows: add_stat(did, 'd', cnt)
-
-        today_start_ts = int(day_cutoff - 86400) * 1000
-        # Today's cards first, then each one looked up (a join walks every card instead).
-        done_rows = self.col.db.all(f"""
-            SELECT c.did, count()
-            FROM cards c
-            WHERE c.id IN (SELECT cid FROM revlog WHERE id > {today_start_ts})
-            AND (
-                (c.queue IN (2, 3) AND c.due > {today_int})
-                OR
-                (c.queue IN (0, 1) AND c.due > {day_cutoff})
-                OR
-                (c.queue < 0)
-            )
-            GROUP BY c.did
-        """)
-        for did, cnt in done_rows: add_stat(did, 'done', cnt)
-
-        all_decks = self.col.decks.all_names_and_ids()
-        id_to_name = { (d.id if hasattr(d,'id') else d['id']): (d.name if hasattr(d,'name') else d['name']) for d in all_decks }
-        name_to_id = { name: did for did, name in id_to_name.items() }
-        
-        snapshot = list(deck_stats.items()) 
-        for did_str, stats in snapshot:
-            try: did_int = int(did_str)
-            except: continue
-            if did_int in id_to_name:
-                parts = id_to_name[did_int].split("::")
-                current = ""
-                for i in range(len(parts) - 1):
-                    if i > 0: current += "::"
-                    current += parts[i]
-                    if current in name_to_id:
-                        pid = str(name_to_id[current])
-                        if pid not in deck_stats: deck_stats[pid] = {'n':0, 'l':0, 'd':0, 'done':0}
-                        deck_stats[pid]['n'] += stats['n']
-                        deck_stats[pid]['l'] += stats['l']
-                        deck_stats[pid]['d'] += stats['d']
-                        deck_stats[pid]['done'] += stats['done']
+        deck_stats = self._compute_deck_stats(today_int, day_cutoff, now_int) if need_deck_stats else {}
 
         forecast = {}
         # Check if FSRS simulation is enabled and FSRS is available
@@ -10227,7 +10273,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 # Old format: single dict per day
                 exam_days[ex_date] = [ex_data]
 
-    hist, time_hist, time_revs_hist, new_cards_hist, retention, forecast, today_revs, today_rate, avg_time, total_mins, cards_due, daily_avg, streak, pct_week, pct_month, today_str, start_dt, deck_stats, avg_period = eng.get_data(deck_ids=deck_ids, retention_deck_ids=retention_deck_ids)
+    need_deck_stats = bool(not is_overview and modern_theme and show_ratio)
+    hist, time_hist, time_revs_hist, new_cards_hist, retention, forecast, today_revs, today_rate, avg_time, total_mins, cards_due, daily_avg, streak, pct_week, pct_month, today_str, start_dt, deck_stats, avg_period = eng.get_data(deck_ids=deck_ids, retention_deck_ids=retention_deck_ids, need_deck_stats=need_deck_stats)
     global _last_forecast
     _last_forecast = (today_str, forecast or {})
     
@@ -11991,13 +12038,41 @@ def _row_enter_css(mode):
 
 def _note_journal_today(tree=None) -> None:
     """Today's automatic Journal items from Anki's live counts (see journal.note_today)."""
+    global _JOURNAL_TODAY_CACHE
     try:
         if mw.col is None:
             return
-        if tree is None:
-            tree = mw.col.sched.deck_due_tree()
+        cfg = get_config()
         today = datetime.datetime.fromtimestamp(int(mw.col.sched.day_cutoff) - 86400).date()
-        journal.note_today(get_config(), tree, today, write_config)
+        ds = today.isoformat()
+        chosen = int(cfg.get("journal_deck", 0) or 0)
+        if chosen and not mw.col.decks.get(chosen, default=False):
+            chosen = 0
+        have = set(((cfg.get("journal_days") or {}).get(str(chosen)) or {}).get(ds) or ())
+        if "reviews" in have and "new" in have:
+            return
+        key = None
+        try:
+            row = mw.col.db.first("SELECT (SELECT mod FROM col), (SELECT MAX(id) FROM revlog)")
+            if row and row[0] is not None:
+                key = (getattr(mw.col, "path", None), ds, chosen, row[0], row[1])
+        except Exception:
+            key = None
+        if tree is None:
+            if key is not None and _JOURNAL_TODAY_CACHE == key:
+                return
+            if chosen == 0:
+                cur = mw.col.decks.current()
+                if cur and not cur.get("dyn"):
+                    counts = list(mw.col.sched.counts())
+                    if (len(counts) >= 3
+                            and ("reviews" in have or int(counts[2]) > 0)
+                            and ("new" in have or int(counts[0]) > 0)):
+                        _JOURNAL_TODAY_CACHE = key
+                        return
+            tree = mw.col.sched.deck_due_tree()
+        journal.note_today(cfg, tree, today, write_config)
+        _JOURNAL_TODAY_CACHE = key
     except Exception:
         _log_exc()
 
@@ -13284,15 +13359,26 @@ def _invalidate_deck_counts(*_args, **_kwargs) -> None:
 
 
 def _on_deck_count_op(changes, _handler) -> None:
-    """Clear cached deck totals and overview estimates when collection structure or cards change."""
+    """Clear cached deck totals, deck stats, journal check, and overview estimates when collection structure or cards change."""
     if changes is None or any(getattr(changes, k, False) for k in (
         "card", "deck", "study_queues", "notetype", "note", "importer"
     )):
         _invalidate_deck_counts()
+        _invalidate_deck_stats()
+    if changes is None or any(getattr(changes, k, False) for k in (
+        "card", "deck", "deck_config", "study_queues", "note", "importer"
+    )):
+        _invalidate_journal_today()
     if changes is None or any(getattr(changes, k, False) for k in (
         "card", "deck", "deck_config", "study_queues", "notetype", "importer"
     )):
         _CALM_OV_EST_CACHE.clear()
+
+
+def _invalidate_render_caches(*_args, **_kwargs) -> None:
+    _invalidate_deck_counts()
+    _invalidate_deck_stats()
+    _invalidate_journal_today()
 
 
 def _deck_total_cards(deck_ids) -> int:
@@ -13312,9 +13398,9 @@ def _deck_total_cards(deck_ids) -> int:
 
 
 for _h, _f in ((getattr(gui_hooks, "operation_did_execute", None), _on_deck_count_op),
-               (gui_hooks.sync_did_finish, _invalidate_deck_counts),
-               (gui_hooks.profile_will_close, _invalidate_deck_counts),
-               (gui_hooks.profile_did_open, _invalidate_deck_counts)):
+               (gui_hooks.sync_did_finish, _invalidate_render_caches),
+               (gui_hooks.profile_will_close, _invalidate_render_caches),
+               (gui_hooks.profile_did_open, _invalidate_render_caches)):
     if _h is None:
         continue
     try:
