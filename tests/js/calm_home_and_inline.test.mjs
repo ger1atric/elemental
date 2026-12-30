@@ -695,7 +695,6 @@ test("transitions.BOTTOM_READY_JS sends hmtx:bottom immediately without bg and w
 
   const codeNoBg = SNIPPETS.tx_bottom_ready_tpl.replace("%d", "250").replace("%d", "19");
   env.window.eval(codeNoBg);
-  env.flushRaf();
   assert.deepEqual(env.pycmds, ["hmtx:bottom:19"]);
 
   const env2 = makeDom('<!doctype html><html><head><style id="hm-background"></style></head><body></body></html>');
@@ -722,7 +721,6 @@ test("transitions.BOTTOM_READY_JS sends hmtx:bottom immediately without bg and w
   decodeResolve();
   await Promise.resolve();
   await Promise.resolve();
-  env2.flushRaf();
   assert.deepEqual(env2.pycmds, ["hmtx:bottom:20"]);
 });
 

@@ -329,7 +329,7 @@ class TestScaleCssSetContentAndJs:
         tx._check_bars(30)
         assert released == [("bottom", 30)]
 
-        # _ready from JS tracks ready_from_js and does NOT schedule grace when bottom_seen=True
+        # _ready from JS tracks ready_from_js and schedules BOTTOM_SEEN_GRACE_MS (not BOTTOM_GRACE_MS) when bottom_seen=True
         import aqt.qt
         scheduled = []
         monkeypatch.setattr(aqt.qt.QTimer, "singleShot", lambda ms, fn: scheduled.append((ms, fn)))
@@ -342,7 +342,40 @@ class TestScaleCssSetContentAndJs:
         tx._ready(31, from_js=True)
         assert tx._pending["ready_from_js"] is True
         assert tx._pending["had_holds_at_ready"] is True
-        assert scheduled == []
+        assert len(scheduled) == 1 and scheduled[0][0] == tx.BOTTOM_SEEN_GRACE_MS
+        released.clear()
+        scheduled[0][1]()
+        assert released == [("bottom", 31)]
+
+    def test_loaded_rapid_switch_css_guard_and_bottom_loaded_accepts_bottom_seen(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tx, "_finished_page", lambda: False)
+        ready_calls = []
+        monkeypatch.setattr(tx, "_ready", lambda tok, from_js=False: ready_calls.append((tok, from_js)))
+
+        # Stale loadFinished before css was injected is still ignored when web_started=False
+        tx._pending = {
+            "tok": 49, "state": "deckBrowser", "css": False, "ready": False,
+            "web_watch": True, "web_started": False,
+        }
+        tx._loaded(True)
+        assert ready_calls == []
+
+        # Rapid coalesced navigation: css=True allows loadFinished immediately even if web_started=False
+        tx._pending = {
+            "tok": 50, "state": "deckBrowser", "css": True, "ready": False,
+            "web_watch": True, "web_started": False,
+        }
+        tx._loaded(True)
+        assert ready_calls == [(50, False)]
+
+        # _bottom_loaded(True) releases "bottom" when bottom_seen=True even if bottom_started=False
+        released = []
+        monkeypatch.setattr(tx, "release", lambda name, tok: released.append((name, tok)))
+        tx._pending = {"tok": 51, "bottom_watch": True, "bottom_started": False, "bottom_seen": True}
+        tx._bottom_loaded(True)
+        assert released == [("bottom", 51)]
 
     def test_settle_fast_path_single_raf_and_double_raf(
         self, monkeypatch: pytest.MonkeyPatch
@@ -361,11 +394,17 @@ class TestScaleCssSetContentAndJs:
         revealed = []
         monkeypatch.setattr(tx, "_reveal", lambda tok, cause="ready": revealed.append((tok, cause)))
 
-        # 1. Fast path: no bg, unchanged geometry, ready_from_js=True, had_holds_at_ready=False
+        # 1. Fast path: no bg, unchanged geometry, had_holds_at_ready=False (works for both JS and loadFinished)
         monkeypatch.setattr(bg, "current_path", lambda: None)
         tx._pending = {"tok": 40, "ready_from_js": True, "had_holds_at_ready": False}
         tx._settle(40)
         assert revealed == [(40, "ready")]
+        assert mw.web.js_calls == []
+
+        revealed.clear()
+        tx._pending = {"tok": 43, "ready_from_js": False, "had_holds_at_ready": False}
+        tx._settle(43)
+        assert revealed == [(43, "ready")]
         assert mw.web.js_calls == []
 
         # 2. Single-rAF path: no bg, holds existed when ready fired

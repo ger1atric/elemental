@@ -49,6 +49,7 @@ SETTLE_MS = 120        # the longest the last two frames are waited for
 HANDOVER_MS = 40       # window painted -> shown, and shown -> the widget under it goes
 HANDOVER_LIMIT_MS = 120  # Windows: live event-loop wait for first paint before falling back to widget
 BOTTOM_GRACE_MS = 40   # after the page is ready: release "bottom" if bottomWeb never started loading
+BOTTOM_SEEN_GRACE_MS = 120  # after the page is ready: release "bottom" if seen in _set_content but never reported
 # Windows: Chromium's NativeWindowOcclusionTracker marks QWebEngineView occluded behind a
 # layered window at alpha 255 (1.0), throttling rAF/loading; alpha 254 looks opaque without occluding.
 _WIN_OPAQUE = 254.0 / 255.0
@@ -498,7 +499,7 @@ def _settle(tok) -> None:
     except Exception:
         has_bg = False
     if (not has_bg and not geom_changed and p is not None
-            and p.get("ready_from_js") and not p.get("had_holds_at_ready")):
+            and not p.get("had_holds_at_ready")):
         _reveal(tok, "ready")
         return
     try:
@@ -516,21 +517,23 @@ def _ready(tok, from_js: bool = False) -> None:
         p["had_holds_at_ready"] = bool(p["holds"])
         _try(p)
         if _pending is p:
-            need_bottom = (p["bottom_watch"] and "bottom" in p["holds"]
-                           and not p["bottom_started"] and not p.get("bottom_seen"))
+            need_bottom = p["bottom_watch"] and "bottom" in p["holds"] and not p["bottom_started"]
             need_top = p["top_watch"] and "top" in p["holds"] and not p["top_started"]
             if need_bottom or need_top:
                 from aqt.qt import QTimer
-                QTimer.singleShot(BOTTOM_GRACE_MS, lambda: _check_bars(tok))
+                if need_bottom and p.get("bottom_seen"):
+                    QTimer.singleShot(BOTTOM_SEEN_GRACE_MS, lambda: _check_bars(tok, force_seen=True))
+                if (need_bottom and not p.get("bottom_seen")) or need_top:
+                    QTimer.singleShot(BOTTOM_GRACE_MS, lambda: _check_bars(tok))
 
 
-def _check_bars(tok) -> None:
+def _check_bars(tok, force_seen: bool = False) -> None:
     """Release "bottom"/"top" if the bar never started loading for this transition."""
     p = _pending
     if p is None or p["tok"] != tok:
         return
     if (p["bottom_watch"] and "bottom" in p["holds"]
-            and not p["bottom_started"] and not p.get("bottom_seen")):
+            and not p["bottom_started"] and (force_seen or not p.get("bottom_seen"))):
         release("bottom", tok)
     if _pending is p and p["top_watch"] and "top" in p["holds"] and not p["top_started"]:
         release("top", tok)
@@ -548,7 +551,7 @@ def _loaded(_ok=True) -> None:
     if not _ok:
         return
     p = _pending
-    if p is None or (p["web_watch"] and not p["web_started"]) or p["state"] == "review" or _finished_page():
+    if p is None or (p["web_watch"] and not p["web_started"] and not p["css"]) or p["state"] == "review" or _finished_page():
         return
     _ready(p["tok"])
 
@@ -590,7 +593,7 @@ def _bottom_loaded(_ok=True) -> None:
     if not _ok:
         return
     p = _pending
-    if p is not None and (p["bottom_started"] or not p["bottom_watch"]):
+    if p is not None and (p["bottom_started"] or p.get("bottom_seen") or not p["bottom_watch"]):
         release("bottom", p["tok"])
 
 
@@ -702,7 +705,7 @@ def ready_tag(tok: int, review: bool = False) -> str:
 BOTTOM_READY_JS = """(function(tok){
   var told = false;
   function tell(){ if (told) return; told = true;
-    requestAnimationFrame(function(){ try { pycmd('hmtx:bottom:' + tok); } catch (e) {} }); }
+    try { pycmd('hmtx:bottom:' + tok); } catch (e) {} }
   function start(){
     var u = null;
     try {
