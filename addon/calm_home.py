@@ -1263,11 +1263,64 @@ def _count_card(counts, done: int, secs, finish_clock: bool, study: str, later: 
     return f'<div class="ovrow">{ring}{nums}{go}</div>'
 
 
+OV_LAYER_JS = r"""(function () {
+  var D = window.hmCalm || {}, b = document.body;
+  if (!b) return;
+  b.classList.add('calm');
+  ['greet', 'rings', 'notes', 'trend'].forEach(function (k) { b.classList.toggle('calm-no' + k, !(D.opts || {})[k]); });
+  if (D.acc) b.style.setProperty('--acc', D.acc);
+  function sentence(el) {
+    el.childNodes.forEach(function (n) {
+      if (n.nodeType === 3 && /[A-Z]{2}/.test(n.textContent)) {
+        n.textContent = n.textContent.toLowerCase().replace(/^([^a-z0-9]*)([a-z])/, function (m, p, c) { return p + c.toUpperCase(); });
+      }
+    });
+  }
+  function fix() {
+    var sets = document.querySelector('.hud .top .sets'), link = document.querySelector('.stats-link');
+    if (sets && link && !document.querySelector('.calm-gear')) {
+      var gear = sets.cloneNode(true); gear.className = 'calm-gear'; link.parentNode.insertBefore(gear, link.nextSibling);
+    }
+    document.querySelectorAll('#hm-months div').forEach(sentence);
+  }
+  (window.hmAfterGlass = window.hmAfterGlass || []).push(fix);
+  var t = null, mo = null;
+  function attach() {
+    var root = document.getElementById('heatmap-root');
+    if (mo) { mo.disconnect(); mo = null; }
+    var target = root || b;
+    mo = new MutationObserver(function () {
+      clearTimeout(t);
+      t = setTimeout(function () {
+        fix();
+        if (!root && document.getElementById('heatmap-root')) attach();
+      }, 30);
+    });
+    mo.observe(target, { childList: true, subtree: true });
+  }
+  attach();
+  setTimeout(fix, 0);
+})();"""
+
+
+def strip_overview_dup_styles(body: str) -> str:
+    """Remove duplicate Aether <style> blocks already placed in <head> by early_css(overview=True)."""
+    dup_layer = f"<style>{CSS}</style>"
+    dup_marker = dup_layer + _HMCALM
+    if dup_marker in body:
+        body = body.replace(dup_marker, _HMCALM, 1)
+    if OV_CSS in body:
+        body = body.replace(OV_CSS, "", 1)
+    if _PHONE_STYLE in body:
+        body = body.replace(_PHONE_STYLE, "", 1)
+    return body
+
+
 def layer(cfg) -> str:
     """The style layer alone (no deck-list line or greeting): for the deck screen."""
     data = {"head": "", "greet": "", "acc": cfg.get("base_color", "#8e44ad"),
             "opts": opts(cfg, greet=False)}
-    return f"<style>{CSS}</style><script>window.hmCalm = {_safe_json(data)};</script><script>{JS}</script>"
+    return f"<style>{CSS}</style><script>window.hmCalm = {_safe_json(data)};</script><script>{OV_LAYER_JS}</script>"
 
 
 def overview_html(cfg, deck_full_name: str, total_cards: int, counts, done: int, secs, finish_clock: bool,

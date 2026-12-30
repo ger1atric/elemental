@@ -10198,9 +10198,13 @@ def _older_weeks(tok: str, web) -> None:
 def _rgba_css(hex_color, alpha: str) -> str:
     """'#rrggbb' at this opacity as rgba(); the same few colors come up for every cell."""
     try:
+        a = float(alpha)
+        if a >= 0.995 and isinstance(hex_color, str) and hex_color.startswith("#"):
+            return hex_color
         h_clean = hex_color.lstrip('#')
         r, g, b = tuple(int(h_clean[i:i+2], 16) for i in (0, 2, 4))
-        return f"rgba({r},{g},{b},{alpha})"
+        a_str = f"{a:.2f}".rstrip("0").rstrip(".") or "0"
+        return f"rgba({r},{g},{b},{a_str})"
     except Exception:
         return hex_color
 
@@ -10278,7 +10282,11 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     global _last_forecast
     _last_forecast = (today_str, forecast or {})
     
-    deck_stats_json = json.dumps(deck_stats)
+    if is_overview or not modern_theme or not show_ratio:
+        deck_stats_json = "{}"
+    else:
+        compact_stats = {k: {fk: fv for fk, fv in v.items() if fv} for k, v in deck_stats.items() if any(v.values())}
+        deck_stats_json = json.dumps(compact_stats, separators=(",", ":"))
     if status is not None:
         status.update(missing=eng.missing, stale=eng.stale)
     exam_inner = (_exam_countdown(exam_days, today_str, int(cfg.get('exam_countdown_days', 14) or 14))
@@ -10559,6 +10567,9 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
     # Colors only for the views in the toggle bar (the others can't be picked on this page)
     on_views = set(views) | {curr_mode}
+    empty_alpha = 0.2 if enable_glass else 0.4
+    empty_bg = _rgba_css(cfg['empty_color'], f"{empty_alpha:.2f}")
+    today_c = cfg.get('today_color', '#2ecc71')
 
     def _cells_between(a, b):
         """The grid's cells for the days from a to b."""
@@ -10586,10 +10597,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
             bg_hex = cfg['empty_color']
 
-            alpha = 0.2 if enable_glass else 0.4
+            alpha = empty_alpha
 
-            border = "1px solid transparent"
-            outline = "none"
             inner_content = ""
 
             t_val  = time_hist.get(d_s, 0)
@@ -10649,15 +10658,13 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 return _rgba_css(m_hex, f"{m_alpha:.2f}")
 
             mode_bgs = [mode_bg(m) if m in on_views else "" for m in HEATMAP_MODES]
-            bgs_attr = ";".join(mode_bgs)
+            uniq_bgs = {bg for bg in mode_bgs if bg}
+            bgs_html = f' data-bgs="{";".join(mode_bgs)}"' if len(uniq_bgs) > 1 else ""
             rgba_bg = mode_bgs[HEATMAP_MODES.index(curr_mode)] if curr_mode in HEATMAP_MODES else mode_bgs[0]
-
-            if is_today:
-                today_c = cfg.get('today_color', '#2ecc71')
-                outline = f"2px solid {today_c}"
+            style_attr = f' style="background:{rgba_bg}"' if rgba_bg != empty_bg else ""
 
             today_id = ' id="hm-today"' if is_today else ''
-            cells_html += f'<div{today_id} class="cell{m1}{" hm-mile" if mile and mark_miles and not is_fut else ""}" style="background:{rgba_bg}; opacity:1.0; border:{border}; outline:{outline}; outline-offset:-1px;" onclick="hmDay(event, this)" data-day="{d_s}" data-bgs="{bgs_attr}">{inner_content}</div>'
+            cells_html += f'<div{today_id} class="cell{m1}{" hm-mile" if mile and mark_miles and not is_fut else ""}"{style_attr} data-day="{d_s}"{bgs_html}>{inner_content}</div>'
             curr += timedelta(days=1)
         return cells_html
 
@@ -10757,7 +10764,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     except (TypeError, ValueError):
         hud_width = 540
     deck_css = ""
-    if modern_theme:
+    if modern_theme and not is_overview:
         if enable_glass_bg:
             cont_bg_light = base_glass
             cont_bg_dark = night_glass
@@ -10914,7 +10921,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
         """
 
-    # Overview glass CSS - always defined
+    # Overview glass CSS - only emitted on overview
     overview_css = f"""
         /* Overview screen glass container */
         .overview-glass-container {{
@@ -10949,7 +10956,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         .overview-glass-container button, .overview-glass-container .btn {{
             margin-top: 15px !important;
         }}
-    """
+    """ if is_overview else ""
 
     if monochrome or not enable_shadows:
         shadow_style = "none"
@@ -11035,7 +11042,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         .scroll::-webkit-scrollbar {{ height: 0px; }}
         .grid {{ display: grid; grid-auto-flow: column; }}
         
-        .cell {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; border-radius: {_cell_radius_css(cfg)}; box-sizing: border-box; }}
+        .cell {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; border-radius: {_cell_radius_css(cfg)}; box-sizing: border-box; background: {empty_bg}; border: 1px solid transparent; outline-offset: -1px; }}
+        #hm-today {{ outline: 2px solid {today_c}; }}
         .hm-pad {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; }}
         .grid .m1 {{ margin-left: {_hz(_month_gap(cfg))}; }}
         #heatmap-root.hm-fade .cell {{ transition: background-color .2s ease; }}
@@ -11098,6 +11106,161 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     </style>
     """
     
+    deck_enhance_js = "" if is_overview else f"""
+                    function applyDeckGlass() {{
+                        if (!modernTheme) return;
+                        const tables = document.getElementsByTagName('table');
+                        if (tables.length === 0) return;
+                        const table = tables[0];
+                        if (table.parentElement.classList.contains('glass-deck-container')) {{ enhanceDeckRows(table); return; }}
+                        const wrapper = document.createElement('div');
+                        wrapper.className = 'glass-deck-container';
+                        table.parentNode.insertBefore(wrapper, table);
+                        wrapper.appendChild(table);
+                        enhanceDeckRows(table);
+                    }}
+                    
+                    function enhanceDeckRows(table) {{
+                        const rows = table.getElementsByTagName('tr');
+                        if (showRatio) {{
+                            const headerRow = rows[0];
+                            if (headerRow) {{
+                                if (!headerRow.querySelector('.heatmap-ratio-header')) {{
+                                    const th = document.createElement('th');
+                                    th.innerText = '{tx("Ratio").upper()}';
+                                    th.className = 'heatmap-ratio-header';
+                                    headerRow.insertBefore(th, headerRow.lastElementChild);
+                                }}
+                            }}
+                        }}
+                        // Anki's own counts for each deck, passed from Python (render()).
+                        // Preferred over reading the cell text, which comes out empty
+                        // if anything has cleared or not yet filled the cell.
+                        const knownCounts = window.hmDeckCounts || {{}};
+                        // The counts at the last deck list: ones that went down tick down to
+                        // their new value (back from reviewing). Off with reduced motion.
+                        const prevCounts = window.hmPrevCounts || {{}};
+                        const still = window.hmStill ? window.hmStill() : false;
+                        const drain = (span, from, to, type) => {{
+                            span.className = 'stat-badge ' + type;
+                            span.innerText = from;
+                            let t0 = null;
+                            const step = (now) => {{
+                                if (t0 === null) t0 = now;
+                                const p = Math.max(0, Math.min(1, (now - t0) / 700));
+                                span.innerText = Math.round(from + (to - from) * (1 - Math.pow(1 - p, 3)));
+                                if (p < 1) requestAnimationFrame(step);
+                                else span.className = 'stat-badge ' + (to > 0 ? type : 'badge-dim');
+                            }};
+                            // once the page is on screen (moments.py), after a short beat on the old number
+                            (window.hmWhenShown || ((f) => f()))(() => setTimeout(() => requestAnimationFrame(step), 300));
+                        }};
+                        const fillRowList = (rowList, animate) => {{
+                        for (let i = 0; i < rowList.length; i++) {{
+                            const row = rowList[i];
+                            const cells = row.getElementsByTagName('td');
+                            if (cells.length < 5) continue;
+                            const nameLink = row.querySelector('a.deck');   // narrow screens cut long names short
+                            if (nameLink && !nameLink.title) nameLink.title = nameLink.textContent.trim();
+
+                            const did = row.id.replace('deck-', '');
+                            const known = knownCounts[did];
+                            const before = animate ? prevCounts[did] : null;
+
+                            const wrap = (cell, type, knownVal, fromVal) => {{
+                                if (cell.querySelector('.stat-badge')) return;
+                                let val = knownVal;
+                                if (typeof val !== 'number') {{
+                                    const raw = cell.textContent.replace(/[^0-9]/g, '');
+                                    val = parseInt(raw, 10) || 0;
+                                }}
+                                const span = document.createElement('span');
+                                span.innerText = val;
+                                span.className = 'stat-badge ' + (val > 0 ? type : 'badge-dim');
+                                cell.innerHTML = '';
+                                cell.appendChild(span);
+                                if (!still && typeof fromVal === 'number' && fromVal > val) drain(span, fromVal, val, type);
+                            }};
+
+                            wrap(cells[1], 'badge-new', known && known[0], before && before[0]);
+                            wrap(cells[2], 'badge-lrn', known && known[1], before && before[1]);
+                            wrap(cells[3], 'badge-due', known && known[2], before && before[2]);
+
+                            if (!showRatio) continue;
+
+                            // No cards due or done: still gets its (empty) cell, or the gear would sit in the ring's column
+                            const stats = fullDeckStats[did] || {{}};
+
+                            const done = stats.done || 0;
+                            // Nothing left today by Anki's own counts (its limits included):
+                            // a full ring if cards were done, no ring if none were.
+                            const clear = !!known && !(known[0] + known[1] + known[2]);
+                            const n = clear ? 0 : stats.n || 0;
+                            const l = clear ? 0 : stats.l || 0;
+                            const d = clear ? 0 : stats.d || 0;
+                            const total = n + l + d + done;
+                            
+                            let ringTd = row.querySelector('.heatmap-ring-cell');
+                            if (!ringTd) {{
+                                ringTd = document.createElement('td');
+                                ringTd.className = 'heatmap-ring-cell';
+                                row.insertBefore(ringTd, row.lastElementChild);
+                            }}
+                            
+                            const RING = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"';
+                            const ringSvg = (n, l, d, done) => {{
+                                if (total <= 0) return '<svg class="activity-ring-svg" viewBox="0 0 36 36"></svg>';    // keeps the row's height
+                                const n_pct = (n / total) * 100;
+                                const l_pct = (l / total) * 100;
+                                const d_pct = (d / total) * 100;
+                                const done_pct = (done / total) * 100;
+
+                                const off_n = done_pct;
+                                const off_l = done_pct + n_pct;
+                                const off_d = done_pct + n_pct + l_pct;
+
+                                let paths = `<path class="ring-bg" ${{RING}} />`;
+                                if (done > 0) paths += `<path class="ring-seg" stroke="#2ecc71" stroke-dasharray="${{done_pct}}, 100" ${{RING}} />`;
+                                if (n > 0) paths += `<path class="ring-seg" stroke="{pill_new}" stroke-dasharray="${{n_pct}}, 100" stroke-dashoffset="-${{off_n}}" ${{RING}} />`;
+                                if (l > 0) paths += `<path class="ring-seg" stroke="{pill_learn}" stroke-dasharray="${{l_pct}}, 100" stroke-dashoffset="-${{off_l}}" ${{RING}} />`;
+                                if (d > 0) paths += `<path class="ring-seg" stroke="{pill_due}" stroke-dasharray="${{d_pct}}, 100" stroke-dashoffset="-${{off_d}}" ${{RING}} />`;
+
+                                // Add checkmark when all reviews are complete
+                                if (done >= total - 1e-6) {{
+                                    paths += `<path class="ring-checkmark" d="M12 18.5 l 4 4 l 8.5 -8.5" transform="rotate(90 18 18)" />`;
+                                }}
+                                return `<svg class="activity-ring-svg" viewBox="0 0 36 36">${{paths}}</svg>`;
+                            }};
+                            if (ringTd.dataset.hmRing !== '1') ringTd.innerHTML = ringSvg(n, l, d, done);
+
+                            // Back from studying this deck: the ring fills from where it was at
+                            // the last deck list (its counts then) to where it is now.
+                            if (!still && total > 0 && before && known) {{
+                                const from = [n + before[0] - known[0], l + before[1] - known[1], d + before[2] - known[2]]
+                                    .map((v) => Math.max(0, v));
+                                const doneFrom = Math.max(0, total - from[0] - from[1] - from[2]);
+                                if (doneFrom < done) {{
+                                    ringTd.innerHTML = ringSvg(from[0], from[1], from[2], doneFrom);
+                                    let t0 = null;
+                                    const grow = (now) => {{
+                                        if (t0 === null) t0 = now;
+                                        const p = Math.max(0, Math.min(1, (now - t0) / 650));
+                                        const e = 1 - Math.pow(1 - p, 3), at = (a, b) => a + (b - a) * e;
+                                        ringTd.innerHTML = ringSvg(at(from[0], n), at(from[1], l), at(from[2], d), at(doneFrom, done));
+                                        if (p < 1) requestAnimationFrame(grow);
+                                    }};
+                                    (window.hmWhenShown || ((f) => f()))(() => requestAnimationFrame(grow));
+                                }}
+                            }}
+                        }}
+                        }};
+                        window.hmFillRows = (rowList) => fillRowList(rowList, false);
+                        const alreadyEnhanced = table.dataset.hmEnhanced === '1';
+                        table.dataset.hmEnhanced = '1';
+                        fillRowList(Array.prototype.slice.call(rows, 1), !alreadyEnhanced);
+                    }}
+"""
+
     return f"""
     <div id="heatmap-root">
         <div id="heatmap-tooltip"></div>
@@ -11263,6 +11426,10 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                     }}
 
                     if (scrollBox) {{
+                        scrollBox.onclick = function(e) {{
+                            const cell = e.target.closest('.cell');
+                            if (cell) window.hmDay(e, cell);
+                        }};
                         scrollBox.onmouseover = function(e) {{
                             const cell = e.target.closest('.cell');
                             if (cell) showDay({{ clientX: e.clientX, clientY: e.clientY }}, cell.getAttribute('data-day'));
@@ -11358,158 +11525,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         }});
                     }}
 
-                    function applyDeckGlass() {{
-                        if (!modernTheme) return;
-                        const tables = document.getElementsByTagName('table');
-                        if (tables.length === 0) return;
-                        const table = tables[0];
-                        if (table.parentElement.classList.contains('glass-deck-container')) {{ enhanceDeckRows(table); return; }}
-                        const wrapper = document.createElement('div');
-                        wrapper.className = 'glass-deck-container';
-                        table.parentNode.insertBefore(wrapper, table);
-                        wrapper.appendChild(table);
-                        enhanceDeckRows(table);
-                    }}
-                    
-                    function enhanceDeckRows(table) {{
-                        const rows = table.getElementsByTagName('tr');
-                        if (showRatio) {{
-                            const headerRow = rows[0];
-                            if (headerRow) {{
-                                if (!headerRow.querySelector('.heatmap-ratio-header')) {{
-                                    const th = document.createElement('th');
-                                    th.innerText = '{tx("Ratio").upper()}';
-                                    th.className = 'heatmap-ratio-header';
-                                    headerRow.insertBefore(th, headerRow.lastElementChild);
-                                }}
-                            }}
-                        }}
-                        // Anki's own counts for each deck, passed from Python (render()).
-                        // Preferred over reading the cell text, which comes out empty
-                        // if anything has cleared or not yet filled the cell.
-                        const knownCounts = window.hmDeckCounts || {{}};
-                        // The counts at the last deck list: ones that went down tick down to
-                        // their new value (back from reviewing). Off with reduced motion.
-                        const prevCounts = window.hmPrevCounts || {{}};
-                        const still = window.hmStill ? window.hmStill() : false;
-                        const drain = (span, from, to, type) => {{
-                            span.className = 'stat-badge ' + type;
-                            span.innerText = from;
-                            let t0 = null;
-                            const step = (now) => {{
-                                if (t0 === null) t0 = now;
-                                const p = Math.max(0, Math.min(1, (now - t0) / 700));
-                                span.innerText = Math.round(from + (to - from) * (1 - Math.pow(1 - p, 3)));
-                                if (p < 1) requestAnimationFrame(step);
-                                else span.className = 'stat-badge ' + (to > 0 ? type : 'badge-dim');
-                            }};
-                            // once the page is on screen (moments.py), after a short beat on the old number
-                            (window.hmWhenShown || ((f) => f()))(() => setTimeout(() => requestAnimationFrame(step), 300));
-                        }};
-                        const fillRowList = (rowList, animate) => {{
-                        for (let i = 0; i < rowList.length; i++) {{
-                            const row = rowList[i];
-                            const cells = row.getElementsByTagName('td');
-                            if (cells.length < 5) continue;
-                            const nameLink = row.querySelector('a.deck');   // narrow screens cut long names short
-                            if (nameLink && !nameLink.title) nameLink.title = nameLink.textContent.trim();
-
-                            const did = row.id.replace('deck-', '');
-                            const known = knownCounts[did];
-                            const before = animate ? prevCounts[did] : null;
-
-                            const wrap = (cell, type, knownVal, fromVal) => {{
-                                if (cell.querySelector('.stat-badge')) return;
-                                let val = knownVal;
-                                if (typeof val !== 'number') {{
-                                    const raw = cell.textContent.replace(/[^0-9]/g, '');
-                                    val = parseInt(raw, 10) || 0;
-                                }}
-                                const span = document.createElement('span');
-                                span.innerText = val;
-                                span.className = 'stat-badge ' + (val > 0 ? type : 'badge-dim');
-                                cell.innerHTML = '';
-                                cell.appendChild(span);
-                                if (!still && typeof fromVal === 'number' && fromVal > val) drain(span, fromVal, val, type);
-                            }};
-
-                            wrap(cells[1], 'badge-new', known && known[0], before && before[0]);
-                            wrap(cells[2], 'badge-lrn', known && known[1], before && before[1]);
-                            wrap(cells[3], 'badge-due', known && known[2], before && before[2]);
-
-                            if (!showRatio) continue;
-
-                            // No cards due or done: still gets its (empty) cell, or the gear would sit in the ring's column
-                            const stats = fullDeckStats[did] || {{}};
-
-                            const done = stats.done || 0;
-                            // Nothing left today by Anki's own counts (its limits included):
-                            // a full ring if cards were done, no ring if none were.
-                            const clear = !!known && !(known[0] + known[1] + known[2]);
-                            const n = clear ? 0 : stats.n || 0;
-                            const l = clear ? 0 : stats.l || 0;
-                            const d = clear ? 0 : stats.d || 0;
-                            const total = n + l + d + done;
-                            
-                            let ringTd = row.querySelector('.heatmap-ring-cell');
-                            if (!ringTd) {{
-                                ringTd = document.createElement('td');
-                                ringTd.className = 'heatmap-ring-cell';
-                                row.insertBefore(ringTd, row.lastElementChild);
-                            }}
-                            
-                            const RING = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"';
-                            const ringSvg = (n, l, d, done) => {{
-                                if (total <= 0) return '<svg class="activity-ring-svg" viewBox="0 0 36 36"></svg>';    // keeps the row's height
-                                const n_pct = (n / total) * 100;
-                                const l_pct = (l / total) * 100;
-                                const d_pct = (d / total) * 100;
-                                const done_pct = (done / total) * 100;
-
-                                const off_n = done_pct;
-                                const off_l = done_pct + n_pct;
-                                const off_d = done_pct + n_pct + l_pct;
-
-                                let paths = `<path class="ring-bg" ${{RING}} />`;
-                                if (done > 0) paths += `<path class="ring-seg" stroke="#2ecc71" stroke-dasharray="${{done_pct}}, 100" ${{RING}} />`;
-                                if (n > 0) paths += `<path class="ring-seg" stroke="{pill_new}" stroke-dasharray="${{n_pct}}, 100" stroke-dashoffset="-${{off_n}}" ${{RING}} />`;
-                                if (l > 0) paths += `<path class="ring-seg" stroke="{pill_learn}" stroke-dasharray="${{l_pct}}, 100" stroke-dashoffset="-${{off_l}}" ${{RING}} />`;
-                                if (d > 0) paths += `<path class="ring-seg" stroke="{pill_due}" stroke-dasharray="${{d_pct}}, 100" stroke-dashoffset="-${{off_d}}" ${{RING}} />`;
-
-                                // Add checkmark when all reviews are complete
-                                if (done >= total - 1e-6) {{
-                                    paths += `<path class="ring-checkmark" d="M12 18.5 l 4 4 l 8.5 -8.5" transform="rotate(90 18 18)" />`;
-                                }}
-                                return `<svg class="activity-ring-svg" viewBox="0 0 36 36">${{paths}}</svg>`;
-                            }};
-                            if (ringTd.dataset.hmRing !== '1') ringTd.innerHTML = ringSvg(n, l, d, done);
-
-                            // Back from studying this deck: the ring fills from where it was at
-                            // the last deck list (its counts then) to where it is now.
-                            if (!still && total > 0 && before && known) {{
-                                const from = [n + before[0] - known[0], l + before[1] - known[1], d + before[2] - known[2]]
-                                    .map((v) => Math.max(0, v));
-                                const doneFrom = Math.max(0, total - from[0] - from[1] - from[2]);
-                                if (doneFrom < done) {{
-                                    ringTd.innerHTML = ringSvg(from[0], from[1], from[2], doneFrom);
-                                    let t0 = null;
-                                    const grow = (now) => {{
-                                        if (t0 === null) t0 = now;
-                                        const p = Math.max(0, Math.min(1, (now - t0) / 650));
-                                        const e = 1 - Math.pow(1 - p, 3), at = (a, b) => a + (b - a) * e;
-                                        ringTd.innerHTML = ringSvg(at(from[0], n), at(from[1], l), at(from[2], d), at(doneFrom, done));
-                                        if (p < 1) requestAnimationFrame(grow);
-                                    }};
-                                    (window.hmWhenShown || ((f) => f()))(() => requestAnimationFrame(grow));
-                                }}
-                            }}
-                        }}
-                        }};
-                        window.hmFillRows = (rowList) => fillRowList(rowList, false);
-                        const alreadyEnhanced = table.dataset.hmEnhanced === '1';
-                        table.dataset.hmEnhanced = '1';
-                        fillRowList(Array.prototype.slice.call(rows, 1), !alreadyEnhanced);
-                    }}
+                    {deck_enhance_js};
 
                     function cleanStats() {{
                         const ov = document.getElementById('overview');
@@ -12956,7 +12972,9 @@ def _calm_bars(web_content, context):
                 _calm_fallback.discard(screen)
                 return
             hoisted_css, body = calm_home.hoist_heatmap_style(web_content.body)
-            if not is_overview:
+            if is_overview:
+                body = calm_home.strip_overview_dup_styles(body)
+            else:
                 body = calm_home.pre_wrap_deck_browser(body, cfg=cfg)
             web_content.head += hoisted_css + calm_home.early_css(overview=is_overview)
             web_content.body = calm_home.early_body_js(cfg, greet=not is_overview) + body
