@@ -240,6 +240,13 @@ class StartedBar(QWidget):
         p.end()
 
 
+_ROLE_LINK = int(Qt.ItemDataRole.UserRole) or 0x0100
+_ROLE_WHERE = _ROLE_LINK + 1
+_ROLE_INDENT = _ROLE_LINK + 2
+_ROLE_TREE = _ROLE_LINK + 3
+_CHEVRON_W = 18
+
+
 class _LinkRow(QStyledItemDelegate):
     """A deck or tag in the list: its last part, with where it is in gray after it."""
 
@@ -248,19 +255,22 @@ class _LinkRow(QStyledItemDelegate):
         self.pal = pal
 
     def sizeHint(self, _o, i) -> QSize:
-        return QSize(100, 24 if i.data(Qt.ItemDataRole.UserRole) else 26)
+        return QSize(100, 24 if i.data(_ROLE_LINK) else 26)
 
     def paint(self, p, o, i) -> None:
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r, f = o.rect.adjusted(8, 0, -8, 0), o.font
         left = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        text, link = i.data(), i.data(Qt.ItemDataRole.UserRole)
+        text, link, tree = i.data(), i.data(_ROLE_LINK), i.data(_ROLE_TREE)
         if not link:            # a heading, or the line at the end
             f.setPixelSize(11)
             p.setFont(f)
             p.setPen(QColor(self.pal["sub"]))
             p.drawText(r, left, text)
+            if tree and tree.get("kind") in ("decks_hdr", "tags_hdr") and tree.get("action"):
+                p.setPen(QColor(self.pal["accent"]))
+                p.drawText(r, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), tree["action"])
             p.restore()
             return
         on = o.state & QStyle.StateFlag.State_Selected
@@ -268,14 +278,42 @@ class _LinkRow(QStyledItemDelegate):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(self.pal["accent_soft" if on else "hover"]))
             p.drawRoundedRect(QRectF(o.rect), 6, 6)
-        r.adjust(i.data(Qt.ItemDataRole.UserRole + 2) or 0, 0, 0, 0)
+        r.adjust(i.data(_ROLE_INDENT) or 0, 0, 0, 0)
+        if tree and tree.get("kind") in ("deck", "tag"):
+            if tree.get("parent"):
+                cx = r.left() + _CHEVRON_W / 2 - 1
+                cy = r.center().y()
+                path = QPainterPath()
+                if tree.get("collapsed"):
+                    path.moveTo(cx - 2, cy - 3.5)
+                    path.lineTo(cx + 2.5, cy)
+                    path.lineTo(cx - 2, cy + 3.5)
+                else:
+                    path.moveTo(cx - 3.5, cy - 2)
+                    path.lineTo(cx, cy + 2.5)
+                    path.lineTo(cx + 3.5, cy - 2)
+                p.setPen(QPen(QColor(self.pal["sub"]), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
+            r.adjust(_CHEVRON_W, 0, 0, 0)
+        if tree and tree.get("parent") and tree.get("collapsed") and tree.get("count"):
+            badge = num(tree["count"])
+            bf = p.font()
+            bf.setPixelSize(11)
+            p.setFont(bf)
+            bfm = p.fontMetrics()
+            bw = bfm.horizontalAdvance(badge) + 8
+            br = QRectF(r.right() - bw, r.top(), bw, r.height())
+            p.setPen(QColor(self.pal["sub"]))
+            p.drawText(br, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), badge)
+            r.setRight(r.right() - bw)
         f.setPixelSize(13)
         p.setFont(f)
         p.setPen(QColor(self.pal["text"]))
         fm = p.fontMetrics()
         p.drawText(r, left, fm.elidedText(text, Qt.TextElideMode.ElideRight, r.width()))
         r.setLeft(r.left() + fm.horizontalAdvance(text) + 10)
-        where = i.data(Qt.ItemDataRole.UserRole + 1)
+        where = i.data(_ROLE_WHERE)
         if where and r.width() > 30:
             f.setPixelSize(11)
             p.setFont(f)
@@ -287,12 +325,29 @@ class _LinkRow(QStyledItemDelegate):
 class LinkPopup(QFrame):
     """Find the deck or tag an exam is about. picked gets the link, or None to remove it."""
 
-    def __init__(self, parent, choices: tuple, linked: bool, pal: dict, night: bool):
+    def __init__(self, parent, choices: tuple, linked: bool, pal: dict, night: bool,
+                 current=None, collapsed_decks=None, collapsed_tags=None, all_decks: bool = False):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.picked = lambda link: None
         self.decks, self.tags = choices
         self._deck_names = [n for _d, n in self.decks]
+        self._all_decks = all_decks
+        self._deck_counts = exam_plan.tree_descendant_counts(self._deck_names)
+        self._parents = set(self._deck_counts)
+        self._collapsed = collapsed_decks if collapsed_decks is not None else set(self._parents)
+        self._collapsed.intersection_update(self._parents)
+        self._tag_counts = exam_plan.tree_descendant_counts(self.tags)
+        self._tag_parents = set(self._tag_counts)
+        self._collapsed_tags = collapsed_tags if collapsed_tags is not None else set(self._tag_parents)
+        self._collapsed_tags.intersection_update(self._tag_parents)
+        self._swallow_release = False
+        if isinstance(current, dict) and current.get("deck") is not None:
+            cur_name = next((n for did, n in self.decks if did == current["deck"]), None)
+            if cur_name:
+                self._collapsed.difference_update(exam_plan.tree_ancestors(cur_name))
+        elif isinstance(current, dict) and "tag" in current:
+            self._collapsed_tags.difference_update(exam_plan.tree_ancestors(current["tag"]))
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 8, 14, 20)         # room for the shadow
         card = QFrame(self)
@@ -310,17 +365,19 @@ class LinkPopup(QFrame):
         v.setSpacing(6)
         self.find = QLineEdit()
         self.find.setObjectName("hmSearch")
-        self.find.setPlaceholderText(tx("Find a deck or tag"))
+        self.find.setPlaceholderText(tx("Switch deck") if not self.tags else tx("Find a deck or tag"))
         self.find.setAttribute(Qt.WidgetAttribute.WA_MacShowFocusRect, False)
         self.find.setClearButtonEnabled(True)
         self.find.installEventFilter(self)
         self.list = QListWidget()
         self.list.setItemDelegate(_LinkRow(self.list, pal))
         self.list.setMouseTracking(True)
+        self.list.viewport().setMouseTracking(True)
         self.list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.list.itemClicked.connect(self._choose)
+        self.list.viewport().installEventFilter(self)
         v.addWidget(self.find)
         v.addWidget(self.list, 1)
         if linked:
@@ -330,67 +387,174 @@ class LinkPopup(QFrame):
             gone.clicked.connect(lambda: self._done(None))
             v.addWidget(gone, 0, Qt.AlignmentFlag.AlignLeft)
         self.find.textChanged.connect(self.fill)
-        self.fill("")
+        self.fill("", select_link=current)
+        if current is not None and self.list.currentItem() is not None:
+            self.list.scrollToItem(self.list.currentItem(), QAbstractItemView.ScrollHint.PositionAtCenter)
 
-    def _add(self, text: str, link=None, where: str = "", indent: int = 0) -> None:
+    def _add(self, text: str, link=None, where: str = "", indent: int = 0, tree=None) -> None:
         it = QListWidgetItem(text)
         if link is None:
             it.setFlags(Qt.ItemFlag.NoItemFlags)
-        it.setData(Qt.ItemDataRole.UserRole, link)
-        it.setData(Qt.ItemDataRole.UserRole + 1, where)
-        it.setData(Qt.ItemDataRole.UserRole + 2, indent)
+        it.setData(_ROLE_LINK, link)
+        it.setData(_ROLE_WHERE, where)
+        it.setData(_ROLE_INDENT, indent)
+        it.setData(_ROLE_TREE, tree)
         if link:
             it.setToolTip((where + " › " if where else "") + text)
         self.list.addItem(it)
 
-    def fill(self, text: str) -> None:
+    def fill(self, text: str, keep_scroll: int | None = None, select_name: str | None = None,
+             select_kind: str | None = None, select_link=None) -> None:
         self.list.clear()
         q = text.strip()
         parts = lambda n: (n.rsplit("::", 1)[-1], " › ".join(n.split("::")[:-1]))
+        all_shown = self._all_decks and (not q or all(w in tx("All decks").lower() for w in q.lower().split()))
+        if all_shown:
+            self._add(tx("All decks"), {"deck": None})
         if q:
             decks = exam_plan.find(self._deck_names, q, LINKS_MAX)
             tags = exam_plan.find(self.tags, q, LINKS_MAX)
-        else:           # every deck as a tree, and the top tags
-            decks = range(len(self.decks))
-            tags = [i for i, t in enumerate(self.tags) if "::" not in t][:LINKS_MAX]
-        if decks:
-            self._add(tx("Decks"))
-        for i in decks:
-            did, n = self.decks[i]
-            leaf, where = parts(n)
-            self._add(leaf, {"deck": did}, where if q else "", 0 if q else 14 * n.count("::"))
-        if tags:
-            self._add(tx("Tags"))
-        for i in tags:
-            leaf, where = parts(self.tags[i])
-            self._add(leaf, {"tag": self.tags[i]}, where)
-        if q and not decks and not tags:
-            self._add(tx("Nothing found"))
-        elif self.tags and not q:
-            self._add(tx("Type to find more tags"))
-        elif len(tags) == LINKS_MAX:
-            self._add(tx("Keep typing to narrow this down"))
-        if q:
+            has_decks = bool(decks)
+            if decks:
+                self._add(tx("Decks"))
+            for i in decks:
+                did, n = self.decks[i]
+                leaf, where = parts(n)
+                self._add(leaf, {"deck": did}, where)
+            if tags:
+                self._add(tx("Tags"))
+            for i in tags:
+                leaf, where = parts(self.tags[i])
+                self._add(leaf, {"tag": self.tags[i]}, where)
+            if not all_shown and not has_decks and not tags:
+                self._add(tx("Nothing found"))
+            elif len(tags) == LINKS_MAX:
+                self._add(tx("Keep typing to narrow this down"))
+        else:           # every deck as a tree, and tags as a tree
+            shown_decks = exam_plan.visible_decks(self.decks, self._collapsed)
+            if shown_decks:
+                if self._parents:
+                    action = tx("Expand all") if self._collapsed else tx("Collapse all")
+                    self._add(tx("Decks"), tree={"kind": "decks_hdr", "action": action})
+                else:
+                    self._add(tx("Decks"))
+                for did, n in shown_decks:
+                    leaf, where = parts(n)
+                    tree = {"kind": "deck", "name": n, "parent": n in self._parents, "collapsed": n in self._collapsed, "count": self._deck_counts.get(n, 0)} if self._parents else None
+                    self._add(leaf, {"deck": did}, "", 14 * n.count("::") if self._parents else 0, tree=tree)
+            shown_tags = exam_plan.visible_tags(self.tags, self._collapsed_tags)[:LINKS_MAX] if self.tags else []
+            if shown_tags:
+                if self._tag_parents:
+                    t_action = tx("Expand all") if self._collapsed_tags else tx("Collapse all")
+                    self._add(tx("Tags"), tree={"kind": "tags_hdr", "action": t_action})
+                else:
+                    self._add(tx("Tags"))
+                for t in shown_tags:
+                    leaf, where = parts(t)
+                    tree = {"kind": "tag", "name": t, "parent": t in self._tag_parents, "collapsed": t in self._collapsed_tags, "count": self._tag_counts.get(t, 0)} if self._tag_parents else None
+                    self._add(leaf, {"tag": t}, "", 14 * t.count("::") if self._tag_parents else 0, tree=tree)
+            if len(shown_tags) == LINKS_MAX:
+                self._add(tx("Keep typing to narrow this down"))
+            elif self.tags and not q and len(shown_tags) < len(self.tags):
+                self._add(tx("Type to find more tags"))
+        if select_name:
+            for i in range(self.list.count()):
+                t = self.list.item(i).data(_ROLE_TREE)
+                if t and t.get("name") == select_name and (select_kind is None or t.get("kind") == select_kind):
+                    self.list.setCurrentRow(i)
+                    break
+        elif select_link is not None:
+            for i in range(self.list.count()):
+                if self.list.item(i).data(_ROLE_LINK) == select_link:
+                    self.list.setCurrentRow(i)
+                    break
+        elif q:
             self._step(1)
-        self.list.scrollToTop()
+        if keep_scroll is not None:
+            sb = self.list.verticalScrollBar()
+            sb.setValue(min(keep_scroll, sb.maximum()))
+        else:
+            self.list.scrollToTop()
+
+    def _toggle(self, kind: str, name: str) -> None:
+        coll = self._collapsed_tags if kind == "tag" else self._collapsed
+        if name in coll:
+            coll.discard(name)
+        else:
+            coll.add(name)
+        scroll = self.list.verticalScrollBar().value()
+        self.fill(self.find.text(), keep_scroll=scroll, select_name=name, select_kind=kind)
+
+    def _toggle_all(self, kind: str) -> None:
+        coll, parents = (self._collapsed_tags, self._tag_parents) if kind == "tag" else (self._collapsed, self._parents)
+        if coll:
+            coll.clear()
+        else:
+            coll.update(parents)
+        scroll = self.list.verticalScrollBar().value()
+        self.fill(self.find.text(), keep_scroll=scroll)
+
+    def _hit_tree_action(self, it, pos):
+        tree = it.data(_ROLE_TREE)
+        if not tree:
+            return None
+        rect = self.list.visualItemRect(it)
+        kind = tree.get("kind")
+        if kind in ("decks_hdr", "tags_hdr") and tree.get("action"):
+            aw = max(80, self.list.fontMetrics().horizontalAdvance(tree["action"]) + 16)
+            if pos.x() >= rect.right() - aw:
+                return ("toggle_all", "tag" if kind == "tags_hdr" else "deck")
+        elif kind in ("deck", "tag") and tree.get("parent"):
+            indent = it.data(_ROLE_INDENT) or 0
+            if pos.x() < rect.left() + 8 + indent + _CHEVRON_W + 2:
+                return ("toggle", (kind, tree["name"]))
+        return None
 
     def _step(self, by: int) -> None:
         i = self.list.currentRow() + by
         while 0 <= i < self.list.count():
-            if self.list.item(i).data(Qt.ItemDataRole.UserRole):
+            if self.list.item(i).data(_ROLE_LINK):
                 self.list.setCurrentRow(i)
                 return
             i += by
 
     def _choose(self, it) -> None:
-        if it is not None and it.data(Qt.ItemDataRole.UserRole):
-            self._done(it.data(Qt.ItemDataRole.UserRole))
+        if it is not None and it.data(_ROLE_LINK):
+            self._done(it.data(_ROLE_LINK))
 
     def _done(self, link) -> None:
         self.close()
         self.picked(link)
 
     def eventFilter(self, w, e) -> bool:
+        if w is self.list.viewport():
+            et = e.type()
+            if et == QEvent.Type.MouseMove:
+                pos = e.position().toPoint() if hasattr(e, "position") else e.pos()
+                it = self.list.itemAt(pos)
+                act = self._hit_tree_action(it, pos) if it is not None else None
+                if act is not None:
+                    self.list.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+                else:
+                    self.list.viewport().unsetCursor()
+                return False
+            if et in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick) and e.button() == Qt.MouseButton.LeftButton:
+                pos = e.position().toPoint() if hasattr(e, "position") else e.pos()
+                it = self.list.itemAt(pos)
+                act = self._hit_tree_action(it, pos) if it is not None else None
+                if act is not None:
+                    self._swallow_release = True
+                    if act[0] == "toggle_all":
+                        self._toggle_all(act[1])
+                    else:
+                        self._toggle(act[1][0], act[1][1])
+                    return True
+                self._swallow_release = False
+            elif et == QEvent.Type.MouseButtonRelease and e.button() == Qt.MouseButton.LeftButton:
+                if self._swallow_release:
+                    self._swallow_release = False
+                    return True
+            return False
         if e.type() == QEvent.Type.KeyPress:
             k = e.key()
             if k in (Qt.Key.Key_Down, Qt.Key.Key_Up):
@@ -402,6 +566,29 @@ class LinkPopup(QFrame):
             if k == Qt.Key.Key_Escape:
                 self.close()
                 return True
+            if k in (Qt.Key.Key_Right, Qt.Key.Key_Left) and not self.find.text().strip():
+                cur = self.list.currentItem()
+                tree = cur.data(_ROLE_TREE) if cur is not None else None
+                if tree and tree.get("kind") in ("deck", "tag"):
+                    kind, name = tree["kind"], tree["name"]
+                    if k == Qt.Key.Key_Right:
+                        if tree.get("parent") and tree.get("collapsed"):
+                            self._toggle(kind, name)
+                            return True
+                        if tree.get("parent") and not tree.get("collapsed"):
+                            self._step(1)
+                            return True
+                    if k == Qt.Key.Key_Left:
+                        if tree.get("parent") and not tree.get("collapsed"):
+                            self._toggle(kind, name)
+                            return True
+                        for anc in exam_plan.tree_ancestors(name):
+                            for i in range(self.list.count()):
+                                t = self.list.item(i).data(_ROLE_TREE)
+                                if t and t.get("kind") == kind and t.get("name") == anc:
+                                    self.list.setCurrentRow(i)
+                                    self.list.scrollToItem(self.list.item(i))
+                                    return True
         return super().eventFilter(w, e)
 
     def open_under(self, w, width: int) -> None:
@@ -411,6 +598,18 @@ class LinkPopup(QFrame):
         if scr is not None:
             if p.y() + self.height() > scr.bottom():
                 p.setY(max(scr.top(), w.mapToGlobal(QPoint(0, 0)).y() - self.height() + 16))
+            p.setX(max(scr.left(), min(p.x(), scr.right() - self.width())))
+        self.move(p)
+        self.show()
+        self.find.setFocus()
+
+    def open_at(self, pos, width: int = 300) -> None:
+        self.setFixedSize(width + 28, 360)
+        p = QPoint(pos.x() - self.width() // 2, pos.y() + 8)
+        scr = self.parent().screen().availableGeometry() if self.parent() and self.parent().screen() else None
+        if scr is not None:
+            if p.y() + self.height() > scr.bottom():
+                p.setY(max(scr.top(), pos.y() - self.height() - 8))
             p.setX(max(scr.left(), min(p.x(), scr.right() - self.width())))
         self.move(p)
         self.show()
@@ -636,6 +835,7 @@ class ExamWindow(QDialog):
         self.rows, self._due_n = [], None
         self.col = self._collection()
         self._known, self._recalls, self._choices = {}, {}, None      # linked decks and tags: their numbers
+        self._collapsed_decks, self._collapsed_tags = None, None
         self.see = None         # (cards, the list's name): open them once this window has saved
         name = lang.long_day(self.day, abs((self.day - today).days) > 300)
         self.setWindowTitle(name)
@@ -893,7 +1093,10 @@ class ExamWindow(QDialog):
     def _pick_link(self, row: dict) -> None:
         if self._choices is None:
             self._choices = exam_plan.choices(self.col)
-        pop = LinkPopup(self, self._choices, self._link(row) is not None, self.pal, self.night)
+        cur = self._link(row)
+        pop = LinkPopup(self, self._choices, cur is not None, self.pal, self.night,
+                        current=cur, collapsed_decks=self._collapsed_decks, collapsed_tags=self._collapsed_tags)
+        self._collapsed_decks, self._collapsed_tags = pop._collapsed, pop._collapsed_tags
         pop.picked = lambda link: self.set_link(row, link)
         self._pop = pop
         pop.open_under(row["line"], row["w"].width())

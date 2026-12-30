@@ -236,3 +236,52 @@ def find(names: list, text: str, most: int) -> list:
             leaf = low.rsplit("::", 1)[-1]
             out.append((not all(w in leaf for w in words), low.count("::"), i))
     return [i for *_k, i in sorted(out)[:most]]
+
+
+def tree_ancestors(name: str) -> list[str]:
+    """All ancestor names of a `::`-delimited deck or tag path, nearest parent first."""
+    out = []
+    while "::" in name:
+        name = name.rsplit("::", 1)[0]
+        out.append(name)
+    return out
+
+
+def deck_ancestors(name: str) -> list[str]:
+    """All ancestor deck names of `name`, nearest parent first."""
+    return tree_ancestors(name)
+
+
+def tree_descendant_counts(names: list[str]) -> dict[str, int]:
+    """Count of descendants in `names` under each ancestor also present in `names`."""
+    present = set(names)
+    counts: dict[str, int] = {}
+    for n in names:
+        for anc in tree_ancestors(n):
+            if anc in present:
+                counts[anc] = counts.get(anc, 0) + 1
+    return counts
+
+
+def tree_parents(names: list[str]) -> set[str]:
+    """Names in `names` that have at least one descendant in `names`."""
+    return set(tree_descendant_counts(names))
+
+
+def deck_parents(decks: list) -> set[str]:
+    """Deck names in `decks` that have at least one descendant in `decks`."""
+    return tree_parents([n for _did, n in decks])
+
+
+def visible_decks(decks: list, collapsed: set[str]) -> list:
+    """Decks in `decks` not hidden under any ancestor in `collapsed`."""
+    if not collapsed:
+        return list(decks)
+    return [(did, n) for did, n in decks if not any(anc in collapsed for anc in tree_ancestors(n))]
+
+
+def visible_tags(tags: list[str], collapsed: set[str]) -> list[str]:
+    """Tags in `tags` not hidden under any ancestor in `collapsed`."""
+    if not collapsed:
+        return list(tags)
+    return [t for t in tags if not any(anc in collapsed for anc in tree_ancestors(t))]

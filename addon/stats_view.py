@@ -42,10 +42,12 @@ from . import estimator as E
 
 # The range buttons. "custom" has no button: the date pill beside them is always there, and
 # picking a date in it makes the range custom. "week" (7 days) is gone too; its code stays.
-RANGES = {"month": tx("30 days"), "quarter": tx("3 months"), "year": tx("Year"), "all": tx("All time")}
+RANGES = {"month": tx("30 days"), "quarter": tx("3 months"), "year": tx("Year"), "all": tx("All time"), "active": tx("Active Range")}
 TAIL_DAYS = {"week": 7, "month": 7, "quarter": 28, "year": 28, "all": 90}     # the "last …" under the totals
                                             # (7 days compares with the week before instead)
 CUSTOM_DEFAULT_DAYS = 60                    # Custom before you've picked a date: the last 60 days
+ZOOM_MIN_SPAN = 7                           # bars narrower than a week expand to daily context on zoom
+ZOOM_TARGET_DAYS = 14                       # target daily window when expanding a narrow bar
 MATURE = 21
 TOPICS_SHOWN = 7
 HARD_SHOWN = 8                              # Forgot most: shown at first
@@ -124,8 +126,42 @@ def _custom_step(days: int) -> int:
     return 1 if days <= 45 else 2 if days <= 120 else 7 if days <= 400 else 0
 
 
+def _zoom_bounds(start: datetime.date, end: datetime.date, lo: datetime.date | None,
+                 hi: datetime.date | None, today: datetime.date) -> tuple[datetime.date, datetime.date]:
+    """Target [start, end] for zooming into a bar: keep week+ bars exact; expand narrower bars
+    (e.g. 2-day bars or clipped edge bars) to ZOOM_TARGET_DAYS daily columns within [lo, hi]."""
+    if start > end:
+        start, end = end, start
+    start, end = min(start, today), min(end, today)
+    span = (end - start).days + 1
+    if span >= ZOOM_MIN_SPAN:
+        return start, end
+    bound_hi = max(end, min(hi, today) if hi is not None else today)
+    bound_lo = min(lo, start) if lo is not None else None
+    pad = ZOOM_TARGET_DAYS - span
+    before = pad // 2
+    after = pad - before
+    z_start = start - datetime.timedelta(days=before)
+    z_end = end + datetime.timedelta(days=after)
+    if z_end > bound_hi:
+        shift = (z_end - bound_hi).days
+        z_end = bound_hi
+        z_start -= datetime.timedelta(days=shift)
+    if bound_lo is not None and z_start < bound_lo:
+        shift = (bound_lo - z_start).days
+        z_start = bound_lo
+        z_end = min(bound_hi, z_end + datetime.timedelta(days=shift))
+    return z_start, z_end
+
+
+def _zoom_out_label(prev_rng: str | None) -> str:
+    """Button/menu label when zoomed in, naming the view zoom-out returns to."""
+    name = RANGES.get(prev_rng) or (tx("Custom") if prev_rng == "custom" else None)
+    return tx("Back to {name}", name=name) if name else tx("Zoom out")
+
+
 def _tail_days(rng: str, span: int) -> int:
-    if rng == "custom":
+    if rng in ("custom", "active"):
         return 7 if span <= 45 else 28 if span <= 400 else 90
     return TAIL_DAYS[rng]
 
@@ -133,7 +169,7 @@ def _tail_days(rng: str, span: int) -> int:
 def _step(rng: str, today: datetime.date, first: datetime.date) -> int:
     """Days per bar: daily for 7 and 30 days, every 2 days for 3 months, weekly for a year;
     0 = calendar months for all time. Custom: by its length (first = its start)."""
-    if rng == "custom":
+    if rng in ("custom", "active"):
         return _custom_step((today - first).days + 1)
     return {"week": 1, "month": 1, "quarter": 2, "year": 7}.get(rng, 0)
 
@@ -152,7 +188,7 @@ def _buckets(rng: str, today: datetime.date, first: datetime.date) -> tuple:
     step = _step(rng, today, first)
     out = []
     if step:
-        if rng == "custom":
+        if rng in ("custom", "active"):
             count = -(-((today - first).days + 1) // step)
         else:
             count = {"week": 7, "month": 30, "quarter": 46, "year": 52}[rng]
@@ -160,7 +196,7 @@ def _buckets(rng: str, today: datetime.date, first: datetime.date) -> tuple:
         for k in range(count - 1, -1, -1):
             e = today - datetime.timedelta(days=step * k)
             s = e - datetime.timedelta(days=step - 1)
-            if rng == "custom":
+            if rng in ("custom", "active"):
                 s = max(s, first)
             if count <= 7 and step == 1:          # 7 days: each bar its weekday
                 tick = lang.day_name(e, True)
@@ -235,9 +271,8 @@ def collect(rng: str, deck_ids, cfg: dict, m, path: str, ro: int, today_args=Non
     today_args = (day cutoff, focus-log index, away_is_lookup, reading_counts), for today's
     focus (the model's numbers stop at yesterday). Below, "today" is the range's last day:
     for a Custom range that ends earlier, answers after it are left out everywhere."""
-    today = (datetime.datetime.now() - datetime.timedelta(hours=ro)).date()
-    if rng == "custom":
-        today = custom_end(cfg, today)
+    now_day = (datetime.datetime.now() - datetime.timedelta(hours=ro)).date()
+    today = custom_end(cfg, now_day) if rng == "custom" else now_day
     exclude_new = bool(cfg.get("exclude_new_cards_from_retention", False))
     dsql = day_view._deck_sql(deck_ids)
     conn = E.connect(path)
@@ -253,7 +288,9 @@ def collect(rng: str, deck_ids, cfg: dict, m, path: str, ro: int, today_args=Non
         return {"empty": True, "rng": rng}
 
     day_of = lambda rid: datetime.date.fromtimestamp(rid / 1000 - ro * 3600)
-    first_day = day_of(min(r[0] for r in rows))
+    first_day = min(day_of(min(r[0] for r in rows)), now_day)
+    if rng == "active":
+        today = max(first_day, min(day_of(max(r[0] for r in rows)), now_day))
     B, step = _buckets(rng, today, custom_start(cfg, today) if rng == "custom" else first_day)
     nb = len(B)
     lo_day = B[0][0]
@@ -547,7 +584,8 @@ def collect(rng: str, deck_ids, cfg: dict, m, path: str, ro: int, today_args=Non
                   "prev": {"n": prev["n"], "ret": prev["rp"] / prev["rn"] if prev["rn"] else None,
                            "focus": _focus(prev_x)} if week else None,
                   "focus_lo": lo, "focus_hi": hi},
-        "buckets": [{"name": B[k][2], "tick": B[k][3], "rev": kinds[k][0], "new": kinds[k][1], "bad": kinds[k][2],
+        "buckets": [{"name": B[k][2], "tick": B[k][3], "s": B[k][0].isoformat(), "e": B[k][1].isoformat(),
+                     "rev": kinds[k][0], "new": kinds[k][1], "bad": kinds[k][2],
                      "ret": ret_b[k][1] / ret_b[k][0] if ret_b[k][0] >= 20 else None,
                      "focus": _focus(focus_b[k]),
                      "spc": statistics.median(times_b[k]) / 1000 if times_b[k] else None,
@@ -559,12 +597,35 @@ def collect(rng: str, deck_ids, cfg: dict, m, path: str, ro: int, today_args=Non
     }
 
 
+def _span_card_ids(path: str, deck_ids, ro: int, start: datetime.date, end: datetime.date) -> list[int]:
+    """Distinct card IDs with a real review (type < 4) on rollover-adjusted days in [start, end]."""
+    if end < start:
+        return []
+    lo_ms = int((datetime.datetime(start.year, start.month, start.day).timestamp() + ro * 3600) * 1000)
+    end_next = end + datetime.timedelta(days=1)
+    hi_ms = int((datetime.datetime(end_next.year, end_next.month, end_next.day).timestamp() + ro * 3600) * 1000)
+    dsql = day_view._deck_sql(deck_ids)
+    conn = E.connect(path)
+    try:
+        return [int(r[0]) for r in conn.execute(
+            f"SELECT DISTINCT r.cid FROM revlog r JOIN cards c ON c.id = r.cid "
+            f"WHERE r.type < 4 AND r.id >= ? AND r.id < ?{dsql} ORDER BY r.cid",
+            (lo_ms, hi_ms),
+        ).fetchall()]
+    finally:
+        conn.close()
+
+
 # ──────────────────────────────────────────────────────────────
 # Page
 # ──────────────────────────────────────────────────────────────
 _JS = r"""
 var D = %DATA%, C = D.colors, B = D.buckets, N = B.length;
 var tip = document.getElementById('tip');
+var ctx = document.getElementById('ctx');
+function closeCtx() { if (ctx) { ctx.style.display = 'none'; ctx.setAttribute('aria-hidden', 'true'); } }
+function ctxOpen() { return !!(ctx && ctx.style.display === 'block'); }
+var cancelDrag = null;
 function showTip(e, h) { tip.innerHTML = h; tip.style.display = 'block';
   var w = tip.offsetWidth, ht = tip.offsetHeight, x = e.clientX + 14, y = e.clientY + 14;
   if (x + w > innerWidth - 8) x = e.clientX - w - 14; if (y + ht > innerHeight - 8) y = e.clientY - ht - 14;
@@ -597,6 +658,9 @@ function nice(lo, hi, steps, most) {    // at most `most` (3) gridlines inside [
 // ---- each day / week / month
 (function () {
   var VW = 840, L = 46, R = 8, PW = VW - L - R, bw = PW / N, x = function (i) { return L + i * bw; };
+  var barDays = function (b) {
+    return Math.round((new Date(b.e + 'T00:00:00Z') - new Date(b.s + 'T00:00:00Z')) / 86400000) + 1;
+  };
   var s = '', y0 = 4;
   // what you were adding: every topic with a real share of new cards, packed into lanes
   var tot = B.map(function (b) { return b.nw; });        // all new cards, tagged or not
@@ -673,24 +737,113 @@ function nice(lo, hi, steps, most) {    // at most `most` (3) gridlines inside [
   B.forEach(function (b, i) { if (b.tick) s += tick(x(i), y0 - 4, b.tick, VW - R, bw); });
   var H = y0;
   s += '<line id="xh" y1="' + RB + '" y2="' + (H - 14) + '" class="xh" style="display:none"/>';
+  s += '<rect id="brush" y="' + RB + '" height="' + (H - 12 - RB) + '" rx="3" class="brush" style="display:none;pointer-events:none"/>';
   B.forEach(function (b, i) { s += '<rect x="' + x(i) + '" y="' + RB + '" width="' + bw + '" height="' + (H - 12 - RB) + '" fill="transparent" data-i="' + i + '"/>'; });
   var svg = document.getElementById('buckets');
   svg.setAttribute('viewBox', '0 0 ' + VW + ' ' + H); svg.innerHTML = s;
   var xh = svg.querySelector('#xh');
+  var brush = svg.querySelector('#brush'), dragStart = -1, dragCur = -1, dragging = false;
+  cancelDrag = function () { if (dragStart < 0) return false; var was = dragging; dragStart = -1; dragCur = -1; dragging = false; brush.style.display = 'none'; if (was) hideTip(); return was; };
   hover(svg, '[data-run]', function (el, e) {
     var r = runs[+el.dataset.run];
     showTip(e, '<b>' + r.t.label + '</b>' + (r.t.sub ? ' · ' + r.t.sub : '') + '<br>' + B[r.start].name.split(' – ')[0] +
       ' – ' + (B[r.end].name.split(' – ')[1] || B[r.end].name) + '<br>' + TX("{n} new cards").replace('{n}', f0(r.n)));
   });
   hover(svg, 'rect[data-i]', function (el, e) {
+    if (ctxOpen() || dragging) return;
     var i = +el.dataset.i, b = B[i], cx = x(i) + bw / 2;
     xh.setAttribute('x1', cx); xh.setAttribute('x2', cx); xh.style.display = '';
     var h = '<b>' + b.name + '</b><br>' + dot(C.reviews) + TX("Reviews") + ' ' + f0(b.rev) + '<br>' + dot(C.new) + TX("New &amp; learning") + ' ' +
       f0(b.new) + '<br>' + dot(C.forgot) + TX("Forgot|reviews on a day") + ' ' + f0(b.bad) + '<br>' + TX("Retention") + ' ' + pct(b.ret, 1);
     if (D.has_focus) h += ' · ' + TX("Focus") + ' ' + pct(b.focus);
     if (b.spc != null) h += '<br>' + TX("{n} s a card").replace('{n}', b.spc.toFixed(1).replace('.', __DP__)) + ' · ' + (b.hours < 1 ? TX("{n} min").replace('{n}', Math.round(b.hours * 60)) : TX("{n} h").replace('{n}', b.hours.toFixed(1)));
+    h += '<br><span style="opacity:.65">' + (b.s === b.e ? TX("Double-click for details · Right-click for options") : TX("Double-click to zoom · Right-click for options")) + '</span>';
     showTip(e, h);
   }, function () { xh.style.display = 'none'; });
+  svg.addEventListener('mousedown', function (e) {
+    if (e.button !== 0 || ctxOpen()) return;
+    var el = e.target.closest('rect[data-i]');
+    if (!el) return;
+    e.preventDefault();
+    dragStart = dragCur = +el.dataset.i;
+    dragging = false;
+  });
+  svg.addEventListener('mousemove', function (e) {
+    if (dragStart < 0) return;
+    var el = e.target.closest('rect[data-i]');
+    if (!el) return;
+    var i = +el.dataset.i;
+    if (i !== dragStart) dragging = true;
+    if (!dragging) return;
+    dragCur = i;
+    var a = Math.min(dragStart, dragCur), c = Math.max(dragStart, dragCur);
+    brush.setAttribute('x', x(a));
+    brush.setAttribute('width', (c - a + 1) * bw);
+    brush.style.display = '';
+    xh.style.display = 'none';
+    var spanName = B[a].name.split(' – ')[0] + ' – ' + (B[c].name.split(' – ')[1] || B[c].name);
+    showTip(e, '<b>' + spanName + '</b>');
+  });
+  window.addEventListener('mouseup', function () {
+    if (dragStart < 0) return;
+    var a = Math.min(dragStart, dragCur), c = Math.max(dragStart, dragCur), wasDrag = dragging;
+    dragStart = -1; dragCur = -1; dragging = false;
+    brush.style.display = 'none';
+    if (wasDrag && a !== c) {
+      hideTip(); closeCtx();
+      pycmd('stats:brush:' + B[a].s + ':' + B[c].e);
+    }
+  });
+  svg.addEventListener('dblclick', function (e) {
+    var el = e.target.closest('rect[data-i]');
+    if (!el) return;
+    hideTip(); closeCtx();
+    var b = B[+el.dataset.i];
+    if (b.s === b.e) pycmd('stats:day:' + b.s);
+    else pycmd('stats:zoom:' + b.s + ':' + b.e);
+  });
+  svg.addEventListener('contextmenu', function (e) {
+    var el = e.target.closest('rect[data-i]');
+    if (!el) return;
+    e.preventDefault(); hideTip(); xh.style.display = 'none';
+    var b = B[+el.dataset.i];
+    ctx.innerHTML = '';
+    var cap = document.createElement('div');
+    cap.className = 'ctx-cap';
+    cap.textContent = b.name;
+    ctx.appendChild(cap);
+    function addItem(label, cmd, disabled) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ctx-it';
+      btn.setAttribute('role', 'menuitem');
+      btn.textContent = label;
+      btn.disabled = !!disabled;
+      if (!disabled) {
+        btn.dataset.cmd = cmd;
+        btn.onclick = function () { closeCtx(); pycmd(cmd); };
+      }
+      ctx.appendChild(btn);
+    }
+    var isDay = b.s === b.e, isNarrow = !isDay && barDays(b) < 7;
+    if (isDay) addItem(TX("Open Daily Details"), 'stats:day:' + b.s);
+    else if (isNarrow) addItem(TX("Zoom to daily view"), 'stats:zoom:' + b.s + ':' + b.e);
+    else addItem(TX("Zoom to this period"), 'stats:zoom:' + b.s + ':' + b.e);
+    if (D.can_zoom_out) addItem(D.zoom_out_label || TX("Zoom out"), 'stats:zoom_out');
+    addItem(TX("Set as start date"), 'stats:from:' + b.s);
+    addItem(TX("Set as end date"), 'stats:to:' + b.e);
+    var sep = document.createElement('div');
+    sep.className = 'ctx-sep';
+    sep.setAttribute('role', 'separator');
+    ctx.appendChild(sep);
+    addItem(TX("Open reviewed cards in Browser"), 'stats:browse_span:' + b.s + ':' + b.e, (b.rev + b.new + b.bad) === 0);
+    if (isDay) addItem(TX("Edit day note"), 'stats:note:' + b.s);
+    ctx.style.display = 'block';
+    ctx.setAttribute('aria-hidden', 'false');
+    var w = ctx.offsetWidth, h = ctx.offsetHeight;
+    ctx.style.left = Math.max(8, Math.min(e.clientX, innerWidth - w - 8)) + 'px';
+    ctx.style.top = (e.clientY + h > innerHeight - 8 ? Math.max(8, e.clientY - h) : Math.max(8, e.clientY)) + 'px';
+  });
 })();
 
 // ---- when you study (weekday x hour, from the day's start): cards, or focus
@@ -805,9 +958,18 @@ function nice(lo, hi, steps, most) {    // at most `most` (3) gridlines inside [
   });
   var pts = function (f) { return G.map(function (g, i) { return x(i).toFixed(1) + ',' + y(f(g)).toFixed(1); }); };
   var area = function (fa, fb) { return 'M' + pts(fa).join('L') + 'L' + pts(fb).reverse().join('L') + 'Z'; };
-  s += '<path d="' + area(function (g) { return g.mature; }, function () { return 0; }) + '" fill="' + C.base + '"/>';
-  s += '<path d="' + area(tot, function (g) { return g.mature; }) + '" fill="' + C.base + '" fill-opacity=".38"/>';
-  s += '<path d="M' + pts(function (g) { return g.mature; }).join('L') + '" fill="none" stroke="' + C.page + '" stroke-width="2"/>';
+  if (N === 1) {
+    var g1 = G[0], t1 = tot(g1);
+    if (t1 > 0) {
+      var gw = Math.min(44, Math.max(12, bw * 0.15)), gbx = x(0) - gw / 2;
+      if (g1.mature > 0) s += '<rect x="' + gbx.toFixed(1) + '" y="' + y(g1.mature).toFixed(1) + '" width="' + gw.toFixed(1) + '" height="' + (top + PH - y(g1.mature)).toFixed(1) + '" rx="3" fill="' + C.base + '"/>';
+      if (g1.young + g1.learning > 0) s += '<rect x="' + gbx.toFixed(1) + '" y="' + y(t1).toFixed(1) + '" width="' + gw.toFixed(1) + '" height="' + Math.max(0, y(g1.mature) - y(t1)).toFixed(1) + '" rx="3" fill="' + C.base + '" fill-opacity=".38"/>';
+    }
+  } else {
+    s += '<path d="' + area(function (g) { return g.mature; }, function () { return 0; }) + '" fill="' + C.base + '"/>';
+    s += '<path d="' + area(tot, function (g) { return g.mature; }) + '" fill="' + C.base + '" fill-opacity=".38"/>';
+    s += '<path d="M' + pts(function (g) { return g.mature; }).join('L') + '" fill="none" stroke="' + C.page + '" stroke-width="2"/>';
+  }
   B.forEach(function (b, i) { if (b.tick) s += tick(L + i * bw, top + PH + 15, b.tick, VW - R, bw); });
   s += '<line id="xh2" y1="' + top + '" y2="' + (top + PH) + '" class="xh" style="display:none"/>';
   G.forEach(function (g, i) { s += '<rect x="' + (L + i * bw) + '" y="0" width="' + bw + '" height="' + (top + PH) + '" fill="transparent" data-i="' + i + '"/>'; });
@@ -931,7 +1093,24 @@ var memChip = function (v) {
 
 document.querySelectorAll('.head .seg button').forEach(function (b) { b.onclick = function () { pycmd('stats:range:' + b.dataset.r); }; });
 [['hm-from','from'],['hm-to','to']].forEach(function(p){var b=document.getElementById(p[0]);if(b)b.onclick=function(){pycmd('stats:pick:'+p[1])};});
-document.addEventListener('keydown', function (e) { if (e.key === 'Escape') pycmd('stats:close'); });
+var scBtn = document.getElementById('hm-scope'); if (scBtn) scBtn.onclick = function () { closeCtx(); pycmd('stats:pick:scope'); };
+var zoutBtn = document.getElementById('zout');
+if (zoutBtn) zoutBtn.onclick = function () { closeCtx(); pycmd('stats:zoom_out'); };
+document.addEventListener('mousedown', function (e) { if (ctxOpen() && !ctx.contains(e.target)) closeCtx(); });
+window.addEventListener('scroll', closeCtx, true);
+window.addEventListener('resize', closeCtx);
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') {
+    if (cancelDrag && cancelDrag()) return;
+    if (ctxOpen()) { closeCtx(); return; }
+    if (D.can_zoom_out) { pycmd('stats:zoom_out'); return; }
+    pycmd('stats:close');
+  } else if (D.can_zoom_out && (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowLeft'))) {
+    e.preventDefault();
+    closeCtx();
+    pycmd('stats:zoom_out');
+  }
+});
 """
 
 
@@ -950,7 +1129,10 @@ def _css(night: bool, cfg: dict, backdrop, glass) -> tuple:
            ".head h1{font-size:18px;font-weight:600;margin:0;flex:none}"
            ".head>svg,.head .seg,.head .dates{flex:none}"
            # the dates and deck give way first: cut short with … rather than wrapping
-           ".head>.was{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}"
+           ".head>.scope{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;"
+           f"min-width:0;max-width:260px;padding:3px 7px;border-radius:7px;font-size:11.5px;color:{ink['sub']}}}"
+           f".head>.scope:hover{{background:rgba({line},.08);color:{ink['fg']}}}"
+           ".sc-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sc-chev{flex:none;font-size:10px;opacity:.75}"
            f".seg{{display:flex;gap:2px;background:rgba({line},.07);border-radius:9px;padding:2px;margin-left:auto}}"
            f".seg button{{all:unset;cursor:pointer;font-size:12px;padding:3px 11px;border-radius:7px;color:{ink['sub']}}}"
            f".seg button:hover{{color:{ink['fg']}}}"
@@ -965,6 +1147,7 @@ def _css(night: bool, cfg: dict, backdrop, glass) -> tuple:
            f".seg button.on{{background:{base};color:{themes.readable_text(base)};box-shadow:0 1px 4px rgba(0,0,0,.2)}}"
            f".btn{{all:unset;cursor:pointer;font-size:12px;padding:4px 11px;border-radius:8px;"
            f"background:rgba({line},.07)}}.btn:hover{{background:rgba({line},.14)}}"
+           ".zout{font-size:11px;padding:2px 9px;font-weight:500;align-self:center}"
            ".stats{display:grid;padding:12px 4px}"
            f".stat{{padding:0 12px}}.stat+.stat{{border-left:1px solid rgba({line},.12)}}"
            f".cap{{font-size:9px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:{ink['sub']}}}"
@@ -1022,12 +1205,25 @@ def _css(night: bool, cfg: dict, backdrop, glass) -> tuple:
            "border-radius:6px;font-size:11px;line-height:1.5;pointer-events:none;z-index:9;"
            "box-shadow:0 4px 10px rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.1);max-width:260px}"
            "#tip b{font-weight:600}"
+           "#buckets rect[data-i]{cursor:pointer}"
+           "#buckets{user-select:none;-webkit-user-select:none}"
+           f".brush{{fill:{base};fill-opacity:.18;stroke:{base};stroke-opacity:.55;stroke-width:1}}"
+           f"#ctx{{position:fixed;display:none;z-index:20;background:{'#26272c' if night else '#ffffff'};"
+           f"border:1px solid rgba({line},.12);border-radius:10px;padding:4px;min-width:190px;"
+           f"box-shadow:0 8px 24px rgba(0,0,0,{'.35' if night else '.18'});" + lowpower.blur_css() + "}"
+           f".ctx-cap{{font-size:10px;font-weight:600;color:{ink['sub']};padding:5px 10px 4px;}}"
+           f".ctx-it{{all:unset;box-sizing:border-box;display:flex;align-items:center;width:100%;padding:6px 10px;"
+           f"border-radius:6px;font-size:12px;color:{ink['fg']};cursor:pointer;}}"
+           f".ctx-it:hover{{background:rgba({line},.09);}}"
+           ".ctx-it:disabled{opacity:.42;cursor:default;pointer-events:none;}"
+           f".ctx-sep{{height:1px;background:rgba({line},.1);margin:4px 6px;}}"
            # A phone (Anki on iOS through Kioku) or a slim window: the header wraps, totals go two
            # across, the paired panels stack, and the tables drop their widest columns (the
            # sparkline and time for topics, the topic for forgotten cards)
            "@media (max-width:600px){"
            "body{padding:10px 8px 14px}"
            ".head{flex-wrap:wrap;white-space:normal;row-gap:8px}.head .seg{margin-left:0}"
+           ".head>.scope{max-width:100%}"
            ".seg button{padding:3px 8px}"
            ".stats{grid-template-columns:repeat(2,minmax(0,1fr))!important;row-gap:12px}"
            ".stat{padding:0 10px}.stat+.stat{border-left:0}.big{font-size:19px}"
@@ -1041,13 +1237,15 @@ def _css(night: bool, cfg: dict, backdrop, glass) -> tuple:
 
 
 def shown_dates(rng: str, cfg: dict, lo: str = None, hi: str = None) -> tuple:
-    """(first day or None, last day, until now) the date pill shows for a range: the page's
-    own dates when known, else worked out (All time's first day needs the review log)."""
+    """(first day or None, last day or None, until now) the date pill shows for a range:
+    the page's own dates when known, else worked out (All time and Active Range need the review log)."""
     today = (datetime.datetime.now() - datetime.timedelta(hours=day_view._rollover())).date()
     if rng == "custom":
         return custom_start(cfg, today), custom_end(cfg, today), custom_until_now(cfg, today)
     if lo:
-        return datetime.date.fromisoformat(lo), datetime.date.fromisoformat(hi), True
+        return datetime.date.fromisoformat(lo), datetime.date.fromisoformat(hi), rng != "active"
+    if rng == "active":
+        return None, None, False
     if rng == "all":
         return None, today, True
     return _buckets(rng, today, today)[0][0][0], today, True
@@ -1063,7 +1261,8 @@ def _head(rng: str, sub: str, cfg: dict = None, night: bool = False, lo: str = N
     # the web view's own date picker crashed Anki
     dates = (f'<div class="dates{" on" if rng == "custom" else ""}"><button id="hm-from">{fmt(a)}</button>'
              f'<span>–</span><button id="hm-to">{tx("Now") if now else fmt(b)}</button></div>')
-    return (f'<div class="head">{logo}<h1>{tx("Your stats")}</h1><span class="was">{sub}</span>'
+    return (f'<div class="head">{logo}<h1>{tx("Your stats")}</h1>'
+            f'<button id="hm-scope" class="scope" title="{html.escape(tx("Switch deck"))}"><span class="sc-txt">{sub}</span><span class="sc-chev">▾</span></button>'
             f'<div class="seg">{seg}</div>{dates}</div>')
 
 
@@ -1078,7 +1277,7 @@ def loading_page(rng: str, night: bool, cfg: dict, backdrop, glass, scope: str) 
             f"</body></html>")
 
 
-FROM_JS = "[['hm-from','from'],['hm-to','to']].forEach(function(p){var b=document.getElementById(p[0]);if(b)b.onclick=function(){pycmd('stats:pick:'+p[1])};});"
+FROM_JS = "[['hm-from','from'],['hm-to','to']].forEach(function(p){var b=document.getElementById(p[0]);if(b)b.onclick=function(){pycmd('stats:pick:'+p[1])};});var sc=document.getElementById('hm-scope');if(sc)sc.onclick=function(){pycmd('stats:pick:scope')};"
 
 
 def _mix(a: str, b: str, t: float) -> str:
@@ -1091,7 +1290,7 @@ def _mix(a: str, b: str, t: float) -> str:
     return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(pa, pb))
 
 
-def page(data: dict, night: bool, cfg: dict, backdrop=None, glass: float = 0.45, scope: str = "") -> str:
+def page(data: dict, night: bool, cfg: dict, backdrop=None, glass: float = 0.45, scope: str = "", can_zoom_out: bool = False, zoom_out_label: str = "") -> str:
     from . import review_pill
     ink, css = _css(night, cfg, backdrop, glass)
     rng = data["rng"]
@@ -1156,8 +1355,10 @@ def page(data: dict, night: bool, cfg: dict, backdrop=None, glass: float = 0.45,
     topic_words = {"tag": tx("Topics"), "anking": tx("Systems"), "deck": tx("Decks")}[data["mode"]]
     shown = sum(t["n"] for t in data["topics"]) / data["tiles"]["n"] if data["tiles"]["n"] else 1
     cover = f'<span class="was r">{tx("{pct} of your reviews", pct=f"{max(1, round(shown * 100))}%")}</span>' if data["topics"] and shown < 0.5 else ""
+    zlabel = zoom_out_label or tx("Zoom out")
+    zout = f'<button class="btn zout" id="zout">← {html.escape(zlabel)}</button>' if can_zoom_out else ""
     body = (tiles_html +
-            f'<div class="glass"><div class="title">{word}{key}</div><svg id="buckets" width="100%" style="display:block"></svg></div>'
+            f'<div class="glass"><div class="title">{word}{zout}{key}</div><svg id="buckets" width="100%" style="display:block"></svg></div>'
             '<div class="two">'
             f'<div class="glass"><div class="title">{tx("When you study")}<span class="was r" id="punchnote"></span>{pseg}</div>'
             '<svg id="punch" width="100%" style="display:block"></svg></div>'
@@ -1172,7 +1373,7 @@ def page(data: dict, night: bool, cfg: dict, backdrop=None, glass: float = 0.45,
             f'{tx("Open in Browser")}</button></span></div><div id="hard"></div><button class="more" id="morehard"></button></div>')
     for h in data["hard"]:
         h["ivl_s"] = day_view._ivl(h["ivl"]) if h["ivl"] > 0 else "–"
-    blob = dict(data, punch_fc=pfc, punch_mode=mode, colors=colors, topic_word=topic_word, topic_one=topic_word, topics_shown=TOPICS_SHOWN, hard_shown=HARD_SHOWN)
+    blob = dict(data, punch_fc=pfc, punch_mode=mode, colors=colors, topic_word=topic_word, topic_one=topic_word, topics_shown=TOPICS_SHOWN, hard_shown=HARD_SHOWN, can_zoom_out=bool(can_zoom_out), zoom_out_label=zlabel)
     def esc(rows):
         for tp in rows:
             tp["label"], tp["sub"] = html.escape(tp["label"]), html.escape(tp.get("sub", ""))
@@ -1182,7 +1383,7 @@ def page(data: dict, night: bool, cfg: dict, backdrop=None, glass: float = 0.45,
         h["topic"] = html.escape(h["topic"])
     js = lang.js(_JS).replace("%DATA%", json.dumps(blob).replace("</", "<\\/"))
     return (f"<!doctype html><html><head><meta charset=utf-8><style>{css}</style></head><body>"
-            f"{_head(rng, sub, cfg, night, data['lo'], data['hi'])}{body}<div id='tip'></div>"
+            f"{_head(rng, sub, cfg, night, data['lo'], data['hi'])}{body}<div id='tip'></div><div id='ctx' role='menu' aria-hidden='true'></div>"
             f"<script>{js}</script></body></html>")
 
 
@@ -1209,15 +1410,32 @@ class StatsWindow(QDialog):
         lay.addWidget(self.web)
         self.deck_ids, self.scope, self._req = None, "", 0
         self._shown = None          # (range, first day, last day) on screen, for the date pill
+        self._zoom_stack = []
+        self._zoom_override = None
+
+    def _effective_cfg(self) -> dict:
+        cfg = dict(_get_config())
+        ov = getattr(self, "_zoom_override", None)
+        if ov is not None:
+            s, e = ov
+            cfg["stats_custom_start"] = s.isoformat()
+            cfg["stats_custom_end"] = e.isoformat() if e else ""
+        return cfg
 
     def load(self, rng: str, deck_ids, scope: str) -> None:
         from . import time_left
         global _range
-        _range = rng
+        if getattr(self, "_shown", None) is not None and deck_ids != self.deck_ids:
+            self._zoom_stack = []
+            self._zoom_override = None
+        if rng != "custom" and getattr(self, "_zoom_override", None) is not None:
+            self._zoom_override = None
+        if not getattr(self, "_zoom_override", None):
+            _range = rng
         self.deck_ids, self.scope = deck_ids, scope
         self._req += 1
         req = self._req
-        cfg = _get_config()
+        cfg = self._effective_cfg()
         night, backdrop, glass = time_left._is_night(), time_left._backdrop(), time_left._glass_opacity()
         from . import lowpower
         self.web.setHtml(lowpower.into(loading_page(rng, night, cfg, backdrop, glass, scope)))
@@ -1240,7 +1458,9 @@ class StatsWindow(QDialog):
             try:
                 data = fut.result()
                 self._shown = (rng, data.get("lo"), data.get("hi"))
-                html_ = page(data, night, cfg, backdrop, glass, scope)
+                stack = getattr(self, "_zoom_stack", None) or []
+                zlabel = _zoom_out_label(stack[-1][0]) if stack else ""
+                html_ = page(data, night, cfg, backdrop, glass, scope, can_zoom_out=bool(stack), zoom_out_label=zlabel)
             except Exception as e:      # show what went wrong rather than a blank window
                 import traceback
                 html_ = (f"<body style='font:13px -apple-system,sans-serif;padding:20px;color:#999'>"
@@ -1256,9 +1476,16 @@ class StatsWindow(QDialog):
         except TypeError:       # Anki before 2.1.45
             mw.taskman.run_in_background(task, done)
 
+    def _set_scope(self, deck_ids, scope: str) -> None:
+        self._zoom_stack = []
+        self._zoom_override = None
+        self.load(_range, deck_ids, scope)
+
     def _set_dates(self, **dates) -> None:
         """Custom range dates picked (stats_custom_start / stats_custom_end, "" = until now):
         save them and show the range."""
+        self._zoom_stack = []
+        self._zoom_override = None
         if _write_config is not None:
             cfg = _get_config()
             for k, v in dates.items():
@@ -1266,24 +1493,148 @@ class StatsWindow(QDialog):
             _write_config(cfg, clear_caches=False)
         self.load("custom", self.deck_ids, self.scope)
 
+    def _shown_bounds(self, today: datetime.date):
+        cfg = self._effective_cfg()
+        shown = getattr(self, "_shown", None) or (_range, None, None)
+        a, b, now = shown_dates(shown[0], cfg, shown[1], shown[2])
+        b = b or today
+        a = a or b - datetime.timedelta(days=CUSTOM_DEFAULT_DAYS - 1)
+        return a, b, now
+
     def _set_from(self, day: datetime.date) -> None:
-        self._set_dates(start=day)
+        today = (datetime.datetime.now() - datetime.timedelta(hours=day_view._rollover())).date()
+        day = min(day, today)
+        _a, b, now = self._shown_bounds(today)
+        keep_end = None if (now or b >= today) else b
+        if keep_end is not None and day > keep_end:
+            keep_end = None if day >= today else day
+        self._set_dates(start=day, end=keep_end)
+
+    def _set_to(self, day: datetime.date) -> None:
+        today = (datetime.datetime.now() - datetime.timedelta(hours=day_view._rollover())).date()
+        day = min(day, today)
+        a, _b, _now = self._shown_bounds(today)
+        keep_start = min(a, day)
+        self._set_dates(start=keep_start, end=None if day >= today else day)
+
+    def _zoom_span(self, start: datetime.date, end: datetime.date, exact: bool = False) -> None:
+        today = (datetime.datetime.now() - datetime.timedelta(hours=day_view._rollover())).date()
+        if exact:
+            if start > end:
+                start, end = end, start
+            z_start, z_end = min(start, today), min(end, today)
+        else:
+            a, b, _now = self._shown_bounds(today)
+            z_start, z_end = _zoom_bounds(start, end, a, b, today)
+        prev_rng = (getattr(self, "_shown", None) or (_range, None, None))[0]
+        prev_ov = getattr(self, "_zoom_override", None)
+        if not hasattr(self, "_zoom_stack"):
+            self._zoom_stack = []
+        self._zoom_stack.append((prev_rng, prev_ov))
+        self._zoom_override = (z_start, None if z_end >= today else z_end)
+        self.load("custom", self.deck_ids, self.scope)
+
+    def _zoom_out(self) -> None:
+        stack = getattr(self, "_zoom_stack", None)
+        if not stack:
+            return
+        prev_rng, prev_ov = stack.pop()
+        self._zoom_override = prev_ov
+        self.load(prev_rng, self.deck_ids, self.scope)
+
+    def _browse_span(self, start: datetime.date, end: datetime.date) -> None:
+        if mw.col is None:
+            return
+        if start > end:
+            start, end = end, start
+        ro = day_view._rollover()
+        today = (datetime.datetime.now() - datetime.timedelta(hours=ro)).date()
+        cids = _span_card_ids(mw.col.path, self.deck_ids, ro, start, end)
+        if not cids:
+            return
+        if start == end:
+            label = tx("Studied on {date}", date=lang.short_day(start, True))
+            n = (start - today).days
+            did_prefix = f"did:{','.join(str(int(d)) for d in self.deck_ids)} " if self.deck_ids else ""
+            query = f"{did_prefix}prop:rated={n}"
+        else:
+            label = tx("Studied {span}", span=_span(start, end))
+            query = ""
+        from . import elemental_browser
+        elemental_browser.open_cards(cids, label, query=query, ordered=False)
 
     def _on_cmd(self, cmd: str):
         if cmd.startswith("stats:range:"):
             rng = cmd.split(":")[2]
             if rng in RANGES:
+                self._zoom_stack = []
+                self._zoom_override = None
                 self.load(rng, self.deck_ids, self.scope)
+        elif cmd == "stats:zoom_out":
+            self._zoom_out()
         elif cmd.startswith("stats:from:"):
             try:
                 day = datetime.date.fromisoformat(cmd[11:])
             except ValueError:
                 return None
             self._set_from(day)
+        elif cmd.startswith("stats:to:"):
+            try:
+                day = datetime.date.fromisoformat(cmd[9:])
+            except ValueError:
+                return None
+            self._set_to(day)
+        elif cmd.startswith("stats:zoom:"):
+            parts = cmd[11:].split(":")
+            if len(parts) != 2:
+                return None
+            try:
+                s, e = datetime.date.fromisoformat(parts[0]), datetime.date.fromisoformat(parts[1])
+            except ValueError:
+                return None
+            self._zoom_span(s, e)
+        elif cmd.startswith("stats:brush:"):
+            parts = cmd[12:].split(":")
+            if len(parts) != 2:
+                return None
+            try:
+                s, e = datetime.date.fromisoformat(parts[0]), datetime.date.fromisoformat(parts[1])
+            except ValueError:
+                return None
+            self._zoom_span(s, e, exact=True)
+        elif cmd.startswith("stats:day:"):
+            s_str = cmd[10:]
+            try:
+                datetime.date.fromisoformat(s_str)
+            except ValueError:
+                return None
+            from aqt.qt import QTimer
+            QTimer.singleShot(0, lambda s=s_str: day_view.show(s, self.deck_ids, self.scope))
+        elif cmd.startswith("stats:note:"):
+            s_str = cmd[11:]
+            try:
+                datetime.date.fromisoformat(s_str)
+            except ValueError:
+                return None
+            from aqt.qt import QTimer
+            QTimer.singleShot(0, lambda s=s_str: (day_view._ensure_setup(), day_view._edit_note(s)))
+        elif cmd.startswith("stats:browse_span:"):
+            parts = cmd[18:].split(":")
+            if len(parts) != 2:
+                return None
+            try:
+                s, e = datetime.date.fromisoformat(parts[0]), datetime.date.fromisoformat(parts[1])
+            except ValueError:
+                return None
+            from aqt.qt import QTimer
+            QTimer.singleShot(0, lambda a=s, b=e: self._browse_span(a, b))
         elif cmd in ("stats:pick:from", "stats:pick:to"):
             from aqt.qt import QTimer
             which = cmd.rsplit(":", 1)[1]
             QTimer.singleShot(0, lambda: _pick_date_popup(self, which))   # out of the bridge call first
+        elif cmd == "stats:pick:scope":
+            from aqt.qt import QTimer
+            QTimer.singleShot(0, lambda: _pick_scope_popup(self))
         elif cmd.startswith("stats:punch:"):
             global _punch_mode
             if cmd[12:] in ("cards", "focus"):
@@ -1304,9 +1655,10 @@ def _pick_date_popup(win, which: str = "from") -> None:
     from aqt.qt import QCursor
     from . import time_left
     today = (datetime.datetime.now() - datetime.timedelta(hours=day_view._rollover())).date()
-    cfg = _get_config()
+    cfg = win._effective_cfg() if hasattr(win, "_effective_cfg") else _get_config()
     shown = getattr(win, "_shown", None) or (_range, None, None)
     a, b, now = shown_dates(shown[0], cfg, shown[1], shown[2])
+    b = b or today
     a = a or b - datetime.timedelta(days=CUSTOM_DEFAULT_DAYS - 1)
     keep_end = None if now else b
     night, accent = time_left._is_night(), cfg.get("base_color", "#8e44ad")
@@ -1318,6 +1670,48 @@ def _pick_date_popup(win, which: str = "from") -> None:
         pop.picked = lambda d: win._set_dates(start=d, end=keep_end)
     pop.open_at(QCursor.pos())
     win._cal = pop          # kept so it isn't collected while open
+
+
+def _pick_scope_popup(win) -> None:
+    """Deck switcher popup for the Stats window header, reusing LinkPopup's collapsible tree."""
+    if mw.col is None:
+        return
+    from aqt.qt import QCursor
+    from . import exam_plan, exam_window, time_left
+    cfg = _get_config()
+    night, accent = time_left._is_night(), cfg.get("base_color", "#8e44ad")
+    pal = ({
+        "card": "#26272c", "win": "#1f2024", "text": "#ececf0", "sub": "#9a9ca5",
+        "border": "rgba(255,255,255,.10)", "border2": "rgba(255,255,255,.12)",
+        "hover": "rgba(255,255,255,.08)", "accent": accent,
+        "accent_soft": _mix(accent, "#26272c", 0.72),
+    } if night else {
+        "card": "#ffffff", "win": "#ffffff", "text": "#1d2733", "sub": "#7b8490",
+        "border": "rgba(29,39,51,.12)", "border2": "rgba(29,39,51,.12)",
+        "hover": "rgba(29,39,51,.06)", "accent": accent,
+        "accent_soft": _mix(accent, "#ffffff", 0.84),
+    })
+    decks = exam_plan.choices(mw.col)[0]
+    if not win.deck_ids:
+        current = {"deck": None}
+    elif set(win.deck_ids) == set(mw.col.decks.deck_and_child_ids(win.deck_ids[0])):
+        current = {"deck": win.deck_ids[0]}
+    else:
+        current = None
+    pop = exam_window.LinkPopup(win, (decks, []), False, pal, night, current=current, all_decks=True)
+    def picked(link) -> None:
+        if mw.col is None:
+            return
+        if not link or link.get("deck") is None:
+            win._set_scope(None, tx("All decks"))
+            return
+        did = int(link["deck"])
+        ids = list(mw.col.decks.deck_and_child_ids(did))
+        name = mw.col.decks.name_if_exists(did) or tx("All decks")
+        win._set_scope(ids, name)
+    pop.picked = picked
+    pop.open_at(QCursor.pos(), width=300)
+    win._scope_pop = pop
 
 
 def _date_popup_class():
@@ -1549,8 +1943,10 @@ def show(deck_ids=None, scope: str = "") -> None:
         return
     if _win is None or not _alive(_win):
         _win = StatsWindow(mw)
-    _win.load(_range, deck_ids, scope)
     first = not _win.isVisible()
+    _win._zoom_stack = []
+    _win._zoom_override = None
+    _win.load(_range, deck_ids, scope)
     _win.show()
     if first:
         day_view._fit_on_screen(_win)
