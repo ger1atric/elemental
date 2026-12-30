@@ -483,3 +483,27 @@ def test_strip_overview_dup_styles_removes_each_duplicate_once_and_preserves_con
     congrats = f"<style>{ch.CSS}</style><div class='congrats'>Done</div>"
     assert ch.strip_overview_dup_styles(congrats) == congrats
 
+
+def test_pre_wrap_deck_browser_ignores_stats_css_reference_within_first_4kb(ch):
+    data = {"greet": "<b>Hi</b>", "phone": "", "head": "<div class='w'>Head</div>"}
+    dup_style = f"<style>{ch.CSS}{ch.OV_CARD_CSS}{ch.PHONE_CSS}</style>"
+    body = (
+        '<table>'
+        '<tr><th>Deck</th><th class="optscol"></th></tr>'
+        '<tr class="deck" id="1"><td class="decktd"><a class="collapse">+</a><a class="deck">Bio</a></td>'
+        '<td align=end><span class=new-count>2</span></td>'
+        '<td align=end><span class=zero-count>0</span></td>'
+        '<td align=end><span class=review-count>4</span></td>'
+        '<td class="opts"></td></tr></table>'
+        '<script>window.hmDeckCounts = {"1":[2,0,4]};</script>'
+        '<style>.glass-deck-container .hm-notes { margin: 10px auto 2px; }</style>'
+        f'{dup_style}<script>window.hmCalm = {json.dumps(data)};</script>'
+        '<script>const showRatio = true; const fullDeckStats = {"1":{"n":2,"d":4}};</script>'
+        '<div id="heatmap-root"></div>'
+    )
+    out = ch.pre_wrap_deck_browser(body, cfg={})
+    assert '<div class="calm-greet"><b>Hi</b></div><div class="glass-deck-container">' in out
+    assert 'data-hm-ring="1"' in out
+    assert dup_style not in out
+    assert '<script>window.hmCalm = ' in out
+

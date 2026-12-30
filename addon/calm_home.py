@@ -1043,15 +1043,17 @@ def pre_wrap_deck_browser(body: str, cfg: dict | None = None) -> str:
     .calm-head, count badges, and ratio rings directly in the initial HTML (no reveal gate).
     Eliminates the classic bordered-table flash, +102px vertical jump, and ring column shift
     that occurred while waiting for applyDeckGlass() and fix() to run at the end of content.stats."""
-    if "glass-deck-container" in body[: min(len(body), 4000)]:
-        return body
     data, hm_start = _json_after(body, _HMCALM), body.find(_HMCALM)
     if data is None:
         return body
 
-    # Search only before Elemental's injected content.stats section so we never match another table.
+    # Search only before Elemental's injected content.stats section so we never match another table
+    # or CSS/JS references to ".glass-deck-container" in _EXAM_CSS / time_left / dup_style.
     limits = [i for i in (body.find("window.hmDeckCounts"), body.find('id="heatmap-root"'), hm_start) if i >= 0]
     limit = min(limits) if limits else hm_start
+    head_slice = body[:limit]
+    if 'class="glass-deck-container"' in head_slice or "class='glass-deck-container'" in head_slice:
+        return body
     t_start = body.find("<table", 0, limit)
     if t_start < 0:
         return body
