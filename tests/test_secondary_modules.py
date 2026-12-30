@@ -121,6 +121,46 @@ class TestExamPlan:
         finally:
             col.close()
 
+    def test_deck_tree_helpers(self):
+        ep = load_addon_module("exam_plan")
+        assert ep.deck_ancestors("A::B::C") == ["A::B", "A"]
+        assert ep.deck_ancestors("A") == []
+        assert ep.tree_ancestors("A::B::C") == ["A::B", "A"]
+        assert ep.tree_ancestors("A") == []
+        assert ep.tree_ancestors("") == []
+
+        decks = [(1, "A"), (2, "A::B"), (3, "A::B::C"), (4, "Standalone")]
+        assert ep.deck_parents(decks) == {"A", "A::B"}
+        assert ep.deck_parents([(1, "A"), (3, "A::B::C")]) == {"A"}
+        assert ep.deck_parents([]) == set()
+
+        assert ep.tree_parents(["A", "A::B", "A::B::C", "Standalone"]) == {"A", "A::B"}
+        assert ep.tree_parents(["A", "A::B::C"]) == {"A"}
+        assert ep.tree_parents([]) == set()
+
+        assert ep.tree_descendant_counts(["A", "A::B", "A::B::C", "Standalone"]) == {"A": 2, "A::B": 1}
+        assert ep.tree_descendant_counts(["A", "A::B::C"]) == {"A": 1}
+        assert ep.tree_descendant_counts([]) == {}
+
+        assert ep.visible_decks(decks, set()) == decks
+        assert ep.visible_decks(decks, {"A"}) == [(1, "A"), (4, "Standalone")]
+        assert ep.visible_decks(decks, {"A::B"}) == [(1, "A"), (2, "A::B"), (4, "Standalone")]
+        assert ep.visible_decks(decks, set()) == decks
+
+        tags = ["med", "med::cardio", "med::cardio::ecg", "surg", "surg::ortho"]
+        assert ep.visible_tags(tags, set()) == tags
+        assert ep.visible_tags(tags, {"med"}) == ["med", "surg", "surg::ortho"]
+        assert ep.visible_tags(tags, {"med::cardio"}) == ["med", "med::cardio", "surg", "surg::ortho"]
+        assert ep.visible_tags(["med", "med::cardio::ecg"], {"med"}) == ["med"]
+        assert ep.visible_tags(["med", "med::cardio::ecg"], {"med::cardio"}) == ["med"]
+        assert ep.visible_tags([], {"med"}) == []
+        assert ep.visible_tags([], set()) == []
+
+        tree = [(1, "A"), (2, "A::B"), (3, "A::B::C"), (4, "D"), (5, "D::E")]
+        collapsed = set(ep.deck_parents(tree)) - set(ep.deck_ancestors("A::B::C"))
+        assert collapsed == {"D"}
+        assert ep.visible_decks(tree, collapsed) == [(1, "A"), (2, "A::B"), (3, "A::B::C"), (4, "D")]
+
 
 class TestForecastCheckAndBand:
     def test_forecast_check_summary_and_stats(self):
@@ -315,3 +355,289 @@ class TestDeviceSyncPureHelpers:
             has_theme=lambda t, s, e: t != "missing_theme",
         )
         assert todo == {"note/2026-05-01": "new"}
+
+
+class TestLinkPopupLogic:
+    """Tests for LinkPopup tree state, toggling, search, and selection."""
+
+    @staticmethod
+    def _make_popup(
+        monkeypatch,
+        decks,
+        tags,
+        *,
+        current=None,
+        collapsed_decks=None,
+        collapsed_tags=None,
+        all_decks=False,
+    ):
+        ew = load_addon_module("exam_window")
+        ep = load_addon_module("exam_plan")
+
+        class FakeItem:
+            def __init__(self, text=""):
+                self._text = text
+                self._data = {}
+                self._flags = None
+                self._tooltip = ""
+
+            def data(self, role=0):
+                return self._text if role == 0 else self._data.get(role)
+
+            def setData(self, role, value):
+                self._data[role] = value
+
+            def setFlags(self, flags):
+                self._flags = flags
+
+            def setToolTip(self, tip):
+                self._tooltip = tip
+
+        class FakeScrollBar:
+            def __init__(self):
+                self._value = 0
+                self._max = 100
+
+            def value(self):
+                return self._value
+
+            def setValue(self, val):
+                self._value = val
+
+            def maximum(self):
+                return self._max
+
+        class FakeList:
+            def __init__(self):
+                self._items = []
+                self._row = -1
+                self._sb = FakeScrollBar()
+
+            def clear(self):
+                self._items.clear()
+                self._row = -1
+
+            def addItem(self, it):
+                self._items.append(it)
+
+            def count(self):
+                return len(self._items)
+
+            def item(self, idx):
+                return self._items[idx]
+
+            def currentRow(self):
+                return self._row
+
+            def setCurrentRow(self, row):
+                self._row = row
+
+            def verticalScrollBar(self):
+                return self._sb
+
+            def scrollToTop(self):
+                self._sb.setValue(0)
+
+        class FakeFind:
+            def __init__(self, text=""):
+                self._text = text
+
+            def text(self):
+                return self._text
+
+            def setText(self, text):
+                self._text = text
+
+        monkeypatch.setattr(ew, "QListWidgetItem", FakeItem)
+
+        popup = ew.LinkPopup.__new__(ew.LinkPopup)
+        popup.decks = decks
+        popup.tags = tags
+        popup._deck_names = [n for _d, n in decks]
+        popup._all_decks = all_decks
+        popup._deck_counts = ep.tree_descendant_counts(popup._deck_names)
+        popup._parents = set(popup._deck_counts)
+        popup._collapsed = collapsed_decks if collapsed_decks is not None else set(popup._parents)
+        popup._collapsed.intersection_update(popup._parents)
+        popup._tag_counts = ep.tree_descendant_counts(tags)
+        popup._tag_parents = set(popup._tag_counts)
+        popup._collapsed_tags = collapsed_tags if collapsed_tags is not None else set(popup._tag_parents)
+        popup._collapsed_tags.intersection_update(popup._tag_parents)
+        if isinstance(current, dict) and current.get("deck") is not None:
+            cur_name = next((n for did, n in decks if did == current["deck"]), None)
+            if cur_name:
+                popup._collapsed.difference_update(ep.tree_ancestors(cur_name))
+        elif isinstance(current, dict) and "tag" in current:
+            popup._collapsed_tags.difference_update(ep.tree_ancestors(current["tag"]))
+        popup.find = FakeFind()
+        popup.list = FakeList()
+        popup.fill("", select_link=current)
+        return ew, ep, popup
+
+    @staticmethod
+    def _rows(ew, popup):
+        return [
+            (
+                popup.list.item(i).data(),
+                popup.list.item(i).data(ew._ROLE_LINK),
+                popup.list.item(i).data(ew._ROLE_TREE),
+            )
+            for i in range(popup.list.count())
+        ]
+
+    def test_initial_collapsed_trees_and_descendant_counts(self, monkeypatch):
+        decks = [(1, "A"), (2, "A::B"), (3, "A::B::C"), (4, "D")]
+        tags = ["Bio", "Bio::Cell", "Bio::Cell::Mito", "Chem"]
+        ew, ep, popup = self._make_popup(monkeypatch, decks, tags)
+
+        assert popup._collapsed == {"A", "A::B"}
+        assert popup._collapsed_tags == {"Bio", "Bio::Cell"}
+        assert ep.visible_decks(decks, popup._collapsed) == [(1, "A"), (4, "D")]
+        assert ep.visible_tags(tags, popup._collapsed_tags) == ["Bio", "Chem"]
+
+        rows = self._rows(ew, popup)
+        assert rows == [
+            ("Decks", None, {"kind": "decks_hdr", "action": "Expand all"}),
+            ("A", {"deck": 1}, {"kind": "deck", "name": "A", "parent": True, "collapsed": True, "count": 2}),
+            ("D", {"deck": 4}, {"kind": "deck", "name": "D", "parent": False, "collapsed": False, "count": 0}),
+            ("Tags", None, {"kind": "tags_hdr", "action": "Expand all"}),
+            ("Bio", {"tag": "Bio"}, {"kind": "tag", "name": "Bio", "parent": True, "collapsed": True, "count": 2}),
+            ("Chem", {"tag": "Chem"}, {"kind": "tag", "name": "Chem", "parent": False, "collapsed": False, "count": 0}),
+            ("Type to find more tags", None, None),
+        ]
+
+    def test_toggle_deck_preserves_set_identity_and_nested_collapse(self, monkeypatch):
+        decks = [(1, "A"), (2, "A::B"), (3, "A::B::C"), (4, "D")]
+        collapsed_decks = {"A", "A::B"}
+        ew, ep, popup = self._make_popup(monkeypatch, decks, [], collapsed_decks=collapsed_decks)
+
+        popup._toggle("deck", "A")
+        assert popup._collapsed is collapsed_decks
+        assert collapsed_decks == {"A::B"}
+        assert ep.visible_decks(decks, collapsed_decks) == [(1, "A"), (2, "A::B"), (4, "D")]
+
+        rows = self._rows(ew, popup)
+        assert [r[0] for r in rows] == ["Decks", "A", "B", "D"]
+        assert rows[1][2] == {"kind": "deck", "name": "A", "parent": True, "collapsed": False, "count": 2}
+        assert rows[2][2] == {"kind": "deck", "name": "A::B", "parent": True, "collapsed": True, "count": 1}
+        assert popup.list.item(popup.list.currentRow()).data(ew._ROLE_TREE)["name"] == "A"
+
+        popup._toggle("deck", "A")
+        assert popup._collapsed is collapsed_decks
+        assert collapsed_decks == {"A", "A::B"}
+
+    def test_toggle_tag_preserves_set_identity_and_deck_state(self, monkeypatch):
+        decks = [(1, "A"), (2, "A::B")]
+        tags = ["Bio", "Bio::Cell", "Bio::Cell::Mito", "Chem"]
+        collapsed_decks = {"A"}
+        collapsed_tags = {"Bio", "Bio::Cell"}
+        ew, ep, popup = self._make_popup(
+            monkeypatch,
+            decks,
+            tags,
+            collapsed_decks=collapsed_decks,
+            collapsed_tags=collapsed_tags,
+        )
+
+        popup._toggle("tag", "Bio")
+        assert popup._collapsed_tags is collapsed_tags
+        assert collapsed_tags == {"Bio::Cell"}
+        assert popup._collapsed is collapsed_decks
+        assert collapsed_decks == {"A"}
+        assert ep.visible_tags(tags, collapsed_tags) == ["Bio", "Bio::Cell", "Chem"]
+
+        tag_rows = [r for r in self._rows(ew, popup) if r[2] and r[2]["kind"].startswith("tag")]
+        assert [r[0] for r in tag_rows] == ["Tags", "Bio", "Cell", "Chem"]
+        assert tag_rows[2][2] == {"kind": "tag", "name": "Bio::Cell", "parent": True, "collapsed": True, "count": 1}
+        assert popup.list.item(popup.list.currentRow()).data(ew._ROLE_TREE)["name"] == "Bio"
+
+    def test_toggle_all_decks_and_tags(self, monkeypatch):
+        decks = [(1, "A"), (2, "A::B"), (3, "A::B::C")]
+        tags = ["Bio", "Bio::Cell", "Bio::Cell::Mito"]
+        collapsed_decks = {"A", "A::B"}
+        collapsed_tags = {"Bio", "Bio::Cell"}
+        ew, _ep, popup = self._make_popup(
+            monkeypatch,
+            decks,
+            tags,
+            collapsed_decks=collapsed_decks,
+            collapsed_tags=collapsed_tags,
+        )
+
+        popup._toggle_all("deck")
+        assert popup._collapsed is collapsed_decks and collapsed_decks == set()
+        assert collapsed_tags == {"Bio", "Bio::Cell"}
+        rows = self._rows(ew, popup)
+        assert rows[0][2] == {"kind": "decks_hdr", "action": "Collapse all"}
+        assert any(r[1] == {"deck": 3} for r in rows)
+
+        popup._toggle_all("deck")
+        assert popup._collapsed is collapsed_decks and collapsed_decks == {"A", "A::B"}
+        rows = self._rows(ew, popup)
+        assert rows[0][2] == {"kind": "decks_hdr", "action": "Expand all"}
+        assert not any(r[1] == {"deck": 3} for r in rows)
+
+        popup._toggle_all("tag")
+        assert popup._collapsed_tags is collapsed_tags and collapsed_tags == set()
+        assert collapsed_decks == {"A", "A::B"}
+        rows = self._rows(ew, popup)
+        tags_hdr = next(r for r in rows if r[2] and r[2]["kind"] == "tags_hdr")
+        assert tags_hdr[2]["action"] == "Collapse all"
+        assert any(r[1] == {"tag": "Bio::Cell::Mito"} for r in rows)
+
+        popup._toggle_all("tag")
+        assert popup._collapsed_tags is collapsed_tags and collapsed_tags == {"Bio", "Bio::Cell"}
+        rows = self._rows(ew, popup)
+        tags_hdr = next(r for r in rows if r[2] and r[2]["kind"] == "tags_hdr")
+        assert tags_hdr[2]["action"] == "Expand all"
+        assert not any(r[1] == {"tag": "Bio::Cell::Mito"} for r in rows)
+
+    def test_search_flat_results_and_clear_preserves_collapse_state(self, monkeypatch):
+        decks = [(1, "A"), (2, "A::SubDeck"), (3, "A::SubDeck::Deep")]
+        tags = ["Bio", "Bio::SubTag"]
+        ew, _ep, popup = self._make_popup(monkeypatch, decks, tags)
+
+        popup._toggle("deck", "A")
+        assert popup._collapsed == {"A::SubDeck"}
+        assert popup._collapsed_tags == {"Bio"}
+
+        popup.fill("sub")
+        search_rows = self._rows(ew, popup)
+        assert all(r[2] is None for r in search_rows)
+        assert [r[1] for r in search_rows if r[1]] == [
+            {"deck": 2},
+            {"deck": 3},
+            {"tag": "Bio::SubTag"},
+        ]
+
+        popup.fill("")
+        assert popup._collapsed == {"A::SubDeck"}
+        assert popup._collapsed_tags == {"Bio"}
+        restored_links = [r[1] for r in self._rows(ew, popup) if r[1]]
+        assert restored_links == [{"deck": 1}, {"deck": 2}, {"tag": "Bio"}]
+
+    def test_all_decks_query_matching(self, monkeypatch):
+        decks = [(1, "Alpha")]
+        tags = ["Bio"]
+        ew, _ep, popup = self._make_popup(monkeypatch, decks, tags, all_decks=True)
+
+        assert self._rows(ew, popup)[0][:2] == ("All decks", {"deck": None})
+
+        popup.fill("all")
+        all_rows = self._rows(ew, popup)
+        assert all_rows[0][:2] == ("All decks", {"deck": None})
+
+        popup.fill("zzz")
+        miss_rows = self._rows(ew, popup)
+        assert not any(r[1] == {"deck": None} for r in miss_rows)
+        assert miss_rows == [("Nothing found", None, None)]
+
+    def test_select_link_on_flat_decks(self, monkeypatch):
+        decks = [(1, "Alpha"), (2, "Beta"), (3, "Gamma")]
+        ew, _ep, popup = self._make_popup(monkeypatch, decks, [], current={"deck": 2})
+
+        assert popup._parents == set()
+        rows = self._rows(ew, popup)
+        assert all(r[2] is None for r in rows)
+        assert popup.list.item(popup.list.currentRow()).data(ew._ROLE_LINK) == {"deck": 2}
+

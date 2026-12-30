@@ -15,6 +15,7 @@ const PYTHON_FILES = [
   "addon/session_wrap.py",
   "addon/card_milestones.py",
   "addon/time_left.py",
+  "addon/stats_view.py",
   "addon/__init__.py",
 ];
 
@@ -112,6 +113,7 @@ function sanitizeTemplate(code, file, name) {
     .replaceAll("__DP__", "0")
     .replaceAll("__DL__", "0")
     .replaceAll("__LANG__", "en")
+    .replaceAll("%DATA%", "({})")
     .replaceAll("CONF", "({})");
 
   // Python % formatting placeholders used inside JS template strings
@@ -122,6 +124,9 @@ function sanitizeTemplate(code, file, name) {
   // Handle card_milestones._CHIP_JS and similar bare object/expr placeholders
   if (file === "addon/review_pill.py" && name === "_SHOWN_JS") {
     s = s.replace(/window\.__rtShown\s*=\s*;/, "window.__rtShown = null;");
+  }
+  if (file === "addon/stats_view.py" && name.includes("fscript")) {
+    s = s.replace(/^0(?=[A-Za-z_$])/, "0;");
   }
 
   return s;
