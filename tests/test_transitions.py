@@ -255,7 +255,7 @@ class TestScaleCssSetContentAndJs:
 
     def test_on_js_parsing_and_malformed_messages(self, monkeypatch: pytest.MonkeyPatch) -> None:
         events = []
-        monkeypatch.setattr(tx, "_ready", lambda tok: events.append(("ready", tok)))
+        monkeypatch.setattr(tx, "_ready", lambda tok, from_js=False: events.append(("ready", tok, from_js)))
         monkeypatch.setattr(tx, "_reveal", lambda tok, cause: events.append(("settled", tok, cause)))
         monkeypatch.setattr(tx, "release", lambda name, tok: events.append(("shown", name, tok)))
 
@@ -267,7 +267,7 @@ class TestScaleCssSetContentAndJs:
         assert tx._on_js((False, None), "hmtx:ready:notanint", None) == (True, None)
         assert tx._on_js((False, None), "hmtx:shown:bad", None) == (True, None)
         assert tx._on_js((False, None), "other:msg", None) == (False, None)
-        assert events == [("ready", 42), ("settled", 42, "ready"), ("shown", "view 1", 42)]
+        assert events == [("ready", 42, True), ("settled", 42, "ready"), ("shown", "view 1", 42)]
 
     def test_end_scale_token_guard(self, monkeypatch: pytest.MonkeyPatch) -> None:
         ended = []
@@ -278,3 +278,112 @@ class TestScaleCssSetContentAndJs:
         assert ended == []
         tx._end_scale(9)
         assert ended == [1]
+
+    def test_set_content_injects_bottom_ready_after_main_css_and_handles_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aqt.deckbrowser import DeckBrowserBottomBar
+        from aqt.overview import OverviewBottomBar
+        from aqt.reviewer import ReviewerBottomBar
+
+        for cls in (DeckBrowserBottomBar, OverviewBottomBar, ReviewerBottomBar):
+            tx._pending = {
+                "tok": 21, "state": "overview", "fwd": True, "css": True,
+                "ready": False, "holds": {"bottom"}, "settling": False,
+                "web_watch": True, "web_started": True,
+                "bottom_watch": True, "bottom_started": False, "bottom_seen": False,
+                "top_watch": False, "top_started": False,
+                "ready_from_js": False, "had_holds_at_ready": False,
+                "same": False, "ms": 180,
+            }
+            wc = types.SimpleNamespace(head="")
+            tx._set_content(wc, cls())
+            assert tx._pending["bottom_seen"] is True
+            assert "hmtx:bottom:" in wc.head
+
+        # Malformed / stale / matching hmtx:bottom messages
+        released = []
+        monkeypatch.setattr(tx, "release", lambda name, tok: released.append((name, tok)))
+        assert tx._on_js((False, None), "hmtx:bottom:21", None) == (True, None)
+        assert tx._on_js((False, None), "hmtx:bottom:bad", None) == (True, None)
+        assert released == [("bottom", 21)]
+
+    def test_check_bars_respects_bottom_seen_and_uses_shorter_grace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert tx.BOTTOM_GRACE_MS == 40
+        released = []
+        monkeypatch.setattr(tx, "release", lambda name, tok: released.append((name, tok)))
+
+        # bottom_seen=True must NOT be prematurely released by _check_bars
+        tx._pending = {
+            "tok": 30, "holds": {"bottom"},
+            "bottom_watch": True, "bottom_started": False, "bottom_seen": True,
+            "top_watch": False, "top_started": False,
+        }
+        tx._check_bars(30)
+        assert released == []
+
+        # bottom_seen=False and bottom_started=False SHOULD be released
+        tx._pending["bottom_seen"] = False
+        tx._check_bars(30)
+        assert released == [("bottom", 30)]
+
+        # _ready from JS tracks ready_from_js and does NOT schedule grace when bottom_seen=True
+        import aqt.qt
+        scheduled = []
+        monkeypatch.setattr(aqt.qt.QTimer, "singleShot", lambda ms, fn: scheduled.append((ms, fn)))
+        tx._pending = {
+            "tok": 31, "ready": False, "holds": {"bottom"}, "settling": False,
+            "bottom_watch": True, "bottom_started": False, "bottom_seen": True,
+            "top_watch": False, "top_started": False,
+            "ready_from_js": False, "had_holds_at_ready": False,
+        }
+        tx._ready(31, from_js=True)
+        assert tx._pending["ready_from_js"] is True
+        assert tx._pending["had_holds_at_ready"] is True
+        assert scheduled == []
+
+    def test_settle_fast_path_single_raf_and_double_raf(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import aqt
+        import aqt.qt
+
+        bg = load_addon_module("background")
+        mw = make_fake_mw()
+        mw.form.centralwidget = types.SimpleNamespace(layout=lambda: types.SimpleNamespace(activate=lambda: None))
+        mw.web.geometry = lambda: (0, 0, 800, 600)
+        monkeypatch.setattr(aqt, "mw", mw)
+
+        scheduled = []
+        monkeypatch.setattr(aqt.qt.QTimer, "singleShot", lambda ms, fn: scheduled.append((ms, fn)))
+        revealed = []
+        monkeypatch.setattr(tx, "_reveal", lambda tok, cause="ready": revealed.append((tok, cause)))
+
+        # 1. Fast path: no bg, unchanged geometry, ready_from_js=True, had_holds_at_ready=False
+        monkeypatch.setattr(bg, "current_path", lambda: None)
+        tx._pending = {"tok": 40, "ready_from_js": True, "had_holds_at_ready": False}
+        tx._settle(40)
+        assert revealed == [(40, "ready")]
+        assert mw.web.js_calls == []
+
+        # 2. Single-rAF path: no bg, holds existed when ready fired
+        revealed.clear()
+        mw.web.js_calls.clear()
+        tx._pending = {"tok": 41, "ready_from_js": True, "had_holds_at_ready": True}
+        tx._settle(41)
+        assert revealed == []
+        assert mw.web.js_calls == [tx.SETTLE_1_JS % 41]
+        assert any(ms == tx.SETTLE_MS for ms, _ in scheduled)
+
+        # 3. Double-rAF path: background photo enabled
+        pushed = []
+        monkeypatch.setattr(bg, "current_path", lambda: "builtin_backgrounds/dusk.webp")
+        monkeypatch.setattr(bg, "_push_boxes", lambda: pushed.append(True))
+        mw.web.js_calls.clear()
+        tx._pending = {"tok": 42, "ready_from_js": True, "had_holds_at_ready": False}
+        tx._settle(42)
+        assert pushed == [True]
+        assert mw.web.js_calls == [tx.SETTLE_JS % 42]
+

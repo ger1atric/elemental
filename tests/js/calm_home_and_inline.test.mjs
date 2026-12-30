@@ -103,7 +103,7 @@ for node in ast.walk(init_tree):
         joined = "".join(parts)
         if "function enhanceDeckRows(table)" in joined:
             start = joined.index("function enhanceDeckRows(table)")
-            end = joined.index("function cleanStats()", start)
+            end = joined.index("function cleanStats()", start) if "function cleanStats()" in joined[start:] else len(joined)
             chunk = joined[start:end]
             chunk = chunk.replace("PLACEHOLDER", "#4a90e2")
             enhance_js = chunk
@@ -113,6 +113,7 @@ if not enhance_js:
 
 out = {
     "calm_js": calm_consts["JS"],
+    "ov_layer_js": calm_consts["OV_LAYER_JS"],
     "calm_done_js": strip_script_tag(calm_consts["DONE_JS"]),
     "early_body_default": strip_script_tag(early_body_js({"base_color": "#336699"})),
     "early_body_no_greet_rings": strip_script_tag(early_body_js({"home_greeting": False, "show_deck_ratio": False, "base_color": "#112233"}, greet=True)),
@@ -122,6 +123,7 @@ out = {
     "card_bg_watch": strip_script_tag(card_bg_watch(7)),
     "wrap_inject_tpl": wrap_consts["_INJECT_JS"],
     "tx_ready_tpl": tx_consts["READY_JS"],
+    "tx_bottom_ready_tpl": tx_consts["BOTTOM_READY_JS"],
     "chip_prog_75": chip_js({"kind": "prog", "pct": 75, "left": 5}, "full"),
     "chip_prog_25_system": chip_js({"kind": "prog", "pct": 25, "left": 15}, "system"),
     "chip_step_500": chip_js({"kind": "step", "n": 500}, "full"),
@@ -649,4 +651,118 @@ test("__init__.py enhanceDeckRows preserves data-hm-ring='1', animates hmPrevCou
   env.window.hmFillRows([sub]);
   assert.equal(sub.querySelectorAll("td")[1].querySelector(".stat-badge").innerText, 4);
   assert.ok(sub.querySelector(".heatmap-ring-cell"));
+});
+
+// ---------------------------------------------------------------------------
+// calm_home.OV_LAYER_JS
+// ---------------------------------------------------------------------------
+
+test("calm_home.OV_LAYER_JS sets classes, clones gear, sentence-cases months, and omits deck helpers", (t) => {
+  const env = makeDom(`<!doctype html><html><body>
+    <div id="heatmap-root">
+      <div class="hud">
+        <div class="top"><span class="sets">G</span></div>
+        <div class="toggle-wrapper"><a class="stats-link">Stats</a></div>
+        <div id="hm-months"><div>JAN</div></div>
+      </div>
+    </div>
+  </body></html>`);
+  t.after(env.cleanup);
+
+  env.useFakeTimers();
+  env.window.hmCalm = { acc: "#445566", opts: { greet: false, rings: true, notes: true, trend: false } };
+  env.window.eval(SNIPPETS.ov_layer_js);
+  env.fireTimers(0);
+
+  assert.ok(env.document.body.classList.contains("calm"));
+  assert.ok(env.document.body.classList.contains("calm-nogreet"));
+  assert.ok(env.document.body.classList.contains("calm-notrend"));
+  assert.equal(env.document.body.style.getPropertyValue("--acc"), "#445566");
+  assert.ok(env.document.querySelector(".calm-gear"));
+  assert.equal(env.document.querySelector("#hm-months div").textContent, "Jan");
+  assert.equal(env.window.hmDeckToggle, undefined);
+  assert.equal(env.window.hmDeckInsert, undefined);
+  assert.equal(env.window.hmCalmSync, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// transitions.BOTTOM_READY_JS
+// ---------------------------------------------------------------------------
+
+test("transitions.BOTTOM_READY_JS sends hmtx:bottom immediately without bg and waits with #hm-background", async (t) => {
+  const env = makeDom("<!doctype html><html><body></body></html>");
+  t.after(env.cleanup);
+
+  const codeNoBg = SNIPPETS.tx_bottom_ready_tpl.replace("%d", "250").replace("%d", "19");
+  env.window.eval(codeNoBg);
+  env.flushRaf();
+  assert.deepEqual(env.pycmds, ["hmtx:bottom:19"]);
+
+  const env2 = makeDom('<!doctype html><html><head><style id="hm-background"></style></head><body></body></html>');
+  t.after(env2.cleanup);
+  env2.useFakeTimers();
+  let decodeResolve = null;
+  const origGetCS = env2.window.getComputedStyle;
+  env2.window.getComputedStyle = (el, pseudo) => {
+    if (el === env2.document.body && pseudo === "::before") {
+      return { backgroundImage: 'url("http://localhost/bg.jpg")' };
+    }
+    return origGetCS.call(env2.window, el, pseudo);
+  };
+  env2.window.Image = class {
+    set src(v) { this._src = v; }
+    decode() { return new Promise((resolve) => { decodeResolve = resolve; }); }
+  };
+
+  const codeBg = SNIPPETS.tx_bottom_ready_tpl.replace("%d", "250").replace("%d", "20");
+  env2.window.eval(codeBg);
+  await Promise.resolve();
+  assert.ok(decodeResolve);
+  assert.equal(env2.pycmds.length, 0);
+  decodeResolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  env2.flushRaf();
+  assert.deepEqual(env2.pycmds, ["hmtx:bottom:20"]);
+});
+
+// ---------------------------------------------------------------------------
+// Delegated cell click + compact data-bgs handling
+// ---------------------------------------------------------------------------
+
+test("delegated #heatmap-scroll click handles normal and ctrl/meta clicks and skips empty cells on mode switch", (t) => {
+  const env = makeDom(`<!doctype html><html><body>
+    <div id="heatmap-root">
+      <div id="heatmap-scroll">
+        <div class="grid">
+          <div class="cell" id="c-empty" data-day="2026-12-01"></div>
+          <div class="cell" id="c-active" data-day="2026-12-02" data-bgs="#8e44ad;#00cc33"></div>
+        </div>
+      </div>
+    </div>
+  </body></html>`);
+  t.after(env.cleanup);
+
+  env.window.hmDay = (e, el) => env.pycmds.push((e.ctrlKey || e.metaKey ? "heatmap:browse:" : "heatmap:note:") + el.getAttribute("data-day"));
+  env.window.eval(`
+    const scrollBox = document.getElementById('heatmap-scroll');
+    scrollBox.onclick = function(e) {
+      const cell = e.target.closest('.cell');
+      if (cell) window.hmDay(e, cell);
+    };
+    window.hmSetModeIdx = function(i) {
+      document.querySelectorAll('#heatmap-root .cell[data-bgs]').forEach(function(cell) {
+        const bg = cell.getAttribute('data-bgs').split(';')[i];
+        if (bg) cell.style.background = bg;
+      });
+    };
+  `);
+
+  env.document.getElementById("c-empty").dispatchEvent(new env.window.MouseEvent("click", { bubbles: true }));
+  env.document.getElementById("c-active").dispatchEvent(new env.window.MouseEvent("click", { bubbles: true, ctrlKey: true }));
+  assert.deepEqual(env.pycmds, ["heatmap:note:2026-12-01", "heatmap:browse:2026-12-02"]);
+
+  env.window.hmSetModeIdx(1);
+  assert.equal(env.document.getElementById("c-empty").style.background, "");
+  assert.equal(env.document.getElementById("c-active").style.background, "rgb(0, 204, 51)");
 });

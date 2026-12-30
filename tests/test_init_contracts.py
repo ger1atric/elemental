@@ -567,3 +567,264 @@ def test_start_calm_ov_estimate_guards_and_fallback(addon_env, monkeypatch):
     _w5, done5 = captured.pop()
     done5(_FakeFuture(90.0))
     assert mw.web.js_calls == []
+
+
+# ---------------------------------------------------------------------------
+# config_file.hold preserves _seen across unchanged stamps
+# ---------------------------------------------------------------------------
+
+
+def test_config_file_hold_preserves_seen_and_reloads_on_change(addon_env, monkeypatch, tmp_path):
+    mod, mw, _ = addon_env
+    cf = mod.config_file
+    # Restore real read function (addon_env patches it to return {})
+    import importlib
+    cf = importlib.reload(cf)
+
+    addon_dir = tmp_path / "pkg"
+    addon_dir.mkdir()
+    meta_f = addon_dir / "meta.json"
+    cfg_f = addon_dir / "config.json"
+    meta_f.write_text("{}", encoding="utf-8")
+    cfg_f.write_text('{"v": 1}', encoding="utf-8")
+
+    monkeypatch.setattr(mw.addonManager, "addonsFolder", lambda name="": str(tmp_path))
+    reads = []
+    current_val = {"v": 1}
+
+    def _get_config(name, default=None):
+        reads.append(name)
+        return dict(current_val)
+
+    monkeypatch.setattr(mw.addonManager, "getConfig", _get_config)
+    cf.forget()
+
+    # First hold reads once; second read inside hold skips disk completely
+    cf.hold(True)
+    assert cf.read("pkg") == {"v": 1}
+    assert cf.read("pkg") == {"v": 1}
+    cf.hold(False)
+    assert len(reads) == 1
+
+    # Second hold with unchanged file stamp reuses _seen without calling getConfig
+    cf.hold(True)
+    assert cf.read("pkg") == {"v": 1}
+    cf.hold(False)
+    assert len(reads) == 1
+
+    # Mutate file mtime/size -> next hold detects changed stamp and reloads
+    current_val = {"v": 2}
+    cfg_f.write_text('{"v": 22}', encoding="utf-8")
+    cf.hold(True)
+    assert cf.read("pkg") == {"v": 2}
+    cf.hold(False)
+    assert len(reads) == 2
+
+    # forget() forces reload even with unchanged stamp
+    current_val = {"v": 3}
+    cf.forget()
+    assert cf.read("pkg") == {"v": 3}
+    assert len(reads) == 3
+
+
+# ---------------------------------------------------------------------------
+# _DECK_STATS_CACHE parity, invalidation, and need_deck_stats
+# ---------------------------------------------------------------------------
+
+
+def test_deck_stats_cache_parity_invalidation_and_intraday_learn(addon_env, monkeypatch):
+    mod, mw, col = addon_env
+    # Build parent/child/filtered decks and cards covering n, l (intraday & day-learn), d, done
+    now_s = 1_700_000_000
+    today_int = 100
+    day_cutoff = now_s + 3600
+    monkeypatch.setattr(mod.time, "time", lambda: float(now_s))
+    col.conf = {"rollover": 4}
+    col.sched.today = today_int
+    col.sched.day_cutoff = day_cutoff
+    col.db.execute("UPDATE col SET mod = 10")
+    col.db.execute("INSERT INTO cards (id, nid, did, queue, type, due) VALUES (101, 1, 2, 0, 0, 0)")          # new in child
+    col.db.execute("INSERT INTO cards (id, nid, did, queue, type, due) VALUES (102, 2, 2, 1, 1, ?)", (now_s - 10,))  # learn due now
+    col.db.execute("INSERT INTO cards (id, nid, did, queue, type, due) VALUES (103, 3, 2, 1, 1, ?)", (now_s + 600,)) # learn due later today
+    col.db.execute("INSERT INTO cards (id, nid, did, queue, type, due) VALUES (104, 4, 2, 2, 2, ?)", (today_int,))   # due review
+    col.db.execute("INSERT INTO cards (id, nid, did, queue, type, due) VALUES (105, 5, 2, 2, 2, ?)", (today_int + 1,)) # done today
+    col.db.execute("INSERT INTO cards (id, nid, did, queue, type, due) VALUES (106, 6, 3, 0, 0, 0)")          # filtered deck
+    col.db.execute("INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) VALUES (?, 105, 0, 3, 2, 1, 2500, 3000, 1)", ((day_cutoff - 100) * 1000,))
+    col.decks.all_names_and_ids = lambda: [
+        types.SimpleNamespace(id=1, name="Parent"),
+        types.SimpleNamespace(id=2, name="Parent::Child"),
+        types.SimpleNamespace(id=3, name="Filtered"),
+    ]
+
+    mod._invalidate_deck_stats()
+    eng = mod.FastEngine(cache_only=True)
+    # need_deck_stats=False returns empty dict without computing
+    assert eng.get_data(need_deck_stats=False)[17] == {}
+
+    # First call computes & caches
+    res1 = eng._compute_deck_stats(today_int, day_cutoff, now_s)
+    assert res1["2"] == {"n": 1, "l": 1, "d": 1, "done": 1}
+    assert res1["1"] == {"n": 1, "l": 1, "d": 1, "done": 1}  # rolled up from child
+    assert res1["3"] == {"n": 1, "l": 0, "d": 0, "done": 0}
+    assert mod._DECK_STATS_CACHE is not None
+    assert mod._DECK_STATS_CACHE[1] == now_s + 600
+
+    # Cache hit before intraday learn card becomes due
+    orig_all = col.db.all
+    queries = []
+    monkeypatch.setattr(col.db, "all", lambda sql, *a: (queries.append(sql) or orig_all(sql, *a)))
+    res_hit = eng._compute_deck_stats(today_int, day_cutoff, now_s + 599)
+    assert res_hit is res1
+    assert queries == []
+
+    # Cache auto-expires the exact second now_int >= next_learn_due
+    res_exp = eng._compute_deck_stats(today_int, day_cutoff, now_s + 600)
+    assert res_exp["2"]["l"] == 2
+    assert res_exp["1"]["l"] == 2
+    assert len(queries) > 0
+
+    # Invalidation on operation_did_execute, sync_did_finish, profile_will_close, write_config
+    for trigger in (
+        lambda: mod._on_deck_count_op(types.SimpleNamespace(card=True), None),
+        lambda: mod._invalidate_render_caches(),
+    ):
+        mod._DECK_STATS_CACHE = ("x", None, {})
+        trigger()
+        assert mod._DECK_STATS_CACHE is None
+
+
+# ---------------------------------------------------------------------------
+# _note_journal_today fast-path
+# ---------------------------------------------------------------------------
+
+
+def test_note_journal_today_fast_paths(addon_env, monkeypatch):
+    mod, mw, col = addon_env
+    col.db.execute("UPDATE col SET mod = 42")
+    today_int = 100
+    day_cutoff = 1_700_000_000
+    col.conf = {"rollover": 4}
+    col.sched.today = today_int
+    col.sched.day_cutoff = day_cutoff
+    col.sched.counts = lambda: [5, 0, 10]
+    ds = mod.datetime.datetime.fromtimestamp(day_cutoff - 86400).date().isoformat()
+
+    tree_calls = []
+    fake_tree = types.SimpleNamespace(deck_id=0, new_count=5, review_count=10, children=[])
+    col.sched.deck_due_tree = lambda: (tree_calls.append(1) or fake_tree)
+    note_calls = []
+    monkeypatch.setattr(mod.journal, "note_today", lambda cfg, tree, today, wc: note_calls.append(1))
+    mod._invalidate_journal_today()
+
+    # 1. Both already recorded today -> returns without calling deck_due_tree or note_today
+    monkeypatch.setattr(mod, "get_config", lambda: {"journal_deck": 0, "journal_days": {"0": {ds: ["new", "reviews"]}}})
+    mod._note_journal_today(None)
+    assert tree_calls == [] and note_calls == []
+
+    # 2. Non-filtered current deck with new > 0 and rev > 0 -> skips deck_due_tree
+    col.decks.current = lambda: {"id": 1, "name": "Main", "dyn": 0}
+    monkeypatch.setattr(mod, "get_config", lambda: {"journal_deck": 0, "journal_days": {}})
+    mod._invalidate_journal_today()
+    mod._note_journal_today(None)
+    assert tree_calls == [] and note_calls == []
+
+    # 3. Filtered deck must NOT trust sched.counts() -> calls deck_due_tree
+    col.decks.current = lambda: {"id": 2, "name": "Filt", "dyn": 1}
+    mod._invalidate_journal_today()
+    mod._note_journal_today(None)
+    assert len(tree_calls) == 1 and len(note_calls) == 1
+
+    # 4. Repeat call with same col.mod & rev_max hits _JOURNAL_TODAY_CACHE
+    mod._note_journal_today(None)
+    assert len(tree_calls) == 1 and len(note_calls) == 1
+
+    # 5. New=0 triggers deck_due_tree after cache invalidation
+    col.decks.current = lambda: {"id": 1, "name": "Main", "dyn": 0}
+    col.sched.counts = lambda: [0, 0, 10]
+    mod._invalidate_journal_today()
+    mod._note_journal_today(None)
+    assert len(tree_calls) == 2 and len(note_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Payload contracts: Overview vs DeckBrowser, compact cells, _calm_toolbar_state
+# ---------------------------------------------------------------------------
+
+
+def test_heatmap_payload_contracts_overview_vs_deck_browser(addon_env, monkeypatch):
+    mod, mw, col = addon_env
+    cfg = {
+        **mod.DEFAULT_CONFIG,
+        "home_layout": "aether",
+        "modern_deck_theme": True,
+        "show_deck_ratio": True,
+        "enable_glass": False,
+        "base_color": "#8e44ad",
+        "empty_color": "#ebedf0",
+        "today_color": "#2ecc71",
+    }
+    monkeypatch.setattr(mod, "get_config", lambda: cfg)
+    col.conf = {"rollover": 4}
+    monkeypatch.setattr(mod.FastEngine, "get_data", lambda self, deck_ids=None, retention_deck_ids=None, need_deck_stats=True: (
+        {"2026-12-01": 10}, {}, {}, {}, {}, {}, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, "2026-12-30",
+        mod.date(2026, 1, 1),
+        {"1": {"n": 2, "l": 0, "d": 3, "done": 0}, "2": {"n": 0, "l": 0, "d": 0, "done": 0}} if need_deck_stats else {},
+        "year",
+    ))
+
+    # Overview omits deck_css, applyDeckGlass, and fullDeckStats entries
+    ov_html = mod.get_html_body_content(deck_ids=[1], is_overview=True, cache_only=True)
+    assert ".glass-deck-container tr.deck:hover > td {" not in ov_html
+    assert ".ring-seg {" not in ov_html
+    assert ".overview-glass-container td:first-child {" in ov_html
+    assert "function applyDeckGlass()" not in ov_html
+    assert "const fullDeckStats = {};" in ov_html
+    assert 'onclick="hmDay(' not in ov_html
+    assert "scrollBox.onclick = function(e)" in ov_html
+    # Empty cells have no inline style or data-bgs; active day cell has data-bgs
+    assert 'data-day="2026-12-02"></div>' in ov_html
+    assert 'data-day="2026-12-01" data-bgs=' in ov_html
+    # _rgba_css compacts alpha 1.0 hex and trims trailing zero on 0.40
+    assert mod._rgba_css("#8e44ad", "1.00") == "#8e44ad"
+    assert mod._rgba_css("#ebedf0", "0.40") == "rgba(235,237,240,0.4)"
+
+    # DeckBrowser emits compact non-zero fullDeckStats and deck_css + applyDeckGlass
+    db_html = mod.get_html_body_content(deck_ids=None, is_overview=False, cache_only=True)
+    assert ".glass-deck-container tr.deck:hover > td {" in db_html
+    assert ".ring-seg {" in db_html
+    assert ".overview-glass-container td:first-child {" not in db_html
+    assert "function applyDeckGlass()" in db_html
+    assert 'const fullDeckStats = {"1":{"n":2,"d":3}};' in db_html
+
+    # _calm_bars strips duplicate Aether styles on overview
+    ov_body = mod.calm_home.layer(cfg) + mod.calm_home.overview_html(cfg, "A::B", 5, (1, 0, 2), 1, 60, False) + ov_html
+    wc_ov = _wc(body=ov_body)
+    mod._calm_bars(wc_ov, _StubOverview())
+    assert f"<style>{mod.calm_home.CSS}</style>" not in wc_ov.body
+    assert mod.calm_home.OV_CSS not in wc_ov.body
+    assert mod.calm_home._PHONE_STYLE not in wc_ov.body
+
+
+def test_calm_toolbar_state_uses_single_eval_with_callback_during_transition(addon_env, monkeypatch):
+    mod, mw, _ = addon_env
+    cfg = {"home_layout": "aether", "modern_deck_theme": True, "home_greeting": True}
+    monkeypatch.setattr(mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(mod.transitions, "active", lambda: True)
+    monkeypatch.setattr(mod.transitions, "hold", lambda name: 99)
+    released = []
+    monkeypatch.setattr(mod.transitions, "release", lambda name, tok: released.append((name, tok)))
+
+    heights = []
+    mw.toolbar.web._onHeight = lambda h: heights.append(h)
+    mw.toolbar.web.js_calls.clear()
+    mw.toolbar.web._eval_cb_calls.clear()
+
+    mod._calm_toolbar_state("overview", "deckBrowser")
+    assert len(mw.toolbar.web.js_calls) == 1
+    assert len(mw.toolbar.web._eval_cb_calls) == 1
+    js, cb = mw.toolbar.web._eval_cb_calls[0]
+    assert 'min-height' in js and 'offsetHeight' in js
+    cb(42)
+    assert heights == [42]
+    assert released == [("toolbar", 99)]
+

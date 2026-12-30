@@ -452,3 +452,34 @@ def test_spin_end_edge_cases(ch):
     assert ch.spin_end(t0, t0 + ch.SPIN_IN + 1) == t0 + ch.SPIN_IN + ch.SPIN_TURN
     assert ch.spin_end(t0, t0 + ch.SPIN_IN + ch.SPIN_TURN) == t0 + ch.SPIN_IN + ch.SPIN_TURN
     assert ch.spin_end(t0, t0 + ch.SPIN_IN + ch.SPIN_TURN + 1) == t0 + ch.SPIN_IN + 2 * ch.SPIN_TURN
+
+
+# ---------------------------------------------------------------------------
+# layer / OV_LAYER_JS / strip_overview_dup_styles
+# ---------------------------------------------------------------------------
+
+
+def test_layer_uses_ov_layer_js_without_deck_browser_helpers(ch):
+    out = ch.layer({"home_greeting": True, "show_deck_ratio": True, "show_graph": True, "base_color": "#336699"})
+    assert f"<style>{ch.CSS}</style>" in out
+    assert f"<script>{ch.OV_LAYER_JS}</script>" in out
+    assert '"greet": false' in out
+    for excluded in ("hmDeckToggle", "hmDeckInsert", "hmCalmSync", "hmCalmSyncActive", "hmSpin", "hmNarrowOn", "hiLines"):
+        assert excluded not in out
+
+
+def test_strip_overview_dup_styles_removes_each_duplicate_once_and_preserves_congrats(ch):
+    cfg = {"base_color": "#8e44ad"}
+    body = ch.layer(cfg) + ch.overview_html(cfg, "Parent::Deck", 10, (1, 2, 3), 4, 60, False) + '<div id="hm-wrap">keep</div>'
+    stripped = ch.strip_overview_dup_styles(body)
+    assert f"<style>{ch.CSS}</style>" not in stripped
+    assert ch.OV_CSS not in stripped
+    assert ch._PHONE_STYLE not in stripped
+    assert "<script>window.hmCalm = " in stripped
+    assert f"<script>{ch.OV_LAYER_JS}</script>" in stripped
+    assert '<div id="hm-wrap">keep</div>' in stripped
+
+    # Non-matching CSS without <script>window.hmCalm = marker is left intact
+    congrats = f"<style>{ch.CSS}</style><div class='congrats'>Done</div>"
+    assert ch.strip_overview_dup_styles(congrats) == congrats
+
