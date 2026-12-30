@@ -1523,6 +1523,18 @@ startup_cache.setup(VERSION)
 # Cache for the per-day revlog aggregation (see FastEngine._aggregate_revlog);
 # keyed by revlog fingerprint so any new/undone review invalidates it.
 _REVLOG_AGG_CACHE = {}
+_DECK_STATS_CACHE = None     # ((path, col_mod, rev_max, today_int, day_cutoff), next_learn_due, stats_dict)
+_JOURNAL_TODAY_CACHE = None  # (path, ds, chosen, col_mod, rev_max)
+
+
+def _invalidate_deck_stats(*_args, **_kwargs) -> None:
+    global _DECK_STATS_CACHE
+    _DECK_STATS_CACHE = None
+
+
+def _invalidate_journal_today(*_args, **_kwargs) -> None:
+    global _JOURNAL_TODAY_CACHE
+    _JOURNAL_TODAY_CACHE = None
 
 _cfg_held = None     # while the review pill builds: the config, read once (see hold_config)
 
@@ -1562,6 +1574,8 @@ def write_config(conf, clear_caches=True):
     if clear_caches:
         _FSRS_FORECAST_CACHE.clear()
         _REVLOG_AGG_CACHE.clear()
+        _invalidate_deck_stats()
+    _invalidate_journal_today()
     # conf came from get_config(), so it holds the theme's colors: store yours instead.
     themes.keep_saved_colors(conf, config_file.read(__name__) or {})
     mw.addonManager.writeConfig(__name__, conf)
@@ -1575,6 +1589,8 @@ def _synced_write(conf):
     """The saved settings with what came from another device, as they are (its saved colors too)."""
     _FSRS_FORECAST_CACHE.clear()
     _REVLOG_AGG_CACHE.clear()
+    _invalidate_deck_stats()
+    _invalidate_journal_today()
     mw.addonManager.writeConfig(__name__, conf)
     config_file.forget()
     global _ak_layout
@@ -8722,7 +8738,89 @@ class FastEngine:
             idle_threshold_ms, id_lo=today_start_ms)
         return hist_rows + today_agg
 
-    def get_data(self, deck_ids=None, retention_deck_ids=None):
+    def _compute_deck_stats(self, today_int, day_cutoff, now_int):
+        global _DECK_STATS_CACHE
+        path = getattr(self.col, "path", None)
+        use_cache = path is not None and hasattr(gui_hooks, "operation_did_execute")
+        key = None
+        if use_cache:
+            try:
+                stamp = self.col.db.first("SELECT (SELECT mod FROM col), (SELECT MAX(id) FROM revlog)")
+                if stamp and stamp[0] is not None:
+                    key = (path, stamp[0], stamp[1], int(today_int), int(day_cutoff))
+            except Exception:
+                key = None
+        if (key is not None and _DECK_STATS_CACHE is not None
+                and _DECK_STATS_CACHE[0] == key
+                and (_DECK_STATS_CACHE[1] is None or now_int < _DECK_STATS_CACHE[1])):
+            return _DECK_STATS_CACHE[2]
+
+        deck_stats = {}
+        def add_stat(did, key_, val):
+            d_str = str(did)
+            if d_str not in deck_stats: deck_stats[d_str] = {'n':0, 'l':0, 'd':0, 'done':0}
+            deck_stats[d_str][key_] = val
+
+        rows = self.col.db.all("SELECT did, count() FROM cards WHERE queue=0 GROUP BY did")
+        for did, cnt in rows: add_stat(did, 'n', cnt)
+        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE (queue = 1 AND due <= {now_int}) "
+                               f"OR (queue = 3 AND due <= {today_int}) GROUP BY did")
+        for did, cnt in rows: add_stat(did, 'l', cnt)
+        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE queue=2 AND due <= {today_int} GROUP BY did")
+        for did, cnt in rows: add_stat(did, 'd', cnt)
+
+        today_start_ts = int(day_cutoff - 86400) * 1000
+        # Today's cards first, then each one looked up (a join walks every card instead).
+        done_rows = self.col.db.all(f"""
+            SELECT c.did, count()
+            FROM cards c
+            WHERE c.id IN (SELECT cid FROM revlog WHERE id > {today_start_ts})
+            AND (
+                (c.queue IN (2, 3) AND c.due > {today_int})
+                OR
+                (c.queue IN (0, 1) AND c.due > {day_cutoff})
+                OR
+                (c.queue < 0)
+            )
+            GROUP BY c.did
+        """)
+        for did, cnt in done_rows: add_stat(did, 'done', cnt)
+
+        all_decks = self.col.decks.all_names_and_ids()
+        id_to_name = { (d.id if hasattr(d,'id') else d['id']): (d.name if hasattr(d,'name') else d['name']) for d in all_decks }
+        name_to_id = { name: did for did, name in id_to_name.items() }
+
+        snapshot = list(deck_stats.items())
+        for did_str, stats in snapshot:
+            try: did_int = int(did_str)
+            except: continue
+            if did_int in id_to_name:
+                parts = id_to_name[did_int].split("::")
+                current = ""
+                for i in range(len(parts) - 1):
+                    if i > 0: current += "::"
+                    current += parts[i]
+                    if current in name_to_id:
+                        pid = str(name_to_id[current])
+                        if pid not in deck_stats: deck_stats[pid] = {'n':0, 'l':0, 'd':0, 'done':0}
+                        deck_stats[pid]['n'] += stats['n']
+                        deck_stats[pid]['l'] += stats['l']
+                        deck_stats[pid]['d'] += stats['d']
+                        deck_stats[pid]['done'] += stats['done']
+
+        if key is not None:
+            try:
+                next_learn_due = self.col.db.scalar(
+                    "SELECT MIN(due) FROM cards WHERE queue = 1 AND due > ? AND due <= ?",
+                    now_int, day_cutoff
+                )
+                nld = int(next_learn_due) if next_learn_due is not None else None
+            except Exception:
+                nld = now_int  # avoid stale caching on query failure
+            _DECK_STATS_CACHE = (key, nld, deck_stats)
+        return deck_stats
+
+    def get_data(self, deck_ids=None, retention_deck_ids=None, need_deck_stats=True):
         rollover_ms = self.rollover * 3600 * 1000
         now_ts = time.time()
         anki_today_dt = datetime.datetime.fromtimestamp(now_ts - (self.rollover * 3600))
@@ -8821,58 +8919,7 @@ class FastEngine:
             day_cutoff = int(time.time()) + 86400
             now_int = int(time.time())
 
-        deck_stats = {} 
-        def add_stat(did, key, val):
-            d_str = str(did)
-            if d_str not in deck_stats: deck_stats[d_str] = {'n':0, 'l':0, 'd':0, 'done':0}
-            deck_stats[d_str][key] = val
-
-        rows = self.col.db.all("SELECT did, count() FROM cards WHERE queue=0 GROUP BY did")
-        for did, cnt in rows: add_stat(did, 'n', cnt)
-        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE (queue = 1 AND due <= {now_int}) "
-                               f"OR (queue = 3 AND due <= {today_int}) GROUP BY did")
-        for did, cnt in rows: add_stat(did, 'l', cnt)
-        rows = self.col.db.all(f"SELECT did, count() FROM cards WHERE queue=2 AND due <= {today_int} GROUP BY did")
-        for did, cnt in rows: add_stat(did, 'd', cnt)
-
-        today_start_ts = int(day_cutoff - 86400) * 1000
-        # Today's cards first, then each one looked up (a join walks every card instead).
-        done_rows = self.col.db.all(f"""
-            SELECT c.did, count()
-            FROM cards c
-            WHERE c.id IN (SELECT cid FROM revlog WHERE id > {today_start_ts})
-            AND (
-                (c.queue IN (2, 3) AND c.due > {today_int})
-                OR
-                (c.queue IN (0, 1) AND c.due > {day_cutoff})
-                OR
-                (c.queue < 0)
-            )
-            GROUP BY c.did
-        """)
-        for did, cnt in done_rows: add_stat(did, 'done', cnt)
-
-        all_decks = self.col.decks.all_names_and_ids()
-        id_to_name = { (d.id if hasattr(d,'id') else d['id']): (d.name if hasattr(d,'name') else d['name']) for d in all_decks }
-        name_to_id = { name: did for did, name in id_to_name.items() }
-        
-        snapshot = list(deck_stats.items()) 
-        for did_str, stats in snapshot:
-            try: did_int = int(did_str)
-            except: continue
-            if did_int in id_to_name:
-                parts = id_to_name[did_int].split("::")
-                current = ""
-                for i in range(len(parts) - 1):
-                    if i > 0: current += "::"
-                    current += parts[i]
-                    if current in name_to_id:
-                        pid = str(name_to_id[current])
-                        if pid not in deck_stats: deck_stats[pid] = {'n':0, 'l':0, 'd':0, 'done':0}
-                        deck_stats[pid]['n'] += stats['n']
-                        deck_stats[pid]['l'] += stats['l']
-                        deck_stats[pid]['d'] += stats['d']
-                        deck_stats[pid]['done'] += stats['done']
+        deck_stats = self._compute_deck_stats(today_int, day_cutoff, now_int) if need_deck_stats else {}
 
         forecast = {}
         # Check if FSRS simulation is enabled and FSRS is available
@@ -10152,9 +10199,13 @@ def _older_weeks(tok: str, web) -> None:
 def _rgba_css(hex_color, alpha: str) -> str:
     """'#rrggbb' at this opacity as rgba(); the same few colors come up for every cell."""
     try:
+        a = float(alpha)
+        if a >= 0.995 and isinstance(hex_color, str) and hex_color.startswith("#"):
+            return hex_color
         h_clean = hex_color.lstrip('#')
         r, g, b = tuple(int(h_clean[i:i+2], 16) for i in (0, 2, 4))
-        return f"rgba({r},{g},{b},{alpha})"
+        a_str = f"{a:.2f}".rstrip("0").rstrip(".") or "0"
+        return f"rgba({r},{g},{b},{a_str})"
     except Exception:
         return hex_color
 
@@ -10227,11 +10278,16 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 # Old format: single dict per day
                 exam_days[ex_date] = [ex_data]
 
-    hist, time_hist, time_revs_hist, new_cards_hist, retention, forecast, today_revs, today_rate, avg_time, total_mins, cards_due, daily_avg, streak, pct_week, pct_month, today_str, start_dt, deck_stats, avg_period = eng.get_data(deck_ids=deck_ids, retention_deck_ids=retention_deck_ids)
+    need_deck_stats = bool(not is_overview and modern_theme and show_ratio)
+    hist, time_hist, time_revs_hist, new_cards_hist, retention, forecast, today_revs, today_rate, avg_time, total_mins, cards_due, daily_avg, streak, pct_week, pct_month, today_str, start_dt, deck_stats, avg_period = eng.get_data(deck_ids=deck_ids, retention_deck_ids=retention_deck_ids, need_deck_stats=need_deck_stats)
     global _last_forecast
     _last_forecast = (today_str, forecast or {})
     
-    deck_stats_json = json.dumps(deck_stats)
+    if is_overview or not modern_theme or not show_ratio:
+        deck_stats_json = "{}"
+    else:
+        compact_stats = {k: {fk: fv for fk, fv in v.items() if fv} for k, v in deck_stats.items() if any(v.values())}
+        deck_stats_json = json.dumps(compact_stats, separators=(",", ":"))
     if status is not None:
         status.update(missing=eng.missing, stale=eng.stale)
     exam_inner = (_exam_countdown(exam_days, today_str, int(cfg.get('exam_countdown_days', 14) or 14))
@@ -10512,6 +10568,9 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
     # Colors only for the views in the toggle bar (the others can't be picked on this page)
     on_views = set(views) | {curr_mode}
+    empty_alpha = 0.2 if enable_glass else 0.4
+    empty_bg = _rgba_css(cfg['empty_color'], f"{empty_alpha:.2f}")
+    today_c = cfg.get('today_color', '#2ecc71')
 
     def _cells_between(a, b):
         """The grid's cells for the days from a to b."""
@@ -10539,10 +10598,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
             bg_hex = cfg['empty_color']
 
-            alpha = 0.2 if enable_glass else 0.4
+            alpha = empty_alpha
 
-            border = "1px solid transparent"
-            outline = "none"
             inner_content = ""
 
             t_val  = time_hist.get(d_s, 0)
@@ -10602,15 +10659,13 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                 return _rgba_css(m_hex, f"{m_alpha:.2f}")
 
             mode_bgs = [mode_bg(m) if m in on_views else "" for m in HEATMAP_MODES]
-            bgs_attr = ";".join(mode_bgs)
+            uniq_bgs = {bg for bg in mode_bgs if bg}
+            bgs_html = f' data-bgs="{";".join(mode_bgs)}"' if len(uniq_bgs) > 1 else ""
             rgba_bg = mode_bgs[HEATMAP_MODES.index(curr_mode)] if curr_mode in HEATMAP_MODES else mode_bgs[0]
-
-            if is_today:
-                today_c = cfg.get('today_color', '#2ecc71')
-                outline = f"2px solid {today_c}"
+            style_attr = f' style="background:{rgba_bg}"' if rgba_bg != empty_bg else ""
 
             today_id = ' id="hm-today"' if is_today else ''
-            cells_html += f'<div{today_id} class="cell{m1}{" hm-mile" if mile and mark_miles and not is_fut else ""}" style="background:{rgba_bg}; opacity:1.0; border:{border}; outline:{outline}; outline-offset:-1px;" onclick="hmDay(event, this)" data-day="{d_s}" data-bgs="{bgs_attr}">{inner_content}</div>'
+            cells_html += f'<div{today_id} class="cell{m1}{" hm-mile" if mile and mark_miles and not is_fut else ""}"{style_attr} data-day="{d_s}"{bgs_html}>{inner_content}</div>'
             curr += timedelta(days=1)
         return cells_html
 
@@ -10710,7 +10765,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     except (TypeError, ValueError):
         hud_width = 540
     deck_css = ""
-    if modern_theme:
+    if modern_theme and not is_overview:
         if enable_glass_bg:
             cont_bg_light = base_glass
             cont_bg_dark = night_glass
@@ -10867,7 +10922,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
 
         """
 
-    # Overview glass CSS - always defined
+    # Overview glass CSS - only emitted on overview
     overview_css = f"""
         /* Overview screen glass container */
         .overview-glass-container {{
@@ -10902,7 +10957,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         .overview-glass-container button, .overview-glass-container .btn {{
             margin-top: 15px !important;
         }}
-    """
+    """ if is_overview else ""
 
     if monochrome or not enable_shadows:
         shadow_style = "none"
@@ -10988,7 +11043,8 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
         .scroll::-webkit-scrollbar {{ height: 0px; }}
         .grid {{ display: grid; grid-auto-flow: column; }}
         
-        .cell {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; border-radius: {_cell_radius_css(cfg)}; box-sizing: border-box; }}
+        .cell {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; border-radius: {_cell_radius_css(cfg)}; box-sizing: border-box; background: {empty_bg}; border: 1px solid transparent; outline-offset: -1px; }}
+        #hm-today {{ outline: 2px solid {today_c}; }}
         .hm-pad {{ width: {_hz(cfg['cell_size'])}; height: {_hz(cfg['cell_size'])}; }}
         .grid .m1 {{ margin-left: {_hz(_month_gap(cfg))}; }}
         #heatmap-root.hm-fade .cell {{ transition: background-color .2s ease; }}
@@ -11051,6 +11107,161 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
     </style>
     """
     
+    deck_enhance_js = "" if is_overview else f"""
+                    function applyDeckGlass() {{
+                        if (!modernTheme) return;
+                        const tables = document.getElementsByTagName('table');
+                        if (tables.length === 0) return;
+                        const table = tables[0];
+                        if (table.parentElement.classList.contains('glass-deck-container')) {{ enhanceDeckRows(table); return; }}
+                        const wrapper = document.createElement('div');
+                        wrapper.className = 'glass-deck-container';
+                        table.parentNode.insertBefore(wrapper, table);
+                        wrapper.appendChild(table);
+                        enhanceDeckRows(table);
+                    }}
+                    
+                    function enhanceDeckRows(table) {{
+                        const rows = table.getElementsByTagName('tr');
+                        if (showRatio) {{
+                            const headerRow = rows[0];
+                            if (headerRow) {{
+                                if (!headerRow.querySelector('.heatmap-ratio-header')) {{
+                                    const th = document.createElement('th');
+                                    th.innerText = '{tx("Ratio").upper()}';
+                                    th.className = 'heatmap-ratio-header';
+                                    headerRow.insertBefore(th, headerRow.lastElementChild);
+                                }}
+                            }}
+                        }}
+                        // Anki's own counts for each deck, passed from Python (render()).
+                        // Preferred over reading the cell text, which comes out empty
+                        // if anything has cleared or not yet filled the cell.
+                        const knownCounts = window.hmDeckCounts || {{}};
+                        // The counts at the last deck list: ones that went down tick down to
+                        // their new value (back from reviewing). Off with reduced motion.
+                        const prevCounts = window.hmPrevCounts || {{}};
+                        const still = window.hmStill ? window.hmStill() : false;
+                        const drain = (span, from, to, type) => {{
+                            span.className = 'stat-badge ' + type;
+                            span.innerText = from;
+                            let t0 = null;
+                            const step = (now) => {{
+                                if (t0 === null) t0 = now;
+                                const p = Math.max(0, Math.min(1, (now - t0) / 700));
+                                span.innerText = Math.round(from + (to - from) * (1 - Math.pow(1 - p, 3)));
+                                if (p < 1) requestAnimationFrame(step);
+                                else span.className = 'stat-badge ' + (to > 0 ? type : 'badge-dim');
+                            }};
+                            // once the page is on screen (moments.py), after a short beat on the old number
+                            (window.hmWhenShown || ((f) => f()))(() => setTimeout(() => requestAnimationFrame(step), 300));
+                        }};
+                        const fillRowList = (rowList, animate) => {{
+                        for (let i = 0; i < rowList.length; i++) {{
+                            const row = rowList[i];
+                            const cells = row.getElementsByTagName('td');
+                            if (cells.length < 5) continue;
+                            const nameLink = row.querySelector('a.deck');   // narrow screens cut long names short
+                            if (nameLink && !nameLink.title) nameLink.title = nameLink.textContent.trim();
+
+                            const did = row.id.replace('deck-', '');
+                            const known = knownCounts[did];
+                            const before = animate ? prevCounts[did] : null;
+
+                            const wrap = (cell, type, knownVal, fromVal) => {{
+                                if (cell.querySelector('.stat-badge')) return;
+                                let val = knownVal;
+                                if (typeof val !== 'number') {{
+                                    const raw = cell.textContent.replace(/[^0-9]/g, '');
+                                    val = parseInt(raw, 10) || 0;
+                                }}
+                                const span = document.createElement('span');
+                                span.innerText = val;
+                                span.className = 'stat-badge ' + (val > 0 ? type : 'badge-dim');
+                                cell.innerHTML = '';
+                                cell.appendChild(span);
+                                if (!still && typeof fromVal === 'number' && fromVal > val) drain(span, fromVal, val, type);
+                            }};
+
+                            wrap(cells[1], 'badge-new', known && known[0], before && before[0]);
+                            wrap(cells[2], 'badge-lrn', known && known[1], before && before[1]);
+                            wrap(cells[3], 'badge-due', known && known[2], before && before[2]);
+
+                            if (!showRatio) continue;
+
+                            // No cards due or done: still gets its (empty) cell, or the gear would sit in the ring's column
+                            const stats = fullDeckStats[did] || {{}};
+
+                            const done = stats.done || 0;
+                            // Nothing left today by Anki's own counts (its limits included):
+                            // a full ring if cards were done, no ring if none were.
+                            const clear = !!known && !(known[0] + known[1] + known[2]);
+                            const n = clear ? 0 : stats.n || 0;
+                            const l = clear ? 0 : stats.l || 0;
+                            const d = clear ? 0 : stats.d || 0;
+                            const total = n + l + d + done;
+                            
+                            let ringTd = row.querySelector('.heatmap-ring-cell');
+                            if (!ringTd) {{
+                                ringTd = document.createElement('td');
+                                ringTd.className = 'heatmap-ring-cell';
+                                row.insertBefore(ringTd, row.lastElementChild);
+                            }}
+                            
+                            const RING = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"';
+                            const ringSvg = (n, l, d, done) => {{
+                                if (total <= 0) return '<svg class="activity-ring-svg" viewBox="0 0 36 36"></svg>';    // keeps the row's height
+                                const n_pct = (n / total) * 100;
+                                const l_pct = (l / total) * 100;
+                                const d_pct = (d / total) * 100;
+                                const done_pct = (done / total) * 100;
+
+                                const off_n = done_pct;
+                                const off_l = done_pct + n_pct;
+                                const off_d = done_pct + n_pct + l_pct;
+
+                                let paths = `<path class="ring-bg" ${{RING}} />`;
+                                if (done > 0) paths += `<path class="ring-seg" stroke="#2ecc71" stroke-dasharray="${{done_pct}}, 100" ${{RING}} />`;
+                                if (n > 0) paths += `<path class="ring-seg" stroke="{pill_new}" stroke-dasharray="${{n_pct}}, 100" stroke-dashoffset="-${{off_n}}" ${{RING}} />`;
+                                if (l > 0) paths += `<path class="ring-seg" stroke="{pill_learn}" stroke-dasharray="${{l_pct}}, 100" stroke-dashoffset="-${{off_l}}" ${{RING}} />`;
+                                if (d > 0) paths += `<path class="ring-seg" stroke="{pill_due}" stroke-dasharray="${{d_pct}}, 100" stroke-dashoffset="-${{off_d}}" ${{RING}} />`;
+
+                                // Add checkmark when all reviews are complete
+                                if (done >= total - 1e-6) {{
+                                    paths += `<path class="ring-checkmark" d="M12 18.5 l 4 4 l 8.5 -8.5" transform="rotate(90 18 18)" />`;
+                                }}
+                                return `<svg class="activity-ring-svg" viewBox="0 0 36 36">${{paths}}</svg>`;
+                            }};
+                            if (ringTd.dataset.hmRing !== '1') ringTd.innerHTML = ringSvg(n, l, d, done);
+
+                            // Back from studying this deck: the ring fills from where it was at
+                            // the last deck list (its counts then) to where it is now.
+                            if (!still && total > 0 && before && known) {{
+                                const from = [n + before[0] - known[0], l + before[1] - known[1], d + before[2] - known[2]]
+                                    .map((v) => Math.max(0, v));
+                                const doneFrom = Math.max(0, total - from[0] - from[1] - from[2]);
+                                if (doneFrom < done) {{
+                                    ringTd.innerHTML = ringSvg(from[0], from[1], from[2], doneFrom);
+                                    let t0 = null;
+                                    const grow = (now) => {{
+                                        if (t0 === null) t0 = now;
+                                        const p = Math.max(0, Math.min(1, (now - t0) / 650));
+                                        const e = 1 - Math.pow(1 - p, 3), at = (a, b) => a + (b - a) * e;
+                                        ringTd.innerHTML = ringSvg(at(from[0], n), at(from[1], l), at(from[2], d), at(doneFrom, done));
+                                        if (p < 1) requestAnimationFrame(grow);
+                                    }};
+                                    (window.hmWhenShown || ((f) => f()))(() => requestAnimationFrame(grow));
+                                }}
+                            }}
+                        }}
+                        }};
+                        window.hmFillRows = (rowList) => fillRowList(rowList, false);
+                        const alreadyEnhanced = table.dataset.hmEnhanced === '1';
+                        table.dataset.hmEnhanced = '1';
+                        fillRowList(Array.prototype.slice.call(rows, 1), !alreadyEnhanced);
+                    }}
+"""
+
     return f"""
     <div id="heatmap-root">
         <div id="heatmap-tooltip"></div>
@@ -11216,6 +11427,10 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                     }}
 
                     if (scrollBox) {{
+                        scrollBox.onclick = function(e) {{
+                            const cell = e.target.closest('.cell');
+                            if (cell) window.hmDay(e, cell);
+                        }};
                         scrollBox.onmouseover = function(e) {{
                             const cell = e.target.closest('.cell');
                             if (cell) showDay({{ clientX: e.clientX, clientY: e.clientY }}, cell.getAttribute('data-day'));
@@ -11311,158 +11526,7 @@ def get_html_body_content(deck_ids=None, is_overview=False, retention_deck_ids=N
                         }});
                     }}
 
-                    function applyDeckGlass() {{
-                        if (!modernTheme) return;
-                        const tables = document.getElementsByTagName('table');
-                        if (tables.length === 0) return;
-                        const table = tables[0];
-                        if (table.parentElement.classList.contains('glass-deck-container')) {{ enhanceDeckRows(table); return; }}
-                        const wrapper = document.createElement('div');
-                        wrapper.className = 'glass-deck-container';
-                        table.parentNode.insertBefore(wrapper, table);
-                        wrapper.appendChild(table);
-                        enhanceDeckRows(table);
-                    }}
-                    
-                    function enhanceDeckRows(table) {{
-                        const rows = table.getElementsByTagName('tr');
-                        if (showRatio) {{
-                            const headerRow = rows[0];
-                            if (headerRow) {{
-                                if (!headerRow.querySelector('.heatmap-ratio-header')) {{
-                                    const th = document.createElement('th');
-                                    th.innerText = '{tx("Ratio").upper()}';
-                                    th.className = 'heatmap-ratio-header';
-                                    headerRow.insertBefore(th, headerRow.lastElementChild);
-                                }}
-                            }}
-                        }}
-                        // Anki's own counts for each deck, passed from Python (render()).
-                        // Preferred over reading the cell text, which comes out empty
-                        // if anything has cleared or not yet filled the cell.
-                        const knownCounts = window.hmDeckCounts || {{}};
-                        // The counts at the last deck list: ones that went down tick down to
-                        // their new value (back from reviewing). Off with reduced motion.
-                        const prevCounts = window.hmPrevCounts || {{}};
-                        const still = window.hmStill ? window.hmStill() : false;
-                        const drain = (span, from, to, type) => {{
-                            span.className = 'stat-badge ' + type;
-                            span.innerText = from;
-                            let t0 = null;
-                            const step = (now) => {{
-                                if (t0 === null) t0 = now;
-                                const p = Math.max(0, Math.min(1, (now - t0) / 700));
-                                span.innerText = Math.round(from + (to - from) * (1 - Math.pow(1 - p, 3)));
-                                if (p < 1) requestAnimationFrame(step);
-                                else span.className = 'stat-badge ' + (to > 0 ? type : 'badge-dim');
-                            }};
-                            // once the page is on screen (moments.py), after a short beat on the old number
-                            (window.hmWhenShown || ((f) => f()))(() => setTimeout(() => requestAnimationFrame(step), 300));
-                        }};
-                        const fillRowList = (rowList, animate) => {{
-                        for (let i = 0; i < rowList.length; i++) {{
-                            const row = rowList[i];
-                            const cells = row.getElementsByTagName('td');
-                            if (cells.length < 5) continue;
-                            const nameLink = row.querySelector('a.deck');   // narrow screens cut long names short
-                            if (nameLink && !nameLink.title) nameLink.title = nameLink.textContent.trim();
-
-                            const did = row.id.replace('deck-', '');
-                            const known = knownCounts[did];
-                            const before = animate ? prevCounts[did] : null;
-
-                            const wrap = (cell, type, knownVal, fromVal) => {{
-                                if (cell.querySelector('.stat-badge')) return;
-                                let val = knownVal;
-                                if (typeof val !== 'number') {{
-                                    const raw = cell.textContent.replace(/[^0-9]/g, '');
-                                    val = parseInt(raw, 10) || 0;
-                                }}
-                                const span = document.createElement('span');
-                                span.innerText = val;
-                                span.className = 'stat-badge ' + (val > 0 ? type : 'badge-dim');
-                                cell.innerHTML = '';
-                                cell.appendChild(span);
-                                if (!still && typeof fromVal === 'number' && fromVal > val) drain(span, fromVal, val, type);
-                            }};
-
-                            wrap(cells[1], 'badge-new', known && known[0], before && before[0]);
-                            wrap(cells[2], 'badge-lrn', known && known[1], before && before[1]);
-                            wrap(cells[3], 'badge-due', known && known[2], before && before[2]);
-
-                            if (!showRatio) continue;
-
-                            // No cards due or done: still gets its (empty) cell, or the gear would sit in the ring's column
-                            const stats = fullDeckStats[did] || {{}};
-
-                            const done = stats.done || 0;
-                            // Nothing left today by Anki's own counts (its limits included):
-                            // a full ring if cards were done, no ring if none were.
-                            const clear = !!known && !(known[0] + known[1] + known[2]);
-                            const n = clear ? 0 : stats.n || 0;
-                            const l = clear ? 0 : stats.l || 0;
-                            const d = clear ? 0 : stats.d || 0;
-                            const total = n + l + d + done;
-                            
-                            let ringTd = row.querySelector('.heatmap-ring-cell');
-                            if (!ringTd) {{
-                                ringTd = document.createElement('td');
-                                ringTd.className = 'heatmap-ring-cell';
-                                row.insertBefore(ringTd, row.lastElementChild);
-                            }}
-                            
-                            const RING = 'd="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" stroke-width="4"';
-                            const ringSvg = (n, l, d, done) => {{
-                                if (total <= 0) return '<svg class="activity-ring-svg" viewBox="0 0 36 36"></svg>';    // keeps the row's height
-                                const n_pct = (n / total) * 100;
-                                const l_pct = (l / total) * 100;
-                                const d_pct = (d / total) * 100;
-                                const done_pct = (done / total) * 100;
-
-                                const off_n = done_pct;
-                                const off_l = done_pct + n_pct;
-                                const off_d = done_pct + n_pct + l_pct;
-
-                                let paths = `<path class="ring-bg" ${{RING}} />`;
-                                if (done > 0) paths += `<path class="ring-seg" stroke="#2ecc71" stroke-dasharray="${{done_pct}}, 100" ${{RING}} />`;
-                                if (n > 0) paths += `<path class="ring-seg" stroke="{pill_new}" stroke-dasharray="${{n_pct}}, 100" stroke-dashoffset="-${{off_n}}" ${{RING}} />`;
-                                if (l > 0) paths += `<path class="ring-seg" stroke="{pill_learn}" stroke-dasharray="${{l_pct}}, 100" stroke-dashoffset="-${{off_l}}" ${{RING}} />`;
-                                if (d > 0) paths += `<path class="ring-seg" stroke="{pill_due}" stroke-dasharray="${{d_pct}}, 100" stroke-dashoffset="-${{off_d}}" ${{RING}} />`;
-
-                                // Add checkmark when all reviews are complete
-                                if (done >= total - 1e-6) {{
-                                    paths += `<path class="ring-checkmark" d="M12 18.5 l 4 4 l 8.5 -8.5" transform="rotate(90 18 18)" />`;
-                                }}
-                                return `<svg class="activity-ring-svg" viewBox="0 0 36 36">${{paths}}</svg>`;
-                            }};
-                            if (ringTd.dataset.hmRing !== '1') ringTd.innerHTML = ringSvg(n, l, d, done);
-
-                            // Back from studying this deck: the ring fills from where it was at
-                            // the last deck list (its counts then) to where it is now.
-                            if (!still && total > 0 && before && known) {{
-                                const from = [n + before[0] - known[0], l + before[1] - known[1], d + before[2] - known[2]]
-                                    .map((v) => Math.max(0, v));
-                                const doneFrom = Math.max(0, total - from[0] - from[1] - from[2]);
-                                if (doneFrom < done) {{
-                                    ringTd.innerHTML = ringSvg(from[0], from[1], from[2], doneFrom);
-                                    let t0 = null;
-                                    const grow = (now) => {{
-                                        if (t0 === null) t0 = now;
-                                        const p = Math.max(0, Math.min(1, (now - t0) / 650));
-                                        const e = 1 - Math.pow(1 - p, 3), at = (a, b) => a + (b - a) * e;
-                                        ringTd.innerHTML = ringSvg(at(from[0], n), at(from[1], l), at(from[2], d), at(doneFrom, done));
-                                        if (p < 1) requestAnimationFrame(grow);
-                                    }};
-                                    (window.hmWhenShown || ((f) => f()))(() => requestAnimationFrame(grow));
-                                }}
-                            }}
-                        }}
-                        }};
-                        window.hmFillRows = (rowList) => fillRowList(rowList, false);
-                        const alreadyEnhanced = table.dataset.hmEnhanced === '1';
-                        table.dataset.hmEnhanced = '1';
-                        fillRowList(Array.prototype.slice.call(rows, 1), !alreadyEnhanced);
-                    }}
+                    {deck_enhance_js};
 
                     function cleanStats() {{
                         const ov = document.getElementById('overview');
@@ -11991,13 +12055,45 @@ def _row_enter_css(mode):
 
 def _note_journal_today(tree=None) -> None:
     """Today's automatic Journal items from Anki's live counts (see journal.note_today)."""
+    global _JOURNAL_TODAY_CACHE
     try:
         if mw.col is None:
             return
-        if tree is None:
-            tree = mw.col.sched.deck_due_tree()
+        cfg = get_config()
         today = datetime.datetime.fromtimestamp(int(mw.col.sched.day_cutoff) - 86400).date()
-        journal.note_today(get_config(), tree, today, write_config)
+        ds = today.isoformat()
+        chosen = int(cfg.get("journal_deck", 0) or 0)
+        if chosen and not mw.col.decks.get(chosen, default=False):
+            chosen = 0
+        have = set(((cfg.get("journal_days") or {}).get(str(chosen)) or {}).get(ds) or ())
+        if "reviews" in have and "new" in have:
+            return
+        use_cache = hasattr(gui_hooks, "operation_did_execute")
+        key = None
+        if use_cache:
+            try:
+                row = mw.col.db.first("SELECT (SELECT mod FROM col), (SELECT MAX(id) FROM revlog)")
+                if row and row[0] is not None:
+                    key = (getattr(mw.col, "path", None), ds, chosen, row[0], row[1])
+            except Exception:
+                key = None
+        if tree is None:
+            if key is not None and _JOURNAL_TODAY_CACHE == key:
+                return
+            if chosen == 0:
+                cur = mw.col.decks.current()
+                if cur and not cur.get("dyn"):
+                    counts = list(mw.col.sched.counts())
+                    if (len(counts) >= 3
+                            and ("reviews" in have or int(counts[2]) > 0)
+                            and ("new" in have or int(counts[0]) > 0)):
+                        if key is not None:
+                            _JOURNAL_TODAY_CACHE = key
+                        return
+            tree = mw.col.sched.deck_due_tree()
+        journal.note_today(cfg, tree, today, write_config)
+        if key is not None:
+            _JOURNAL_TODAY_CACHE = key
     except Exception:
         _log_exc()
 
@@ -12881,7 +12977,9 @@ def _calm_bars(web_content, context):
                 _calm_fallback.discard(screen)
                 return
             hoisted_css, body = calm_home.hoist_heatmap_style(web_content.body)
-            if not is_overview:
+            if is_overview:
+                body = calm_home.strip_overview_dup_styles(body)
+            else:
                 body = calm_home.pre_wrap_deck_browser(body, cfg=cfg)
             web_content.head += hoisted_css + calm_home.early_css(overview=is_overview)
             web_content.body = calm_home.early_body_js(cfg, greet=not is_overview) + body
@@ -12983,7 +13081,7 @@ def _calm_toolbar_state(new_state, old_state):
             if transitions.active():
                 # crossfading: the bar changes at once and its new height is set under the picture
                 tb = mw.toolbar.web
-                tb.eval(calm_home.toolbar_state_js(new_state, gone, instant=True, blur=tb_blur))
+                js = calm_home.toolbar_state_js(new_state, gone, instant=True, blur=tb_blur)
                 tok = transitions.hold("toolbar")
 
                 def fit(h):
@@ -12995,8 +13093,11 @@ def _calm_toolbar_state(new_state, old_state):
                 # as Anki's own fit: its page is stretched to the main view's height on resize
                 # (for its background image), so that stretch comes off before measuring
                 try:
-                    tb.eval('document.body && document.body.style.setProperty("min-height", "0px");')
-                    tb.evalWithCallback("document.documentElement.offsetHeight", fit)
+                    tb.evalWithCallback(
+                        js + ';document.body&&document.body.style.setProperty("min-height","0px");'
+                        'document.documentElement.offsetHeight;',
+                        fit,
+                    )
                 except Exception:
                     transitions.release("toolbar", tok)
                     raise
@@ -13284,15 +13385,26 @@ def _invalidate_deck_counts(*_args, **_kwargs) -> None:
 
 
 def _on_deck_count_op(changes, _handler) -> None:
-    """Clear cached deck totals and overview estimates when collection structure or cards change."""
+    """Clear cached deck totals, deck stats, journal check, and overview estimates when collection structure or cards change."""
     if changes is None or any(getattr(changes, k, False) for k in (
         "card", "deck", "study_queues", "notetype", "note", "importer"
     )):
         _invalidate_deck_counts()
+        _invalidate_deck_stats()
+    if changes is None or any(getattr(changes, k, False) for k in (
+        "card", "deck", "deck_config", "study_queues", "note", "importer"
+    )):
+        _invalidate_journal_today()
     if changes is None or any(getattr(changes, k, False) for k in (
         "card", "deck", "deck_config", "study_queues", "notetype", "importer"
     )):
         _CALM_OV_EST_CACHE.clear()
+
+
+def _invalidate_render_caches(*_args, **_kwargs) -> None:
+    _invalidate_deck_counts()
+    _invalidate_deck_stats()
+    _invalidate_journal_today()
 
 
 def _deck_total_cards(deck_ids) -> int:
@@ -13312,9 +13424,9 @@ def _deck_total_cards(deck_ids) -> int:
 
 
 for _h, _f in ((getattr(gui_hooks, "operation_did_execute", None), _on_deck_count_op),
-               (gui_hooks.sync_did_finish, _invalidate_deck_counts),
-               (gui_hooks.profile_will_close, _invalidate_deck_counts),
-               (gui_hooks.profile_did_open, _invalidate_deck_counts)):
+               (gui_hooks.sync_did_finish, _invalidate_render_caches),
+               (gui_hooks.profile_will_close, _invalidate_render_caches),
+               (gui_hooks.profile_did_open, _invalidate_render_caches)):
     if _h is None:
         continue
     try:
