@@ -13076,7 +13076,7 @@ def _calm_toolbar_state(new_state, old_state):
             if transitions.active():
                 # crossfading: the bar changes at once and its new height is set under the picture
                 tb = mw.toolbar.web
-                tb.eval(calm_home.toolbar_state_js(new_state, gone, instant=True, blur=tb_blur))
+                js = calm_home.toolbar_state_js(new_state, gone, instant=True, blur=tb_blur)
                 tok = transitions.hold("toolbar")
 
                 def fit(h):
@@ -13088,8 +13088,11 @@ def _calm_toolbar_state(new_state, old_state):
                 # as Anki's own fit: its page is stretched to the main view's height on resize
                 # (for its background image), so that stretch comes off before measuring
                 try:
-                    tb.eval('document.body && document.body.style.setProperty("min-height", "0px");')
-                    tb.evalWithCallback("document.documentElement.offsetHeight", fit)
+                    tb.evalWithCallback(
+                        js + ';document.body&&document.body.style.setProperty("min-height","0px");'
+                        'document.documentElement.offsetHeight;',
+                        fit,
+                    )
                 except Exception:
                     transitions.release("toolbar", tok)
                     raise

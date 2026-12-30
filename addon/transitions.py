@@ -48,7 +48,7 @@ PHOTO_WAIT_MS = 250    # the longest the page waits for its photo
 SETTLE_MS = 120        # the longest the last two frames are waited for
 HANDOVER_MS = 40       # window painted -> shown, and shown -> the widget under it goes
 HANDOVER_LIMIT_MS = 120  # Windows: live event-loop wait for first paint before falling back to widget
-BOTTOM_GRACE_MS = 120  # after the page is ready: release "bottom" if bottomWeb never started loading
+BOTTOM_GRACE_MS = 40   # after the page is ready: release "bottom" if bottomWeb never started loading
 # Windows: Chromium's NativeWindowOcclusionTracker marks QWebEngineView occluded behind a
 # layered window at alpha 255 (1.0), throttling rAF/loading; alpha 254 looks opaque without occluding.
 _WIN_OPAQUE = 254.0 / 255.0
@@ -406,8 +406,9 @@ def _put_up(new_state, old_state, views: int = 0, ms: int = 0) -> None:
         _pending = {"tok": tok, "state": new_state, "fwd": STATES.index(new_state) > STATES.index(old_state),
                     "css": bool(views), "ready": bool(views), "holds": holds, "settling": False,
                     "web_watch": web_watch, "web_started": False,
-                    "bottom_watch": bottom_watch, "bottom_started": False,
+                    "bottom_watch": bottom_watch, "bottom_started": False, "bottom_seen": False,
                     "top_watch": top_watch, "top_started": False,
+                    "ready_from_js": False, "had_holds_at_ready": False,
                     "same": same, "ms": ms or (SWITCH_MS if same else FADE_MS)}
         _stat(tok, {"tok": tok, "at": time.strftime("%H:%M:%S"), "change": "after a break" if views else f"{old_state}>{new_state}",
                     "t0": t0,
@@ -465,9 +466,10 @@ def _try(p) -> None:
         _settle(p["tok"])
 
 
-# two frames after everything is in place; then the picture can go
+# two frames after everything is in place (one when there is no background photo to push); then the picture can go
 SETTLE_JS = ("requestAnimationFrame(function(){requestAnimationFrame(function(){"
              "try{pycmd('hmtx:settled:%d');}catch(e){}});});")
+SETTLE_1_JS = "requestAnimationFrame(function(){try{pycmd('hmtx:settled:%d');}catch(e){}});"
 
 
 def _settle(tok) -> None:
@@ -475,28 +477,47 @@ def _settle(tok) -> None:
     start the fade once the page has drawn that."""
     from aqt import mw
     from aqt.qt import QTimer
+    p = _pending
+    geom_changed = True
+    has_bg = False
     try:
+        before_geom = mw.web.geometry() if hasattr(mw.web, "geometry") else None
         lay = mw.form.centralwidget.layout()
         if lay is not None:
             lay.activate()
-        from . import background
-        background._push_boxes()
+        after_geom = mw.web.geometry() if hasattr(mw.web, "geometry") else None
+        if before_geom is not None and after_geom is not None:
+            geom_changed = (before_geom != after_geom)
     except Exception:
         pass
     try:
-        mw.web.eval(SETTLE_JS % tok)
+        from . import background
+        has_bg = bool(background.current_path())
+        if has_bg:
+            background._push_boxes()
+    except Exception:
+        has_bg = False
+    if (not has_bg and not geom_changed and p is not None
+            and p.get("ready_from_js") and not p.get("had_holds_at_ready")):
+        _reveal(tok, "ready")
+        return
+    try:
+        mw.web.eval((SETTLE_JS if has_bg else SETTLE_1_JS) % tok)
     except Exception:
         pass
     QTimer.singleShot(SETTLE_MS, lambda: _reveal(tok, "settle limit"))
 
 
-def _ready(tok) -> None:
+def _ready(tok, from_js: bool = False) -> None:
     p = _pending
     if p is not None and p["tok"] == tok and not p["ready"]:
         p["ready"] = True
+        p["ready_from_js"] = bool(from_js)
+        p["had_holds_at_ready"] = bool(p["holds"])
         _try(p)
         if _pending is p:
-            need_bottom = p["bottom_watch"] and "bottom" in p["holds"] and not p["bottom_started"]
+            need_bottom = (p["bottom_watch"] and "bottom" in p["holds"]
+                           and not p["bottom_started"] and not p.get("bottom_seen"))
             need_top = p["top_watch"] and "top" in p["holds"] and not p["top_started"]
             if need_bottom or need_top:
                 from aqt.qt import QTimer
@@ -508,7 +529,8 @@ def _check_bars(tok) -> None:
     p = _pending
     if p is None or p["tok"] != tok:
         return
-    if p["bottom_watch"] and "bottom" in p["holds"] and not p["bottom_started"]:
+    if (p["bottom_watch"] and "bottom" in p["holds"]
+            and not p["bottom_started"] and not p.get("bottom_seen")):
         release("bottom", tok)
     if _pending is p and p["top_watch"] and "top" in p["holds"] and not p["top_started"]:
         release("top", tok)
@@ -591,7 +613,13 @@ def _on_js(handled, message, _context):
     while its panels scale: hmtx:frames:<change number>:<frames>:<longest gap ms>."""
     if isinstance(message, str) and message.startswith("hmtx:ready:"):
         try:
-            _ready(int(message.rsplit(":", 1)[1]))
+            _ready(int(message.rsplit(":", 1)[1]), from_js=True)
+        except Exception:
+            pass
+        return (True, None)
+    if isinstance(message, str) and message.startswith("hmtx:bottom:"):
+        try:
+            release("bottom", int(message.rsplit(":", 1)[1]))
         except Exception:
             pass
         return (True, None)
@@ -671,6 +699,29 @@ def ready_tag(tok: int, review: bool = False) -> str:
     return "<script>" + READY_JS % (PHOTO_WAIT_MS, int(tok), "true" if review else "false") + "</script>"
 
 
+BOTTOM_READY_JS = """(function(tok){
+  var told = false;
+  function tell(){ if (told) return; told = true;
+    requestAnimationFrame(function(){ try { pycmd('hmtx:bottom:' + tok); } catch (e) {} }); }
+  function start(){
+    var u = null;
+    try {
+      if (document.getElementById('hm-background'))
+        u = /url\\(["']?(.*?)["']?\\)/.exec(getComputedStyle(document.body, '::before').backgroundImage);
+    } catch (e) {}
+    if (!u) { tell(); return; }
+    setTimeout(tell, %d);
+    var im = new Image(); im.src = u[1];
+    im.decode().then(tell, tell);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})(%d);"""
+
+
+def bottom_ready_tag(tok: int) -> str:
+    return "<script>" + BOTTOM_READY_JS % (PHOTO_WAIT_MS, int(tok)) + "</script>"
+
+
 def scale_css(selector: str, fwd: bool, tok: int = 0, review: bool = False) -> str:
     start = (1 - DEPTH) if fwd else (1 + DEPTH)
     ease = "cubic-bezier(%s,%s,%s,%s)" % EASE
@@ -683,12 +734,19 @@ def scale_css(selector: str, fwd: bool, tok: int = 0, review: bool = False) -> s
 def _set_content(web_content, context) -> None:
     """The new page of a pending change starts its panels slightly off full size."""
     p = _pending
-    if p is None or p["css"]:
+    if p is None:
         return
     try:
-        from aqt.deckbrowser import DeckBrowser
-        from aqt.overview import Overview
-        from aqt.reviewer import Reviewer
+        from aqt.deckbrowser import DeckBrowser, DeckBrowserBottomBar
+        from aqt.overview import Overview, OverviewBottomBar
+        from aqt.reviewer import Reviewer, ReviewerBottomBar
+        if isinstance(context, (DeckBrowserBottomBar, OverviewBottomBar, ReviewerBottomBar)):
+            if "bottom" in p["holds"] and not p.get("bottom_seen"):
+                p["bottom_seen"] = True
+                web_content.head += bottom_ready_tag(p["tok"])
+            return
+        if p["css"]:
+            return
         review = isinstance(context, Reviewer)
         if review:
             sel = "#qa"
@@ -744,6 +802,7 @@ def _reveal(tok, cause="ready") -> None:
             info["settling"] = bool(p["settling"])
             if "bottom" in p["holds"]:
                 info["bottom_started"] = bool(p["bottom_started"])
+                info["bottom_seen"] = bool(p.get("bottom_seen"))
             if "top" in p["holds"]:
                 info["top_started"] = bool(p["top_started"])
         _stat(tok, info)
