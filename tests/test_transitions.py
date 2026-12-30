@@ -347,34 +347,35 @@ class TestScaleCssSetContentAndJs:
         scheduled[0][1]()
         assert released == [("bottom", 31)]
 
-    def test_loaded_rapid_switch_css_guard_and_bottom_loaded_accepts_bottom_seen(
+    def test_loaded_and_bottom_loaded_reject_stale_before_load_started(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(tx, "_finished_page", lambda: False)
         ready_calls = []
         monkeypatch.setattr(tx, "_ready", lambda tok, from_js=False: ready_calls.append((tok, from_js)))
 
-        # Stale loadFinished before css was injected is still ignored when web_started=False
-        tx._pending = {
-            "tok": 49, "state": "deckBrowser", "css": False, "ready": False,
-            "web_watch": True, "web_started": False,
-        }
-        tx._loaded(True)
-        assert ready_calls == []
+        # Stale loadFinished before loadStarted is ignored even when css=True
+        for css_flag in (False, True):
+            tx._pending = {
+                "tok": 50, "state": "deckBrowser", "css": css_flag, "ready": False,
+                "web_watch": True, "web_started": False,
+            }
+            tx._loaded(True)
+            assert ready_calls == []
 
-        # Rapid coalesced navigation: css=True allows loadFinished immediately even if web_started=False
-        tx._pending = {
-            "tok": 50, "state": "deckBrowser", "css": True, "ready": False,
-            "web_watch": True, "web_started": False,
-        }
-        tx._loaded(True)
-        assert ready_calls == [(50, False)]
+        # Token-scoped JS message handles coalesced loads even when web_started=False
+        assert tx._on_js((False, None), "hmtx:ready:50", None) == (True, None)
+        assert ready_calls == [(50, True)]
 
-        # _bottom_loaded(True) releases "bottom" when bottom_seen=True even if bottom_started=False
+        # _bottom_loaded(True) ignores stale loads while bottom_started=False even when bottom_seen=True
         released = []
         monkeypatch.setattr(tx, "release", lambda name, tok: released.append((name, tok)))
         tx._pending = {"tok": 51, "bottom_watch": True, "bottom_started": False, "bottom_seen": True}
         tx._bottom_loaded(True)
+        assert released == []
+
+        # Token-scoped bottom JS message releases "bottom" safely
+        assert tx._on_js((False, None), "hmtx:bottom:51", None) == (True, None)
         assert released == [("bottom", 51)]
 
     def test_settle_fast_path_single_raf_and_double_raf(

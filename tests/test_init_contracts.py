@@ -746,6 +746,33 @@ def test_note_journal_today_fast_paths(addon_env, monkeypatch):
     assert len(tree_calls) == 2 and len(note_calls) == 2
 
 
+def test_caches_bypassed_without_operation_did_execute(addon_env, monkeypatch):
+    mod, mw, col = addon_env
+    col.db.execute("UPDATE col SET mod = 77")
+    col.conf = {"rollover": 4}
+    col.sched.today = 100
+    col.sched.day_cutoff = 1_700_000_000
+    col.decks.current = lambda: {"id": 2, "name": "Filt", "dyn": 1}
+    monkeypatch.setattr(mod, "get_config", lambda: {"journal_deck": 0, "journal_days": {}})
+
+    tree_calls = []
+    col.sched.deck_due_tree = lambda: (tree_calls.append(1) or types.SimpleNamespace(children=[]))
+    monkeypatch.setattr(mod.journal, "note_today", lambda cfg, tree, today, wc: None)
+
+    monkeypatch.setattr(mod, "gui_hooks", types.SimpleNamespace())
+    mod._invalidate_deck_stats()
+    mod._invalidate_journal_today()
+
+    eng = mod.FastEngine()
+    eng._compute_deck_stats(100, 1_700_000_000, 1_699_999_000)
+    assert mod._DECK_STATS_CACHE is None
+
+    mod._note_journal_today(None)
+    mod._note_journal_today(None)
+    assert mod._JOURNAL_TODAY_CACHE is None
+    assert len(tree_calls) == 2
+
+
 # ---------------------------------------------------------------------------
 # Payload contracts: Overview vs DeckBrowser, compact cells, _calm_toolbar_state
 # ---------------------------------------------------------------------------

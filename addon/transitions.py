@@ -551,7 +551,7 @@ def _loaded(_ok=True) -> None:
     if not _ok:
         return
     p = _pending
-    if p is None or (p["web_watch"] and not p["web_started"] and not p["css"]) or p["state"] == "review" or _finished_page():
+    if p is None or (p["web_watch"] and not p["web_started"]) or p["state"] == "review" or _finished_page():
         return
     _ready(p["tok"])
 
@@ -593,7 +593,7 @@ def _bottom_loaded(_ok=True) -> None:
     if not _ok:
         return
     p = _pending
-    if p is not None and (p["bottom_started"] or p.get("bottom_seen") or not p["bottom_watch"]):
+    if p is not None and (p["bottom_started"] or not p["bottom_watch"]):
         release("bottom", p["tok"])
 
 

@@ -8741,8 +8741,9 @@ class FastEngine:
     def _compute_deck_stats(self, today_int, day_cutoff, now_int):
         global _DECK_STATS_CACHE
         path = getattr(self.col, "path", None)
+        use_cache = path is not None and hasattr(gui_hooks, "operation_did_execute")
         key = None
-        if path is not None:
+        if use_cache:
             try:
                 stamp = self.col.db.first("SELECT (SELECT mod FROM col), (SELECT MAX(id) FROM revlog)")
                 if stamp and stamp[0] is not None:
@@ -12067,13 +12068,15 @@ def _note_journal_today(tree=None) -> None:
         have = set(((cfg.get("journal_days") or {}).get(str(chosen)) or {}).get(ds) or ())
         if "reviews" in have and "new" in have:
             return
+        use_cache = hasattr(gui_hooks, "operation_did_execute")
         key = None
-        try:
-            row = mw.col.db.first("SELECT (SELECT mod FROM col), (SELECT MAX(id) FROM revlog)")
-            if row and row[0] is not None:
-                key = (getattr(mw.col, "path", None), ds, chosen, row[0], row[1])
-        except Exception:
-            key = None
+        if use_cache:
+            try:
+                row = mw.col.db.first("SELECT (SELECT mod FROM col), (SELECT MAX(id) FROM revlog)")
+                if row and row[0] is not None:
+                    key = (getattr(mw.col, "path", None), ds, chosen, row[0], row[1])
+            except Exception:
+                key = None
         if tree is None:
             if key is not None and _JOURNAL_TODAY_CACHE == key:
                 return
@@ -12084,11 +12087,13 @@ def _note_journal_today(tree=None) -> None:
                     if (len(counts) >= 3
                             and ("reviews" in have or int(counts[2]) > 0)
                             and ("new" in have or int(counts[0]) > 0)):
-                        _JOURNAL_TODAY_CACHE = key
+                        if key is not None:
+                            _JOURNAL_TODAY_CACHE = key
                         return
             tree = mw.col.sched.deck_due_tree()
         journal.note_today(cfg, tree, today, write_config)
-        _JOURNAL_TODAY_CACHE = key
+        if key is not None:
+            _JOURNAL_TODAY_CACHE = key
     except Exception:
         _log_exc()
 
